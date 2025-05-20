@@ -1,0 +1,50 @@
+2025-05-20 00:14:46,247 - crypto_pipeline.utils.helpers - INFO - DEBUG ENV – RPC_URL='https://rpc.helius.xyz/', API_KEY set=True
+2025-05-20 00:14:46,304 - __main__ - INFO - Database URL: postgresql://postgres:********@localhost:5432/solana
+2025-05-20 00:14:46,305 - __main__ - INFO - Starting crawl_worker.py script...
+2025-05-20 00:14:46,305 - asyncio - DEBUG - Using selector: KqueueSelector
+2025-05-20 00:14:46,366 - __main__ - INFO - Creating or ensuring schema tables exist
+2025-05-20 00:14:46,370 - __main__ - INFO - Schema tables created or verified
+2025-05-20 00:14:46,372 - __main__ - INFO - [reseed_if_needed] Checking if queues need reseeding
+2025-05-20 00:14:46,376 - __main__ - INFO - [pop_wallet] Attempting to pop a wallet from wallet_queue
+2025-05-20 00:14:46,376 - __main__ - DEBUG - [pop_wallet] Fetching one wallet_pk
+2025-05-20 00:14:46,377 - __main__ - INFO - [pop_wallet] Found wallet_pk: 9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv. Attempting to delete.
+2025-05-20 00:14:46,379 - __main__ - INFO - [pop_wallet] Successfully popped wallet: 9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv
+2025-05-20 00:14:46,381 - helpers - DEBUG - Started timer: wallet_txs_9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv
+2025-05-20 00:14:46,381 - crypto_pipeline.utils.helpers - DEBUG - helius_rest: path='addresses/9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv/transactions', params='{'limit': 100, 'api-key': '22b14e4e-5245-4c2b-952b-c0cfa697ee24'}', generated_url='https://api.helius.xyz/v0/addresses/9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv/transactions?limit=100&api-key=22b14e4e-5245-4c2b-952b-c0cfa697ee24'
+2025-05-20 00:14:46,381 - helpers - DEBUG - Started timer: wallet_txs_attempt1_9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv
+2025-05-20 00:14:46,382 - crypto_pipeline.utils.helpers - DEBUG - helius_get_txs: Attempting GET https://api.helius.xyz/v0/addresses/9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv/transactions?limit=100&api-key=22b14e4e-5245-4c2b-952b-c0cfa697ee24
+2025-05-20 00:14:47,155 - crypto_pipeline.utils.helpers - INFO - helius_get_txs: Wallet 9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv, URL: https://api.helius.xyz/v0/addresses/9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv/transactions?limit=100&api-key=22b14e4e-5245-4c2b-952b-c0cfa697ee24, Status: 200
+2025-05-20 00:14:47,155 - helpers - DEBUG - === getTransactions Response Data ===
+2025-05-20 00:14:47,155 - helpers - DEBUG - Parsed data: []
+2025-05-20 00:14:47,156 - helpers - DEBUG - Raw response: []
+2025-05-20 00:14:47,156 - helpers - DEBUG - Stopped timer: wallet_txs_attempt1_9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv, elapsed: 0.774s
+2025-05-20 00:14:47,157 - crypto_pipeline.utils.helpers - DEBUG - helius_get_txs: Wallet 9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv, Received 0 transactions.
+2025-05-20 00:14:47,157 - __main__ - INFO - crawl_wallet: No transactions returned for wallet 9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv (pass 1, before: None). Ending crawl for this wallet.
+2025-05-20 00:14:48,159 - __main__ - INFO - [reseed_if_needed] Checking if queues need reseeding
+2025-05-20 00:14:48,165 - __main__ - INFO - [pop_wallet] Attempting to pop a wallet from wallet_queue
+2025-05-20 00:14:48,165 - __main__ - DEBUG - [pop_wallet] Fetching one wallet_pk
+2025-05-20 00:14:48,167 - __main__ - INFO - [pop_wallet] Found wallet_pk: CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E. Attempting to delete.
+2025-05-20 00:14:48,170 - __main__ - INFO - [pop_wallet] Successfully popped wallet: CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E
+2025-05-20 00:14:48,174 - helpers - DEBUG - Started timer: wallet_txs_CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E
+2025-05-20 00:14:48,175 - crypto_pipeline.utils.helpers - DEBUG - helius_rest: path='addresses/CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E/transactions', params='{'limit': 100, 'api-key': '22b14e4e-5245-4c2b-952b-c0cfa697ee24'}', generated_url='https://api.helius.xyz/v0/addresses/CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E/transactions?limit=100&api-key=22b14e4e-5245-4c2b-952b-c0cfa697ee24'
+2025-05-20 00:14:48,175 - helpers - DEBUG - Started timer: wallet_txs_attempt1_CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E
+2025-05-20 00:14:48,176 - crypto_pipeline.utils.helpers - DEBUG - helius_get_txs: Attempting GET https://api.helius.xyz/v0/addresses/CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E/transactions?limit=100&api-key=22b14e4e-5245-4c2b-952b-c0cfa697ee24
+2025-05-20 00:14:48,659 - crypto_pipeline.utils.helpers - INFO - helius_get_txs: Wallet CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E, URL: https://api.helius.xyz/v0/addresses/CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E/transactions?limit=100&api-key=22b14e4e-5245-4c2b-952b-c0cfa697ee24, Status: 200
+2025-05-20 00:14:48,659 - helpers - DEBUG - === getTransactions Response Data ===
+2025-05-20 00:14:48,659 - helpers - DEBUG - Parsed data: []
+2025-05-20 00:14:48,659 - helpers - DEBUG - Raw response: []
+2025-05-20 00:14:48,659 - helpers - DEBUG - Stopped timer: wallet_txs_attempt1_CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E, elapsed: 0.484s
+2025-05-20 00:14:48,660 - crypto_pipeline.utils.helpers - DEBUG - helius_get_txs: Wallet CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E, Received 0 transactions.
+2025-05-20 00:14:48,660 - __main__ - INFO - crawl_wallet: No transactions returned for wallet CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E (pass 1, before: None). Ending crawl for this wallet.
+2025-05-20 00:14:49,661 - __main__ - INFO - [reseed_if_needed] Checking if queues need reseeding
+2025-05-20 00:14:49,667 - __main__ - INFO - [pop_wallet] Attempting to pop a wallet from wallet_queue
+2025-05-20 00:14:49,667 - __main__ - DEBUG - [pop_wallet] Fetching one wallet_pk
+2025-05-20 00:14:49,668 - __main__ - INFO - [pop_wallet] Found wallet_pk: FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde. Attempting to delete.
+2025-05-20 00:14:49,671 - __main__ - INFO - [pop_wallet] Successfully popped wallet: FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde
+2025-05-20 00:14:49,677 - helpers - DEBUG - Started timer: wallet_txs_FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde
+2025-05-20 00:14:49,677 - crypto_pipeline.utils.helpers - DEBUG - helius_rest: path='addresses/FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde/transactions', params='{'limit': 100, 'api-key': '22b14e4e-5245-4c2b-952b-c0cfa697ee24'}', generated_url='https://api.helius.xyz/v0/addresses/FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde/transactions?limit=100&api-key=22b14e4e-5245-4c2b-952b-c0cfa697ee24'
+2025-05-20 00:14:49,677 - helpers - DEBUG - Started timer: wallet_txs_attempt1_FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde
+2025-05-20 00:14:49,678 - crypto_pipeline.utils.helpers - DEBUG - helius_get_txs: Attempting GET https://api.helius.xyz/v0/addresses/FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde/transactions?limit=100&api-key=22b14e4e-5245-4c2b-952b-c0cfa697ee24
+2025-05-20 00:14:49,877 - crypto_pipeline.utils.helpers - INFO - helius_get_txs: Wallet FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde, URL: https://api.helius.xyz/v0/addresses/FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde/transactions?limit=100&api-key=22b14e4e-5245-4c2b-952b-c0cfa697ee24, Status: 429
+2025-05-20 00:14:49,877 - crypto_pipeline.utils.helpers - WARNING - helius_get_txs: Wallet FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde, Rate limited (429). Cooling down for 60s. Attempt 1/5.
+2025-05-20 00:14:49,878 - helpers - DEBUG - Stopped timer: wallet_txs_attempt1_FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde, elapsed: 0.201s

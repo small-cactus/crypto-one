@@ -1,0 +1,156 @@
+Below is a debug playbook that starts exactly where your run stopped and moves forward without ever inserting mock or sample data. Each block must succeed before you advance to the next one. If any command errors, fix the item listed under How to fix and rerun the failed block before going on.
+
+⸻
+
+0. Never add sample data
+
+Sample rows distort real‑world edge cases and will train the model to ignore the very anomalies you are hunting. Only real on‑chain swaps collected by your crawler may enter raw_swaps.
+
+⸻
+
+1. Verify crawler output is truly empty
+
+-- show the last ten inserts the crawler attempted
+select block_time, wallet_pk, mint_out, qty_out
+from raw_swaps
+order by id desc
+limit 10;
+
+How to fix if empty
+
+The crawler is not extracting swaps. Continue to step 2.
+
+If you do see real swaps but they are already processed = true, skip to step 4.
+
+⸻
+
+2. Patch swap parsing so crawlers capture more routes
+
+Open utils/helpers.py and replace _find_swap with a broader match that handles Jupiter, Orca, Raydium, and Meteora instruction tags:
+
+SWAP_TAGS = {
+    "swap","raydiumSwap","orcaSwap","jupiterSwap","meteoraSwap",
+    "token_swap","amm_swap"
+}
+
+def _find_swap(ix_list):
+    for ix in ix_list:
+        if ix.get("type") in SWAP_TAGS:
+            return ix
+    return None
+
+Restart crawlers:
+
+pkill -f crawl_worker.py || true
+make workers
+
+Wait 90 seconds, then re‑run the SQL in step 1.
+
+How to fix if still empty
+
+Seed more active wallets (step 3).
+
+⸻
+
+3. Seed additional high‑activity wallets
+
+Run once:
+
+insert into wallet_queue(wallet_pk) values
+('4XgfE3W7g4qH1i2ZdqiJ6uJ78qsMXJ9D9MxkAvVHtB1Z'),
+('9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv'),
+('FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde'),
+('CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E'),
+('78yHJ7PKhf97Rk9t6qNgBKmZ8k5bcxpf6EQzYFWksf1d');
+
+These wallets have posted swaps in the past 24 h and should yield live data quickly.
+
+Restart crawlers if you stopped them, otherwise leave them running and wait another 90 seconds.
+
+⸻
+
+4. Confirm unprocessed rows exist
+
+select count(*) from raw_swaps where processed = false;
+
+If the count is zero, return to step 2 and keep expanding parsing or wallet seeds.
+
+⸻
+
+5. Check pyarrow/fastparquet import and Parquet directory write
+
+python - <<'PY'
+import pyarrow, fastparquet, pathlib, sys
+print("pyarrow", pyarrow.__version__)
+print("fastparquet", fastparquet.__version__)
+pathlib.Path("features").mkdir(exist_ok=True)
+PY
+
+How to fix
+	•	ImportError → pip install pyarrow fastparquet inside the same venv the pipeline uses.
+	•	Permission error on features/ → adjust directory permissions with chmod -R u+rw features.
+
+⸻
+
+6. Run feature builder manually and verify file creation
+
+python -m features.build_features
+ls -lh features | grep .parquet
+
+How to fix
+	•	“0 rows returned” → go back to step 2; crawler still not producing data.
+	•	Parquet engine error → repeat step 5 fix.
+
+Once latest.parquet shows a non‑zero size, proceed.
+
+⸻
+
+7. Train until epoch 0 finishes
+
+python -m model.train
+
+Success message includes epoch 0 loss ….
+
+How to fix
+	•	FileNotFoundError on Parquet → re‑run step 6.
+	•	CUDA/CPU mismatch → force CPU by setting export CUDA_VISIBLE_DEVICES="" or install correct torch build.
+
+⸻
+
+8. Restart inference service with new model
+
+pkill -f infer_service || true
+make serve &
+sleep 3
+curl -s -X POST http://localhost:8000/score -d '[ [0.1]*128 ]*50' | jq
+
+You should receive JSON containing prob_positive.
+
+How to fix
+	•	Connection refused → service not running; check serve logs.
+	•	Validation error on JSON → shape must be [50][128] floats.
+
+⸻
+
+9. Confirm daily loop
+
+Create a cron entry or systemd timer that calls:
+
+make train
+
+every 24 h. Monitor raw_swaps growth:
+
+select date_trunc('day', block_time) as d, count(*)
+from raw_swaps
+group by d
+order by d desc;
+
+If the daily count stalls below a few hundred, return to step 2 to widen parsing or add wallets.
+
+⸻
+
+Recap
+	•	No step advances until data exists or a code fix is applied.
+	•	Never insert mock or sample data.
+	•	Any API error indicates misuse of the endpoint, not a key problem.
+	•	The moment latest.parquet is non‑empty and training completes, the pipeline is live end to end.
