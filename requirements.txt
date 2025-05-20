@@ -1,0 +1,10 @@
+aiohttp>=3.9
+asyncpg>=0.29
+duckdb>=0.10
+duckdb[postgres]>=0.10
+fastapi>=0.110
+numpy>=1.26
+pyyaml>=6.0
+torch>=2.2            # on Apple silicon: pip install torch==2.2.1 --extra-index-url https://download.pytorch.org/whl/cpu
+uvicorn>=0.29
+solana>=0.30.0 # For Solana RPC and public key utilities 

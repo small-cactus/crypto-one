@@ -1,0 +1,10 @@
+db_url: postgresql://postgres:postgres@localhost:5432/postgres
+helius_api_key: "YOUR_HELIUS_API_KEY"
+roi_window_hours: 24
+roi_positive: 0.03
+roi_negative: -0.03
+roi_extreme_neg: -0.25
+seq_len: 50
+embedding_dim: 128
+batch_size: 64
+lr: 1e-4 
