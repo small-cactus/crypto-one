@@ -1,7 +1,51 @@
-import asyncio, os, asyncpg, aiohttp, time, random # Added random for potential future use, though current jitter is in helpers
-from crypto_pipeline.utils.helpers import helius_get_txs, extract_swaps, helius_get_holders # helius_rest is used by these helpers
+import asyncio, os, asyncpg, aiohttp, time, random, argparse
+from crypto_pipeline.utils.helpers import helius_get_txs, extract_swaps, helius_get_holders 
 import logging
-from solana.rpc.async_api import AsyncClient # For potential direct RPC calls
+from solana.rpc.async_api import AsyncClient
+from crypto_pipeline.utils.rich_logger import RichLogger, console, Panel, Table, ROUNDED, Dashboard
+
+# New imports for coordinator integration
+import sys
+from datetime import datetime, timedelta
+from typing import List, Dict, Optional, Set, Tuple, Any
+import json
+
+"""
+PERFORMANCE OPTIMIZED CRAWLER WITH COORDINATOR SUPPORT
+-----------------------------------------------------
+This crawler has been performance-optimized based on benchmarking results.
+Key findings:
+1. The bottleneck is primarily Helius API call latency (~1.3s per call), not rate limiting
+2. Chunk-based processing with chunk size of 15 yields the best throughput (6.89 wallets/sec)
+3. Database operations are fast (microseconds) and not a bottleneck
+4. A modest connection pool (20-100) is sufficient
+
+The crawler can run in two modes:
+1. Normal mode: Processes both wallets and tokens (DEFAULT)
+2. Wallet-only mode: Focuses only on processing wallets, ignoring tokens
+
+Chunk-based processing can be enabled/disabled (recommended enabled)
+
+NEW FEATURES:
+- Coordinator integration for distributed processing
+- Automatic heartbeat to coordinator
+- Work directly with assigned wallets/tokens
+- Improved error handling and resilience
+- Adaptive connection pool sizing
+
+BENCHMARK RESULTS
+----------------
+| Chunk Size | Wallets/sec | API Avg Time (s) | Peak Rate |
+|------------|-------------|------------------|-----------|
+| 15         | 6.89        | 1.26             | 15/s      |
+| 12         | 5.21        | 1.26             | 12/s      |
+| 10         | 4.69        | 1.28             | 10/s      |
+| 8          | 3.58        | 1.39             | 8/s       |
+| 20         | 1.39        | 2.51             | 20/s      |
+| 30         | 1.38        | 5.65             | 30/s      |
+| 25         | 1.38        | 2.07             | 25/s      |
+| 5          | 1.16        | 3.38             | 5/s       |
+"""
 
 # DEBUG IMPORTS - Print import debugging info to verify rich_logger is being imported
 import sys
@@ -25,9 +69,196 @@ from rich import box
 import threading
 from rich.layout import Layout
 
+# === CONFIGURATION ===
+# Set to True to focus only on crawling wallets, ignoring token processing and discovery
+WALLET_ONLY_MODE = True
+# Chunk-based processing configuration
+USE_CHUNKED_PROCESSING = True
+CHUNK_SIZE = 15  # Optimal chunk size from benchmarking (15 gives 6.89 wallets/sec throughput)
+# Set to False to disable chunk-based processing (less efficient)
+
+# Coordinator Integration
+USE_COORDINATOR = os.getenv("USE_COORDINATOR", "false").lower() in ("true", "1", "yes")
+COORDINATOR_HEARTBEAT_INTERVAL = 10  # seconds between heartbeats to coordinator
+INSTANCE_ID = 0  # Will be set from command line args
+
 # Create a rich logger instance for this module
 rich_log = RichLogger("crawl_worker")
 
+dashboard = Dashboard(stats_obj=None)  # Will set stats_obj after Stats is defined
+
+# === COORDINATOR INTEGRATION ===
+class CoordinatorClient:
+    """Client for interacting with the crawler coordinator"""
+    
+    def __init__(self, instance_id: int, pool: asyncpg.Pool):
+        self.instance_id = instance_id
+        self.pool = pool
+        self.running = True
+        self.heartbeat_task = None
+        self.assigned_wallets: Set[str] = set()
+        self.assigned_tokens: Set[str] = set()
+        rich_log.info(f"Coordinator client initialized for instance {instance_id}")
+    
+    async def register(self) -> bool:
+        """Register this instance with the coordinator"""
+        try:
+            rich_log.info(f"Registering instance {self.instance_id} with coordinator")
+            async with self.pool.acquire() as conn:
+                result = await conn.execute("""
+                    INSERT INTO crawler_instances(instance_id, status)
+                    VALUES($1, 'idle')
+                    ON CONFLICT (instance_id) 
+                    DO UPDATE SET last_heartbeat = NOW(), status = 'idle'
+                    RETURNING instance_id
+                """, self.instance_id)
+                rich_log.info(f"Registration result: {result}")
+                return True
+        except Exception as e:
+            rich_log.error(f"Failed to register with coordinator: {e}")
+            return False
+    
+    async def heartbeat(self, status: str = 'active') -> bool:
+        """Send heartbeat to coordinator"""
+        try:
+            async with self.pool.acquire() as conn:
+                await conn.execute("""
+                    UPDATE crawler_instances 
+                    SET last_heartbeat = NOW(), status = $2
+                    WHERE instance_id = $1
+                """, self.instance_id, status)
+                return True
+        except Exception as e:
+            rich_log.error(f"Failed to send heartbeat: {e}")
+            return False
+    
+    async def _heartbeat_loop(self):
+        """Background task to send periodic heartbeats"""
+        try:
+            while self.running:
+                await self.heartbeat()
+                await asyncio.sleep(COORDINATOR_HEARTBEAT_INTERVAL)
+        except asyncio.CancelledError:
+            rich_log.info("Heartbeat task cancelled")
+        except Exception as e:
+            rich_log.error(f"Error in heartbeat loop: {e}")
+    
+    def start_heartbeat(self):
+        """Start the heartbeat background task"""
+        if not self.heartbeat_task:
+            self.heartbeat_task = asyncio.create_task(self._heartbeat_loop())
+            rich_log.info(f"Started heartbeat task for instance {self.instance_id}")
+    
+    def stop_heartbeat(self):
+        """Stop the heartbeat background task"""
+        if self.heartbeat_task:
+            self.heartbeat_task.cancel()
+            self.heartbeat_task = None
+            rich_log.info(f"Stopped heartbeat task for instance {self.instance_id}")
+    
+    async def get_assigned_wallets(self) -> List[str]:
+        """Get wallets assigned to this instance"""
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch("""
+                    SELECT wallet_pk FROM wallet_assignments
+                    WHERE instance_id = $1
+                """, self.instance_id)
+                wallets = [row["wallet_pk"] for row in rows]
+                self.assigned_wallets = set(wallets)
+                return wallets
+        except Exception as e:
+            rich_log.error(f"Failed to get assigned wallets: {e}")
+            return []
+    
+    async def get_assigned_tokens(self) -> List[str]:
+        """Get tokens assigned to this instance"""
+        try:
+            async with self.pool.acquire() as conn:
+                rows = await conn.fetch("""
+                    SELECT mint FROM token_assignments
+                    WHERE instance_id = $1
+                """, self.instance_id)
+                tokens = [row["mint"] for row in rows]
+                self.assigned_tokens = set(tokens)
+                return tokens
+        except Exception as e:
+            rich_log.error(f"Failed to get assigned tokens: {e}")
+            return []
+    
+    async def complete_wallet(self, wallet_pk: str, swaps_found: int = 0) -> bool:
+        """Mark a wallet as completed"""
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    # Remove from assignments
+                    await conn.execute("""
+                        DELETE FROM wallet_assignments
+                        WHERE wallet_pk = $1 AND instance_id = $2
+                    """, wallet_pk, self.instance_id)
+                    
+                    # Remove from queue
+                    await conn.execute("""
+                        DELETE FROM wallet_queue
+                        WHERE wallet_pk = $1
+                    """, wallet_pk)
+                    
+                    # Update instance counts
+                    await conn.execute("""
+                        UPDATE crawler_instances 
+                        SET assigned_wallets = assigned_wallets - 1,
+                            swaps_found = swaps_found + $3
+                        WHERE instance_id = $1
+                    """, self.instance_id, swaps_found)
+                    
+                    # Remove from local set
+                    if wallet_pk in self.assigned_wallets:
+                        self.assigned_wallets.remove(wallet_pk)
+                    
+                    rich_log.info(f"Completed wallet {wallet_pk} with {swaps_found} swaps")
+                    return True
+        except Exception as e:
+            rich_log.error(f"Failed to complete wallet {wallet_pk}: {e}")
+            return False
+    
+    async def complete_token(self, mint: str, wallets_found: int = 0) -> bool:
+        """Mark a token as completed"""
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.transaction():
+                    # Remove from assignments
+                    await conn.execute("""
+                        DELETE FROM token_assignments
+                        WHERE mint = $1 AND instance_id = $2
+                    """, mint, self.instance_id)
+                    
+                    # Remove from queue
+                    await conn.execute("""
+                        DELETE FROM token_queue
+                        WHERE mint = $1
+                    """, mint)
+                    
+                    # Update instance counts
+                    await conn.execute("""
+                        UPDATE crawler_instances 
+                        SET assigned_tokens = assigned_tokens - 1
+                        WHERE instance_id = $1
+                    """, self.instance_id)
+                    
+                    # Remove from local set
+                    if mint in self.assigned_tokens:
+                        self.assigned_tokens.remove(mint)
+                    
+                    rich_log.info(f"Completed token {mint} with {wallets_found} wallets")
+                    return True
+        except Exception as e:
+            rich_log.error(f"Failed to complete token {mint}: {e}")
+            return False
+
+# Global coordinator client - will be initialized in main if USE_COORDINATOR=true
+coordinator_client = None
+
+# === STATS TRACKING ===
 # Global stats tracker for interactive output
 class Stats:
     def __init__(self):
@@ -53,12 +284,16 @@ class Stats:
         with self.lock:
             self.status_message = message
             self.status_color = color
+        dashboard.set_status(message, color)
+        dashboard.add_action(f"Status: {message}", style=color)
 
     def add_error(self, message):
         with self.lock:
             self.errors.append(message)
             if len(self.errors) > 3:
                 self.errors = self.errors[-3:]
+        dashboard.add_error(message)
+        dashboard.add_action(f"Error: {message}", style="red")
 
     def summary_table(self):
         table = Table(title="Crawler Stats", box=box.ROUNDED, style="bold cyan")
@@ -81,6 +316,7 @@ class Stats:
         return Panel(Text.from_markup(error_text), title="Errors", style="bold red")
 
 stats = Stats()
+dashboard.stats = stats  # Link dashboard to stats
 
 # Configure basic logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
@@ -106,7 +342,7 @@ if not HELIUS_RPC_URL:
 
 # Initial wallets to seed if queue is empty
 FALLBACK_WALLETS = [
-    '4XgfE3W7g4qH1i2ZdqiJ6uJ78qsMXJ9D9MxkAvVHtB1Z',
+    '7uGJYhLqd5Y5SdcsoLGQzkHmdLmr9tBq3wt9Q1PjzGzE',
     '9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv',
     'FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde',
     'CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E',
@@ -128,249 +364,255 @@ FALLBACK_TOKENS = [
 # if not solana_client:
 #    logger.warning("Solana AsyncClient could not be initialized as HELIUS_RPC_URL is not set.")
 
+def rows_affected(status: str) -> int:
+    """
+    Return the number of rows affected from asyncpg status string.
+    Works for INSERT / UPDATE / DELETE.
+    
+    Args:
+        status (str): The status string returned by asyncpg execute()
+        
+    Returns:
+        int: The number of rows affected, or 0 if the status couldn't be parsed
+    """
+    try:
+        if not status or not isinstance(status, str):
+            return 0
+        return int(status.split()[-1])
+    except (AttributeError, ValueError, IndexError):
+        return 0
+
 async def insert_trades(conn, rows):
     """Inserts trade records into the raw_swaps table using copy_records_to_table.
-    Args:
-        conn: An active asyncpg database connection.
-        rows (list): A list of tuples, where each tuple represents a trade record.
+    Ensures all wallet_pk values exist in the wallets table before inserting swaps (FK constraint).
+    Also ensures all mint values exist in the tokens table before inserting swaps (FK constraint).
+    Filters out transactions that already exist in the database.
     """
     if not rows:
         rich_log.info("insert_trades: No rows to insert.")
+        dashboard.add_action("No trades to insert.", style="yellow")
         return
-        
-    # Start timer for the insertion operation
     timer = rich_log.start_timer("insert_trades")
-    
     rich_log.info(f"insert_trades: Attempting to insert {len(rows)} trade records into raw_swaps.")
+    
+    # --- PATCH: Filter out transactions that already exist in the database ---
+    # Extract all tx_sigs from the rows
+    tx_sigs = [row[6] for row in rows if row[6]]  # tx_sig is at index 6
+    
+    # If we have signatures to check
+    if tx_sigs:
+        # Check which signatures already exist
+        existing_sigs_query = """
+        SELECT tx_sig FROM raw_swaps 
+        WHERE tx_sig = ANY($1::text[])
+        """
+        existing_sigs = set([r['tx_sig'] for r in await conn.fetch(existing_sigs_query, tx_sigs)])
+        
+        # Filter out rows with existing signatures
+        filtered_rows = [row for row in rows if row[6] not in existing_sigs]
+        
+        # Log the filtering
+        skipped_count = len(rows) - len(filtered_rows)
+        if skipped_count > 0:
+            rich_log.info(f"insert_trades: Filtered out {skipped_count} existing transactions.")
+            dashboard.add_action(f"Skipped {skipped_count} already existing transactions", style="yellow")
+        
+        # Use the filtered rows
+        rows = filtered_rows
+        
+        # If all transactions were filtered out, return early
+        if not rows:
+            elapsed = rich_log.stop_timer("insert_trades")
+            rich_log.info(f"insert_trades: No new trades to insert after filtering (all {skipped_count} already exist).")
+            dashboard.add_action("No new trades to insert after filtering", style="yellow")
+            return
+    # --- END PATCH ---
+    
+    # --- PATCH: Ensure all wallet_pk exist in wallets table before inserting swaps ---
+    wallet_pks = set(row[1] for row in rows if row[1])
+    for wallet_pk in wallet_pks:
+        result = await conn.execute(
+            "INSERT INTO wallets(wallet_pk) VALUES($1) ON CONFLICT DO NOTHING",
+            wallet_pk
+        )
+        if rows_affected(result) > 0:
+            rich_log.info(f"insert_trades: Inserted missing wallet {wallet_pk} into wallets table.")
+    
+    # --- PATCH: Ensure all mint values exist in tokens table before inserting swaps ---
+    # Collect all unique mint values (mint_in and mint_out)
+    mint_values = set()
+    for row in rows:
+        if row[2]:  # mint_in
+            mint_values.add(row[2])
+        if row[3]:  # mint_out
+            mint_values.add(row[3])
+    
+    # Ensure each mint exists in the tokens table
+    for mint in mint_values:
+        result = await conn.execute(
+            "INSERT INTO tokens(mint) VALUES($1) ON CONFLICT DO NOTHING",
+            mint
+        )
+        if rows_affected(result) > 0:
+            rich_log.info(f"insert_trades: Inserted missing token {mint} into tokens table.")
+    # --- END PATCH ---
+    
     try:
-        # Ensure column names match the table definition precisely.
-        # Table definition (example): 
-        # CREATE TABLE raw_swaps ( id SERIAL PRIMARY KEY, block_time TIMESTAMPTZ NOT NULL, 
-        # wallet_pk TEXT NOT NULL, mint_in TEXT, mint_out TEXT, qty_in DOUBLE PRECISION, 
-        # qty_out DOUBLE PRECISION, tx_sig TEXT NOT NULL UNIQUE );
         await conn.copy_records_to_table(
             "raw_swaps",
             records=rows,
             columns=("block_time", "wallet_pk", "mint_in", "mint_out", "qty_in", "qty_out", "tx_sig"),
             timeout=60 
         )
-        
-        # Stop timer and record elapsed time
         elapsed = rich_log.stop_timer("insert_trades")
-        
-        # Print success message with timing info
-        console.print(Panel(
-            f"[bold cyan]Records:[/bold cyan] [yellow]{len(rows)}[/yellow] trades\n"
-            f"[bold cyan]Time:[/bold cyan] [yellow]{elapsed:.3f}s[/yellow] ({len(rows)/elapsed:.1f} trades/sec)",
-            title="[bold green]Database Insert Successful[/bold green]",
-            border_style="green",
-            expand=False
-        ))
-        
+        dashboard.add_action(f"Inserted {len(rows)} trades in {elapsed:.2f}s ({len(rows)/elapsed:.1f} trades/sec)", style="green")
         rich_log.info(f"insert_trades: Successfully inserted {len(rows)} trade records in {elapsed:.3f}s.")
     except Exception as e:
-        # Stop timer if still running
         if "insert_trades" in rich_log.timers:
             rich_log.stop_timer("insert_trades")
-            
         rich_log.error(f"insert_trades: Database error during copy_records_to_table: {e}", exc_info=True)
-        
-        # Print error message
-        rich_log.print_error("Database Insert", f"Error inserting {len(rows)} trades", str(e))
-        
-        # Re-raise for caller handling
-        raise 
+        dashboard.add_error(f"Database error inserting trades: {e}")
+        raise
 
 async def safe_insert_trades(conn, rows, wallet_pk):
-    """Safely insert trades and re-enqueue the wallet on failure.
-    Args:
-        conn: An active asyncpg database connection.
-        rows (list): A list of tuples, where each tuple represents a trade record.
-        wallet_pk (str): The wallet public key being processed.
-    """
+    """Safely insert trades and re-enqueue the wallet on failure."""
     if not rows:
         rich_log.info(f"safe_insert_trades: No rows to insert for wallet {wallet_pk}.")
+        dashboard.add_action(f"No trades to insert for wallet {wallet_pk}.", style="yellow")
         return
-        
     try:
         await insert_trades(conn, rows)
         rich_log.info(f"safe_insert_trades: Successfully inserted trades for wallet {wallet_pk}.")
     except Exception as e:
-        # Error is already logged by insert_trades, this adds context of re-enqueue.
         rich_log.error(f"safe_insert_trades: insert_trades failed for {wallet_pk} – re-enqueuing. Error: {e}")
-        
         try:
-            # Start timer for re-enqueue operation
             timer_reenqueue = rich_log.start_timer(f"reenqueue_{wallet_pk}")
-            
-            # Re-enqueue the wallet
             await conn.execute(
                 "INSERT INTO wallet_queue(wallet_pk) VALUES($1) ON CONFLICT DO NOTHING",
                 wallet_pk
             )
-            
-            # Stop timer and get elapsed time
             elapsed = rich_log.stop_timer(f"reenqueue_{wallet_pk}")
-            
             rich_log.info(f"safe_insert_trades: Re-enqueued wallet {wallet_pk} due to insertion failure.")
-            
-            # Print re-enqueue success message
-            console.print(Panel(
-                f"[bold cyan]Wallet:[/bold cyan] [yellow]{wallet_pk}[/yellow]\n"
-                f"[bold cyan]Reason:[/bold cyan] Insert failure\n"
-                f"[bold cyan]Status:[/bold cyan] Re-enqueued for later processing",
-                title="[bold yellow]Wallet Re-enqueued[/bold yellow]",
-                border_style="yellow",
-                expand=False
-            ))
-            
+            dashboard.add_action(f"Wallet {wallet_pk} re-enqueued after insert failure in {elapsed:.2f}s", style="yellow")
         except Exception as db_err:
             rich_log.error(f"safe_insert_trades: Failed to re-enqueue wallet {wallet_pk} after insertion error: {db_err}", exc_info=True)
-            rich_log.print_error("Re-enqueue Failed", f"Could not re-enqueue wallet {wallet_pk}", str(db_err))
-            
-        raise # Re-raise original error to signal failure to the caller (crawl_wallet)
+            dashboard.add_error(f"Failed to re-enqueue wallet {wallet_pk}: {db_err}")
+        raise
 
 async def record_tokens_from_swaps(conn, rows):
     """
     Record tokens seen in swaps and add to token_queue.
-    Args:
-        conn: An active asyncpg database connection
-        rows: List of swap row tuples (block_time, wallet_pk, mint_in, mint_out, qty_in, qty_out, tx_sig)
-    Returns:
-        int: Number of new tokens added to the queue
     """
     if not rows:
         return 0
-    
-    # Start timer for token processing
     timer = rich_log.start_timer("record_tokens")
-    
     new_tokens_added = 0
-    
-    # Extract unique mints from the rows (both mint_in and mint_out)
     unique_mints = set()
     for row in rows:
-        mint_in, mint_out = row[2], row[3]  # Based on the tuple structure
+        mint_in, mint_out = row[2], row[3]
         if mint_in and len(mint_in) > 0:
             unique_mints.add(mint_in)
         if mint_out and len(mint_out) > 0:  
             unique_mints.add(mint_out)
-    
     rich_log.info(f"record_tokens_from_swaps: Found {len(unique_mints)} unique mints in swaps")
-    
-    # Create table for token tracking if there are mints
+    token_table = None
     if unique_mints:
         token_table = Table(title=f"Tokens Found in Swaps", box=ROUNDED, border_style="blue")
         token_table.add_column("Token", style="cyan")
         token_table.add_column("Status", style="yellow")
-        
-    # Record each mint and add to token_queue if not already seen
     for mint in unique_mints:
         try:
-            # First, record in tokens_seen if not already there
             result = await conn.execute("""
                 INSERT INTO tokens_seen(mint) 
                 VALUES($1) 
                 ON CONFLICT (mint) DO NOTHING
                 """, mint)
-                
             status = "Already Known"
-                
-            # Check if a new record was added to tokens_seen
-            if result and "INSERT" in result and int(result.split()[1]) > 0:
-                # If this is a new token, add it to token_queue for processing
-                await conn.execute("""
-                    INSERT INTO token_queue(mint) 
-                    VALUES($1) 
-                    ON CONFLICT DO NOTHING
-                    """, mint)
-                    
-                new_tokens_added += 1
-                status = "Added to Queue ✓"
-                rich_log.info(f"record_tokens_from_swaps: Added new token {mint} to token_queue")
-                
-            # Add row to table if we created it
-            if 'token_table' in locals():
+            if rows_affected(result) > 0:
+                if not WALLET_ONLY_MODE:
+                    await conn.execute("""
+                        INSERT INTO token_queue(mint) 
+                        VALUES($1) 
+                        ON CONFLICT DO NOTHING
+                        """, mint)
+                    new_tokens_added += 1
+                    status = "Added to Queue ✓"
+                    rich_log.info(f"record_tokens_from_swaps: Added new token {mint} to token_queue")
+                else:
+                    status = "Seen (Wallet-Only Mode)"
+                    rich_log.info(f"record_tokens_from_swaps: Recorded new token {mint} in tokens_seen (WALLET_ONLY_MODE active, not added to queue)")
+            if token_table:
                 token_table.add_row(rich_log.token_name(mint), status)
-                
         except Exception as e:
             rich_log.error(f"record_tokens_from_swaps: Error processing token {mint}: {e}", exc_info=True)
-            
-            # Add error row to table if we created it
-            if 'token_table' in locals():
+            if token_table:
                 token_table.add_row(rich_log.token_name(mint), f"[red]Error: {str(e)[:30]}...[/red]")
-    
-    # Stop timer and get elapsed time        
     elapsed = rich_log.stop_timer("record_tokens")
-    
-    # Print token table if we created it
-    if 'token_table' in locals() and new_tokens_added > 0:
-        console.print(token_table)
-    
-    # Print summary
+    if token_table and new_tokens_added > 0:
+        dashboard.add_action(f"Tokens found in swaps: {len(unique_mints)}. New tokens added to queue: {new_tokens_added}", style="green")
     if new_tokens_added > 0:
-        console.print(Panel(
-            f"[bold cyan]New Tokens:[/bold cyan] [yellow]{new_tokens_added}[/yellow] of {len(unique_mints)} discovered\n"
-            f"[bold cyan]Time:[/bold cyan] [yellow]{elapsed:.3f}s[/yellow]",
-            title="[bold green]Token Discovery Complete[/bold green]",
-            border_style="green",
-            expand=False
-        ))
-            
-    rich_log.info(f"record_tokens_from_swaps: Added {new_tokens_added} new tokens to token_queue in {elapsed:.3f}s")
+        dashboard.add_action(f"Token discovery complete: {new_tokens_added} new tokens queued in {elapsed:.2f}s", style="green")
+    if WALLET_ONLY_MODE:
+        rich_log.info(f"record_tokens_from_swaps: Recorded {len(unique_mints) - (len(unique_mints) - rows_affected(result))} new tokens in tokens_seen (queueing disabled) in {elapsed:.3f}s")
+    else:
+        rich_log.info(f"record_tokens_from_swaps: Added {new_tokens_added} new tokens to token_queue in {elapsed:.3f}s")
     return new_tokens_added
 
 async def process_token(pool, session, mint):
     """
     Fetch holders for a token and enqueue their wallets into wallet_queue.
     Relies on helius_get_holders from helpers for Helius API call, rate limiting, and retries.
-    Args:
-        pool: asyncpg pool
-        session: aiohttp session
-        mint: token mint address
     """
-    # Start process timer
     timer = rich_log.start_timer(f"process_token_{mint}")
-    
     rich_log.info(f"process_token: Starting to process token {mint}")
-    
-    # Call helius_get_holders. It now returns a list of owner strings.
-    # The status_update lambda will pass messages to the stats object.
-    holders = await helius_get_holders(session, mint, 
+    rich_log.print_token_header(mint)
+    # Call helius_get_holders. Now returns (holders, error_message)
+    holders, error_message = await helius_get_holders(session, mint, 
                                        status_update=lambda msg, color=None: stats.set_status(msg, color or "magenta"),
-                                       top_n=250 # Process up to 250 largest token accounts
-                                       )
-    
+                                       top_n=250)
+    if error_message:
+        # Print the full error in the dashboard error panel and as an action
+        dashboard.add_error(f"Token {mint}: {error_message}")
+        dashboard.add_action(f"Token {mint}: {error_message}", style="red")
+        rich_log.warning(f"process_token: Error for token {mint}: {error_message}")
+        stats.set_status(f"[red]Error processing token {mint}: {error_message}[/red]", "red")
+        stats.add_error(f"Token {mint}: {error_message}")
+        stats.inc('total_tokens_processed', 1)
+        rich_log.stop_timer(f"process_token_{mint}")
+        return
     if not holders:
         rich_log.warning(f"process_token: No holders found for token {mint} by helius_get_holders (top_n=250).")
         stats.set_status(f"[red]No holders processed for token {mint} (empty list from helper)[/red]", "red")
         stats.add_error(f"Token {mint}: No holders found (empty list from helper)")
-        stats.inc('total_tokens_processed', 1) # Increment even if no holders, as we attempted to process it.
-        
-        # Stop timer
+        stats.inc('total_tokens_processed', 1)
         rich_log.stop_timer(f"process_token_{mint}")
         return
 
     rich_log.info(f"process_token: Found {len(holders)} holder wallets for token {mint}. Preparing to enqueue.")
     
-    # Create progress display for wallet operations
-    if len(holders) > 10:
-        progress = rich_log.create_progress(f"Processing {len(holders)} holders for {rich_log.token_name(mint)}")
-        task_id = progress.add_task("Adding wallets to queue...", total=len(holders))
-    else:
-        progress = None
+    # When updating status, use the stats object directly rather than Progress bars to avoid nested Live contexts
+    stats.set_status(f"[magenta]Processing {len(holders)} holders for token {mint}...[/magenta]", "magenta")
     
     new_wallets_actually_added = 0
     wallets_already_in_queue = 0
+    failed_wallet_count = 0
     
     try:
-        with progress if progress else rich_log.console:
+        # Process in batches to avoid too many database operations
+        batch_size = 100
+        total_batches = (len(holders) + batch_size - 1) // batch_size
+        
+        for batch_idx in range(total_batches):
+            start_idx = batch_idx * batch_size
+            end_idx = min(start_idx + batch_size, len(holders))
+            batch = holders[start_idx:end_idx]
+            
+            # Update processing status
+            stats.set_status(f"[magenta]Processing token {mint} - batch {batch_idx+1}/{total_batches} ({start_idx+1}-{end_idx}/{len(holders)})[/magenta]", "magenta")
+            
             async with pool.acquire() as conn:
-                # Record wallet-token relationships
-                for i, wallet_pk in enumerate(holders):
-                    if progress:
-                        progress.update(task_id, completed=i)
-                        
+                # Record wallet-token relationships for this batch
+                for wallet_pk in batch:
                     try:
                         # First, ensure the wallet is in wallets_seen table
                         await conn.execute("""
@@ -404,11 +646,8 @@ async def process_token(pool, session, mint):
                     except Exception as e:
                         rich_log.error(f"process_token: Error processing holder {wallet_pk} for token {mint}: {e}", exc_info=True)
                         stats.add_error(f"Token {mint}: Error processing holder {wallet_pk[:8]}...")
+                        failed_wallet_count += 1
                         # Continue with next holder
-                        
-                if progress:
-                    # Complete the progress bar
-                    progress.update(task_id, completed=len(holders), description="Holders processed!")
             
         stats.inc('total_new_wallets_found', new_wallets_actually_added)
         stats.inc('total_tokens_processed', 1)
@@ -424,12 +663,10 @@ async def process_token(pool, session, mint):
         wallet_summary.add_row("Total Holders", str(len(holders)))
         wallet_summary.add_row("New Wallets Added", str(new_wallets_actually_added))
         wallet_summary.add_row("Already in Queue", str(wallets_already_in_queue))
-        wallet_summary.add_row("Failed", str(len(holders) - new_wallets_actually_added - wallets_already_in_queue))
+        wallet_summary.add_row("Failed", str(failed_wallet_count))
         wallet_summary.add_row("Processing Time", f"{elapsed:.2f}s")
         
-        console.print(wallet_summary)
-        
-        rich_log.info(f"process_token: Successfully processed token {mint}. Added {new_wallets_actually_added} new wallets to the queue out of {len(holders)} holders in {elapsed:.2f}s.")
+        dashboard.add_action(f"Processed {len(holders)} holders for token {mint}. New wallets found: {new_wallets_actually_added}", style="green")
         stats.set_status(f"[green]Processed token {mint}.[/green] [cyan]New wallets found:[/cyan] [bold yellow]{new_wallets_actually_added}[/bold yellow]", "green")
     
     except Exception as e:
@@ -461,7 +698,7 @@ async def crawl_wallet(pool, wallet_pk: str):
         last_sig = None
         total_ops_for_wallet = 0
         fetch_pass = 0
-        MAX_FETCH_PASSES = 20
+        MAX_FETCH_PASSES = 100
         swaps_this_wallet = 0
         new_tokens_found = 0
         tokens_seen = set()
@@ -484,197 +721,148 @@ async def crawl_wallet(pool, wallet_pk: str):
                 
                 if result:
                     first_seen_at = result
-                    console.print(Panel(
-                        f"[bold cyan]Wallet:[/bold cyan] [yellow]{wallet_pk}[/yellow]\n"
-                        f"[bold cyan]First seen:[/bold cyan] [yellow]{first_seen_at.strftime('%Y-%m-%d %H:%M:%S')}[/yellow]",
-                        title="[bold blue]Crawling Wallet History[/bold blue]",
-                        border_style="blue",
-                        expand=False
-                    ))
+                    dashboard.add_action(f"Wallet {wallet_pk} first seen at {first_seen_at.strftime('%Y-%m-%d %H:%M:%S')}", style="cyan")
                     
         except Exception as e:
             rich_log.error(f"Error recording wallet {wallet_pk} in wallets_seen: {e}", exc_info=True)
             rich_log.print_error("Database Operation", f"Error recording wallet {wallet_pk}", str(e))
             # Continue with the crawl despite this error
         
-        # Create progress display for multi-pass fetching
-        if MAX_FETCH_PASSES > 3:
-            progress = rich_log.create_progress(f"Crawling wallet {wallet_pk}")
-            task_id = progress.add_task(f"Fetching transactions (max {MAX_FETCH_PASSES} passes)", total=MAX_FETCH_PASSES)
-        else:
-            progress = None
-        
         # Track fetch timing and results
         fetches = []
         
-        with progress if progress else rich_log.console:
-            while fetch_pass < MAX_FETCH_PASSES:
-                fetch_pass += 1
+        # When processing wallets, we'll log results inline rather than using a separate progress context
+        # This prevents nested Live display errors
+        
+        # Process each transaction batch
+        while fetch_pass < MAX_FETCH_PASSES:
+            fetch_pass += 1
+            
+            # Update status directly via stats
+            stats.set_status(f"[cyan]Crawling wallet:[/cyan] [bold]{wallet_pk}[/bold] [dim]pass {fetch_pass}/{MAX_FETCH_PASSES}[/dim]", "cyan")
                 
-                if progress:
-                    progress.update(task_id, completed=fetch_pass-1, description=f"Pass {fetch_pass}/{MAX_FETCH_PASSES}: {'With signature ' + last_sig[:8] + '...' if last_sig else 'Initial fetch'}")
+            # Track this fetch operation
+            fetch_timer = rich_log.start_timer(f"fetch_pass_{fetch_pass}_{wallet_pk}")
+            
+            try:
+                txs = await helius_get_txs(session, wallet_pk, before=last_sig, status_update=lambda msg, color=None: stats.set_status(msg, color or "cyan"))
+            except Exception as e:
+                rich_log.error(f"Wallet {wallet_pk}, pass {fetch_pass}: Unhandled exception from helius_get_txs: {e}", exc_info=True)
+                stats.set_status(f"[red]Error fetching transactions for wallet {wallet_pk}[/red]", "red")
+                stats.add_error(f"Wallet {wallet_pk}: {e}")
                 
-                stats.set_status(f"[cyan]Crawling wallet:[/cyan] [bold]{wallet_pk}[/bold] [dim]pass {fetch_pass}[/dim]", "cyan")
+                # Stop fetch timer
+                if f"fetch_pass_{fetch_pass}_{wallet_pk}" in rich_log.timers:
+                    rich_log.stop_timer(f"fetch_pass_{fetch_pass}_{wallet_pk}")
                 
-                if fetch_pass > 1:
-                    await asyncio.sleep(1.0)
-                    
-                # Track this fetch operation
-                fetch_timer = rich_log.start_timer(f"fetch_pass_{fetch_pass}_{wallet_pk}")
+                rich_log.print_error("Transaction Fetch", f"Error fetching transactions for {wallet_pk}", str(e))
+                break
                 
-                try:
-                    txs = await helius_get_txs(session, wallet_pk, before=last_sig, status_update=lambda msg, color=None: stats.set_status(msg, color or "cyan"))
-                except Exception as e:
-                    rich_log.error(f"Wallet {wallet_pk}, pass {fetch_pass}: Unhandled exception from helius_get_txs: {e}", exc_info=True)
-                    stats.set_status(f"[red]Error fetching transactions for wallet {wallet_pk}[/red]", "red")
-                    stats.add_error(f"Wallet {wallet_pk}: {e}")
-                    
-                    # Stop fetch timer
-                    if f"fetch_pass_{fetch_pass}_{wallet_pk}" in rich_log.timers:
-                        rich_log.stop_timer(f"fetch_pass_{fetch_pass}_{wallet_pk}")
-                        
-                    # Update progress if using it
-                    if progress:
-                        progress.update(task_id, description=f"Pass {fetch_pass}: Error fetching transactions")
-                    
-                    rich_log.print_error("Transaction Fetch", f"Error fetching transactions for {wallet_pk}", str(e))
-                    break
-                    
-                # Record fetch time
-                fetch_elapsed = rich_log.stop_timer(f"fetch_pass_{fetch_pass}_{wallet_pk}")
-                
-                # Handle empty results
-                if txs is None or not txs:
-                    rich_log.info(f"No transactions returned for wallet {wallet_pk} (pass {fetch_pass}, before: {last_sig}). Ending crawl.")
-                    
-                    # Update progress if using it
-                    if progress:
-                        progress.update(task_id, description=f"Pass {fetch_pass}: No more transactions")
-                    
-                    # Add to fetch stats
-                    fetches.append({
-                        "pass": fetch_pass,
-                        "time": fetch_elapsed,
-                        "tx_count": 0,
-                        "status": "No transactions"
-                    })
-                    break
+            # Record fetch time
+            fetch_elapsed = rich_log.stop_timer(f"fetch_pass_{fetch_pass}_{wallet_pk}")
+            
+            # Handle empty results
+            if txs is None or not txs:
+                rich_log.info(f"No transactions returned for wallet {wallet_pk} (pass {fetch_pass}, before: {last_sig}). Ending crawl.")
                 
                 # Add to fetch stats
                 fetches.append({
                     "pass": fetch_pass,
                     "time": fetch_elapsed,
-                    "tx_count": len(txs),
-                    "status": "Success"
+                    "tx_count": 0,
+                    "status": "No transactions"
                 })
+                break
+            
+            # Add to fetch stats
+            fetches.append({
+                "pass": fetch_pass,
+                "time": fetch_elapsed,
+                "tx_count": len(txs),
+                "status": "Success"
+            })
+            
+            # Start timer for extraction
+            extract_timer = rich_log.start_timer(f"extract_pass_{fetch_pass}_{wallet_pk}")
+            
+            # Update status
+            stats.set_status(f"[cyan]Extracting swaps for wallet:[/cyan] [bold]{wallet_pk}[/bold] [dim]pass {fetch_pass}/{MAX_FETCH_PASSES}[/dim]", "cyan")
+            
+            try:
+                ops_rows, new_last_sig = extract_swaps(txs, wallet_pk)
+                if new_last_sig:
+                    last_sig = new_last_sig
+            except Exception as e:
+                rich_log.error(f"Wallet {wallet_pk}, pass {fetch_pass}: Error calling extract_swaps: {e}", exc_info=True)
+                stats.set_status(f"[red]Error extracting swaps for wallet {wallet_pk}[/red]", "red")
+                stats.add_error(f"Wallet {wallet_pk}: {e}")
                 
-                # Added sleep after successful helius_get_txs call as per user suggestion
-                await asyncio.sleep(0.15)
-
-                # Start timer for extraction
-                extract_timer = rich_log.start_timer(f"extract_pass_{fetch_pass}_{wallet_pk}")
+                # Stop extract timer
+                if f"extract_pass_{fetch_pass}_{wallet_pk}" in rich_log.timers:
+                    rich_log.stop_timer(f"extract_pass_{fetch_pass}_{wallet_pk}")
+                    
+                rich_log.print_error("Swap Extraction", f"Error extracting swaps for {wallet_pk}", str(e))
+                break
                 
-                # Update progress if using it
-                if progress:
-                    progress.update(task_id, description=f"Pass {fetch_pass}: Extracting swaps from {len(txs)} transactions...")
+            # Record extraction time
+            extract_elapsed = rich_log.stop_timer(f"extract_pass_{fetch_pass}_{wallet_pk}")
+            
+            # Update status with results 
+            if ops_rows:
+                stats.set_status(f"[green]Found {len(ops_rows)} swaps for wallet:[/green] [bold]{wallet_pk}[/bold] [dim]pass {fetch_pass}/{MAX_FETCH_PASSES}[/dim]", "green")
+            else:
+                stats.set_status(f"[yellow]No swaps found for wallet:[/yellow] [bold]{wallet_pk}[/bold] [dim]pass {fetch_pass}/{MAX_FETCH_PASSES}[/dim]", "yellow")
+            
+            if ops_rows:
+                # Start timer for database operations
+                db_timer = rich_log.start_timer(f"db_pass_{fetch_pass}_{wallet_pk}")
                 
                 try:
-                    ops_rows, new_last_sig = extract_swaps(txs, wallet_pk)
-                    if new_last_sig:
-                        last_sig = new_last_sig
+                    async with pool.acquire() as conn:
+                        await safe_insert_trades(conn, ops_rows, wallet_pk)
+                        # Record and enqueue new tokens from these swaps
+                        tokens_added = await record_tokens_from_swaps(conn, ops_rows)
+                        new_tokens_found += tokens_added
+                        if tokens_added > 0:
+                            stats.inc('total_new_tokens_found', tokens_added)
+                            
+                    total_ops_for_wallet += len(ops_rows)
+                    swaps_this_wallet += len(ops_rows)
+                    stats.inc('total_swaps_found', len(ops_rows))
+                    
+                    # Collect token information
+                    for row in ops_rows:
+                        mint_in, mint_out = row[2], row[3]
+                        if mint_in:
+                            tokens_seen.add(mint_in)
+                        if mint_out:
+                            tokens_seen.add(mint_out)
+                            
                 except Exception as e:
-                    rich_log.error(f"Wallet {wallet_pk}, pass {fetch_pass}: Error calling extract_swaps: {e}", exc_info=True)
-                    stats.set_status(f"[red]Error extracting swaps for wallet {wallet_pk}[/red]", "red")
+                    rich_log.error(f"Wallet {wallet_pk}, pass {fetch_pass}: DB insertion failed: {e}", exc_info=True)
+                    stats.set_status(f"[red]DB error for wallet {wallet_pk}[/red]", "red")
                     stats.add_error(f"Wallet {wallet_pk}: {e}")
                     
-                    # Stop extract timer
-                    if f"extract_pass_{fetch_pass}_{wallet_pk}" in rich_log.timers:
-                        rich_log.stop_timer(f"extract_pass_{fetch_pass}_{wallet_pk}")
-                        
-                    # Update progress if using it
-                    if progress:
-                        progress.update(task_id, description=f"Pass {fetch_pass}: Error extracting swaps")
-                        
-                    rich_log.print_error("Swap Extraction", f"Error extracting swaps for {wallet_pk}", str(e))
-                    break
-                    
-                # Record extraction time
-                extract_elapsed = rich_log.stop_timer(f"extract_pass_{fetch_pass}_{wallet_pk}")
-                
-                # Update progress if using it
-                if progress and ops_rows:
-                    progress.update(task_id, description=f"Pass {fetch_pass}: Found {len(ops_rows)} swaps")
-                elif progress:
-                    progress.update(task_id, description=f"Pass {fetch_pass}: No swaps in these transactions")
-                
-                if ops_rows:
-                    # Start timer for database operations
-                    db_timer = rich_log.start_timer(f"db_pass_{fetch_pass}_{wallet_pk}")
-                    
-                    try:
-                        async with pool.acquire() as conn:
-                            await safe_insert_trades(conn, ops_rows, wallet_pk)
-                            # Record and enqueue new tokens from these swaps
-                            tokens_added = await record_tokens_from_swaps(conn, ops_rows)
-                            new_tokens_found += tokens_added
-                            if tokens_added > 0:
-                                stats.inc('total_new_tokens_found', tokens_added)
-                                
-                        total_ops_for_wallet += len(ops_rows)
-                        swaps_this_wallet += len(ops_rows)
-                        stats.inc('total_swaps_found', len(ops_rows))
-                        
-                        # Collect token information
-                        for row in ops_rows:
-                            mint_in, mint_out = row[2], row[3]
-                            if mint_in:
-                                tokens_seen.add(mint_in)
-                            if mint_out:
-                                tokens_seen.add(mint_out)
-                                
-                    except Exception as e:
-                        rich_log.error(f"Wallet {wallet_pk}, pass {fetch_pass}: DB insertion failed: {e}", exc_info=True)
-                        stats.set_status(f"[red]DB error for wallet {wallet_pk}[/red]", "red")
-                        stats.add_error(f"Wallet {wallet_pk}: {e}")
-                        
-                        # Stop db timer
-                        if f"db_pass_{fetch_pass}_{wallet_pk}" in rich_log.timers:
-                            rich_log.stop_timer(f"db_pass_{fetch_pass}_{wallet_pk}")
-                            
-                        # Update progress if using it
-                        if progress:
-                            progress.update(task_id, description=f"Pass {fetch_pass}: Database error")
-                            
-                        rich_log.print_error("Database Operation", f"Error inserting swaps for {wallet_pk}", str(e))
-                        break
-                        
-                    # Record database time if timer was started
+                    # Stop db timer
                     if f"db_pass_{fetch_pass}_{wallet_pk}" in rich_log.timers:
-                        db_elapsed = rich_log.stop_timer(f"db_pass_{fetch_pass}_{wallet_pk}")
-                
-                # Check if we reached the end of the transaction history
-                if len(txs) < 100:
-                    rich_log.info(f"Fetched less than 100 transactions ({len(txs)}) for wallet {wallet_pk}. Assuming end of history.")
-                    
-                    # Update progress if using it
-                    if progress:
-                        progress.update(task_id, completed=fetch_pass, description=f"Pass {fetch_pass}: Reached end of history ({len(txs)} txs)")
+                        rich_log.stop_timer(f"db_pass_{fetch_pass}_{wallet_pk}")
                         
+                    rich_log.print_error("Database Operation", f"Error inserting swaps for {wallet_pk}", str(e))
                     break
                     
-                # Check for missing last_sig
-                if not last_sig:
-                    rich_log.warning(f"last_sig became None for wallet {wallet_pk} unexpectedly. Breaking.")
-                    
-                    # Update progress if using it
-                    if progress:
-                        progress.update(task_id, description=f"Pass {fetch_pass}: Missing pagination signature")
-                        
-                    break
+                # Record database time if timer was started
+                if f"db_pass_{fetch_pass}_{wallet_pk}" in rich_log.timers:
+                    db_elapsed = rich_log.stop_timer(f"db_pass_{fetch_pass}_{wallet_pk}")
+            
+            # Check if we reached the end of the transaction history
+            if len(txs) < 100:
+                rich_log.info(f"Fetched less than 100 transactions ({len(txs)}) for wallet {wallet_pk}. Assuming end of history.")
+                break
                 
-            # Complete the progress
-            if progress:
-                progress.update(task_id, completed=MAX_FETCH_PASSES, description=f"Wallet crawl complete: {swaps_this_wallet} swaps found")
+            # Check for missing last_sig
+            if not last_sig:
+                rich_log.warning(f"last_sig became None for wallet {wallet_pk} unexpectedly. Breaking.")
+                break
                 
         # Increment stats
         stats.inc('total_wallets_crawled', 1)
@@ -698,7 +886,7 @@ async def crawl_wallet(pool, wallet_pk: str):
                     fetch["status"]
                 )
                 
-            console.print(fetch_table)
+            dashboard.add_action(f"Transaction fetch summary: {sum(f['tx_count'] for f in fetches)} transactions in {total_elapsed/60:.2f} min", style="cyan")
         
         # Create token summary table if tokens found
         if tokens_seen:
@@ -714,20 +902,10 @@ async def crawl_wallet(pool, wallet_pk: str):
             if len(tokens_seen) > 10:
                 token_table.add_row(f"... {len(tokens_seen) - 10} more ...", "")
                 
-            console.print(token_table)
+            dashboard.add_action(f"Tokens found in swaps: {len(tokens_seen)}. New tokens added: {new_tokens_found}", style="green")
         
         # Print wallet crawl summary
-        console.print(Panel(
-            f"[bold cyan]Wallet:[/bold cyan] [yellow]{wallet_pk}[/yellow]\n"
-            f"[bold cyan]Transactions processed:[/bold cyan] [yellow]{sum(f['tx_count'] for f in fetches)}[/yellow]\n"
-            f"[bold cyan]Swaps found:[/bold cyan] [yellow]{swaps_this_wallet}[/yellow]\n"
-            f"[bold cyan]Tokens involved:[/bold cyan] [yellow]{len(tokens_seen)}[/yellow]\n"
-            f"[bold cyan]New tokens discovered:[/bold cyan] [yellow]{new_tokens_found}[/yellow]\n"
-            f"[bold cyan]Total time:[/bold cyan] [yellow]{total_elapsed:.2f}s[/yellow]",
-            title="[bold green]Wallet Crawl Complete[/bold green]",
-            border_style="green",
-            expand=False
-        ))
+        dashboard.add_action(f"Wallet {wallet_pk} crawl complete. Transactions processed: {sum(f['tx_count'] for f in fetches)}. Swaps found: {swaps_this_wallet}. New tokens discovered: {new_tokens_found}", style="green")
         
         # Update status message
         if new_tokens_found > 0:
@@ -772,14 +950,7 @@ async def seed_wallet_queue_with_conn(conn):
     elapsed = rich_log.stop_timer("seed_wallets")
     
     # Print summary
-    console.print(Panel(
-        f"[bold cyan]Success:[/bold cyan] [green]{success_count}[/green] wallets\n"
-        f"[bold cyan]Failed:[/bold cyan] [red]{failure_count}[/red] wallets\n"
-        f"[bold cyan]Time:[/bold cyan] [yellow]{elapsed:.3f}s[/yellow]",
-        title="[bold green]Wallet Queue Seeded[/bold green]",
-        border_style="green",
-        expand=False
-    ))
+    dashboard.add_action(f"Success: {success_count} wallets seeded. Failed: {failure_count} wallets not seeded. Time: {elapsed:.3f}s", style="green")
 
 async def seed_token_queue_with_conn(conn):
     """Seed the token_queue table with fallback tokens using a provided connection."""
@@ -818,24 +989,10 @@ async def seed_token_queue_with_conn(conn):
     
     # Print summary
     if failure_count == 0:
-        console.print(Panel(
-            f"[bold cyan]Success:[/bold cyan] [green]{success_count}[/green] tokens\n"
-            f"[bold cyan]Time:[/bold cyan] [yellow]{elapsed:.3f}s[/yellow]",
-            title="[bold green]Token Queue Seeded[/bold green]",
-            border_style="green",
-            expand=False
-        ))
+        dashboard.add_action(f"Success: {success_count} tokens seeded. Time: {elapsed:.3f}s", style="green")
     else:
         error_list = "\n".join(f"[red]• {err}[/red]" for err in errors)
-        console.print(Panel(
-            f"[bold cyan]Success:[/bold cyan] [green]{success_count}[/green] tokens\n"
-            f"[bold cyan]Failed:[/bold cyan] [red]{failure_count}[/red] tokens\n"
-            f"[bold cyan]Time:[/bold cyan] [yellow]{elapsed:.3f}s[/yellow]\n\n"
-            f"{error_list}",
-            title="[bold yellow]Token Queue Seeding Partial[/bold yellow]",
-            border_style="yellow",
-            expand=False
-        ))
+        dashboard.add_error(f"Success: {success_count} tokens seeded. Failed: {failure_count} tokens not seeded. Time: {elapsed:.3f}s\n\n{error_list}")
 
 async def reseed_if_needed(pool):
     """Check if both queues are empty and reseed them if necessary."""
@@ -846,27 +1003,24 @@ async def reseed_if_needed(pool):
     
     async with pool.acquire() as conn:
         wcnt = await conn.fetchval("SELECT COUNT(*) FROM wallet_queue")
-        tcnt = await conn.fetchval("SELECT COUNT(*) FROM token_queue")
+        tcnt = await conn.fetchval("SELECT COUNT(*) FROM token_queue") if not WALLET_ONLY_MODE else 0 # Skip token count if wallet only
         
         # Print queue status
-        console.print(Panel(
-            f"[bold cyan]Wallet Queue:[/bold cyan] [yellow]{wcnt}[/yellow] entries\n"
-            f"[bold cyan]Token Queue:[/bold cyan] [yellow]{tcnt}[/yellow] entries",
-            title="[bold blue]Queue Status[/bold blue]",
-            border_style="blue",
-            expand=False
-        ))
+        if WALLET_ONLY_MODE:
+            dashboard.add_action(f"Wallet Queue: {wcnt} entries. (Token Queue disabled in WALLET_ONLY_MODE)", style="cyan")
+        else:
+            dashboard.add_action(f"Wallet Queue: {wcnt} entries. Token Queue: {tcnt} entries", style="cyan")
         
-        if wcnt == 0 and tcnt == 0:
-            rich_log.info("Both queues empty, reseeding...")
+        if wcnt == 0 and (tcnt == 0 or WALLET_ONLY_MODE): # If wallet queue is empty, and either token queue is empty or we are in wallet-only mode
+            rich_log.info("Wallet queue empty, reseeding wallets...")
+            if not WALLET_ONLY_MODE and tcnt == 0:
+                 rich_log.info("Token queue also empty, reseeding tokens...")
             
             # Print reseeding notice
-            console.print(Panel(
-                "[bold yellow]Both queues are empty. Initiating reseeding procedure...[/bold yellow]",
-                title="[bold yellow]Reseeding Required[/bold yellow]",
-                border_style="yellow",
-                expand=False
-            ))
+            if WALLET_ONLY_MODE:
+                dashboard.add_action("Wallet queue is empty. Initiating wallet reseeding procedure...", style="yellow")
+            else:
+                dashboard.add_action("Both queues are empty. Initiating reseeding procedure...", style="yellow")
             
             # Start reseeding timer
             reseed_timer = rich_log.start_timer("reseed_operation")
@@ -880,30 +1034,26 @@ async def reseed_if_needed(pool):
                 "INSERT INTO wallet_queue(wallet_pk) VALUES($1) ON CONFLICT DO NOTHING",
                 [(w,) for w in FALLBACK_WALLETS]
             )
-            # Seed tokens
-            await conn.executemany(
-                "INSERT INTO tokens_seen(mint) VALUES($1) ON CONFLICT DO NOTHING",
-                [(t,) for t in FALLBACK_TOKENS]
-            )
-            await conn.executemany(
-                "INSERT INTO token_queue(mint) VALUES($1) ON CONFLICT DO NOTHING",
-                [(t,) for t in FALLBACK_TOKENS]
-            )
+            # Seed tokens only if not in WALLET_ONLY_MODE
+            if not WALLET_ONLY_MODE:
+                await conn.executemany(
+                    "INSERT INTO tokens_seen(mint) VALUES($1) ON CONFLICT DO NOTHING",
+                    [(t,) for t in FALLBACK_TOKENS]
+                )
+                await conn.executemany(
+                    "INSERT INTO token_queue(mint) VALUES($1) ON CONFLICT DO NOTHING",
+                    [(t,) for t in FALLBACK_TOKENS]
+                )
             
             # Stop reseeding timer
             reseed_elapsed = rich_log.stop_timer("reseed_operation")
             
-            rich_log.info(f"Both queues empty → reseeded {len(FALLBACK_WALLETS)} wallets, {len(FALLBACK_TOKENS)} tokens in {reseed_elapsed:.3f}s")
-            
-            # Print reseeding success
-            console.print(Panel(
-                f"[bold cyan]Wallets reseeded:[/bold cyan] [yellow]{len(FALLBACK_WALLETS)}[/yellow]\n"
-                f"[bold cyan]Tokens reseeded:[/bold cyan] [yellow]{len(FALLBACK_TOKENS)}[/yellow]\n"
-                f"[bold cyan]Time:[/bold cyan] [yellow]{reseed_elapsed:.3f}s[/yellow]",
-                title="[bold green]Reseeding Complete[/bold green]",
-                border_style="green",
-                expand=False
-            ))
+            if WALLET_ONLY_MODE:
+                rich_log.info(f"Wallet queue empty → reseeded {len(FALLBACK_WALLETS)} wallets in {reseed_elapsed:.3f}s")
+                dashboard.add_action(f"Wallets reseeded: {len(FALLBACK_WALLETS)}. Time: {reseed_elapsed:.3f}s", style="green")
+            else:
+                rich_log.info(f"Both queues empty → reseeded {len(FALLBACK_WALLETS)} wallets, {len(FALLBACK_TOKENS)} tokens in {reseed_elapsed:.3f}s")
+                dashboard.add_action(f"Wallets reseeded: {len(FALLBACK_WALLETS)}. Tokens reseeded: {len(FALLBACK_TOKENS)}. Time: {reseed_elapsed:.3f}s", style="green")
         
     # Stop check timer
     rich_log.stop_timer("check_reseed")
@@ -938,13 +1088,7 @@ async def pop_wallet(pool):
             rich_log.info(f"Successfully popped wallet: {pk} in {elapsed:.3f}s")
             
             # Print pop success (optional if too verbose)
-            console.print(Panel(
-                f"[bold cyan]Wallet:[/bold cyan] [yellow]{pk}[/yellow]\n"
-                f"[bold cyan]Time:[/bold cyan] [yellow]{elapsed:.3f}s[/yellow]",
-                title="[bold green]Wallet Popped from Queue[/bold green]",
-                border_style="green",
-                expand=False
-            ))
+            dashboard.add_action(f"Wallet {pk} popped from queue in {elapsed:.3f}s", style="green")
             
             return pk
         except Exception as e:
@@ -987,13 +1131,7 @@ async def pop_token(pool):
             rich_log.info(f"Successfully popped token: {mint} in {elapsed:.3f}s")
             
             # Print pop success (optional if too verbose)
-            console.print(Panel(
-                f"[bold cyan]Token:[/bold cyan] [yellow]{rich_log.token_name(mint)}[/yellow] [dim]({mint})[/dim]\n"
-                f"[bold cyan]Time:[/bold cyan] [yellow]{elapsed:.3f}s[/yellow]",
-                title="[bold green]Token Popped from Queue[/bold green]",
-                border_style="green",
-                expand=False
-            ))
+            dashboard.add_action(f"Token {rich_log.token_name(mint)} ({mint}) popped from queue in {elapsed:.3f}s", style="green")
             
             return mint
         except Exception as e:
@@ -1014,12 +1152,7 @@ async def create_schema(pool):
     rich_log.info("Creating or ensuring schema tables exist")
     
     # Print schema creation header
-    console.print(Panel(
-        "[bold cyan]Creating or ensuring all required database tables exist...[/bold cyan]",
-        title="[bold blue]Schema Initialization[/bold blue]",
-        border_style="blue",
-        expand=False
-    ))
+    dashboard.add_action("Creating or ensuring all required database tables exist...", style="cyan")
     
     # Define tables to create with descriptions
     tables = [
@@ -1094,9 +1227,7 @@ async def create_schema(pool):
         for table_name, description in tables:
             table.add_row(table_name, description)
             
-        console.print(table)
-        
-        rich_log.info(f"Schema tables created or verified in {elapsed:.3f}s")
+        dashboard.add_action("Schema tables created or verified", style="green")
         
     except Exception as e:
         rich_log.critical(f"Failed to create or verify schema tables: {e}", exc_info=True)
@@ -1109,188 +1240,492 @@ async def create_schema(pool):
         rich_log.print_error("Schema Creation", "Failed to create database schema", str(e))
         raise
 
+async def process_wallet_chunk(pool, wallets, semaphore):
+    """Process a chunk of wallets concurrently.
+    
+    Args:
+        pool: The database connection pool.
+        wallets: A list of wallet public keys to process.
+        semaphore: The semaphore to limit concurrent processing.
+        
+    Returns:
+        A dictionary mapping wallet keys to processing results including:
+        - success: Boolean indicating if the processing was successful
+        - swaps_found: Number of swaps found for the wallet
+        - error: Error message if processing failed
+    """
+    chunk_timer = rich_log.start_timer(f"chunk_{len(wallets)}_wallets")
+    rich_log.info(f"Processing chunk of {len(wallets)} wallets")
+    dashboard.add_action(f"Starting chunk of {len(wallets)} wallets", style="cyan")
+    
+    # Create a detailed progress table for this chunk
+    chunk_table = Table(title=f"Wallet Chunk ({len(wallets)} wallets)", box=ROUNDED, border_style="blue")
+    chunk_table.add_column("Wallet", style="cyan")
+    chunk_table.add_column("Status", style="yellow")
+    chunk_table.add_column("Swaps", style="green")
+    chunk_table.add_column("Time (s)", style="blue")
+    chunk_table.add_column("Error", style="red")
+    
+    # Results dictionary with detailed info per wallet
+    results = {}
+    
+    async with aiohttp.ClientSession() as session:
+        tasks = []
+        wallet_timers = {}
+        
+        for wallet_pk in wallets:
+            # Start timer for this wallet
+            wallet_timers[wallet_pk] = rich_log.start_timer(f"wallet_{wallet_pk}")
+            
+            # Use the semaphore to limit concurrency within the chunk
+            task = asyncio.create_task(
+                _process_wallet_with_semaphore(pool, session, wallet_pk, semaphore)
+            )
+            tasks.append((wallet_pk, task))
+        
+        # Process all tasks in the chunk
+        for wallet_pk, task in tasks:
+            try:
+                # Wait for this specific task to complete
+                swaps_found, new_wallets_found = await task
+                
+                # Record success in results
+                results[wallet_pk] = {
+                    "success": True,
+                    "swaps_found": swaps_found,
+                    "new_wallets_found": new_wallets_found,
+                    "error": None
+                }
+                
+                # Record processing time
+                elapsed = rich_log.stop_timer(f"wallet_{wallet_pk}")
+                results[wallet_pk]["time"] = elapsed
+                
+                # Add to summary table
+                chunk_table.add_row(
+                    wallet_pk[:12] + "...",
+                    "[green]Success[/green]",
+                    str(swaps_found),
+                    f"{elapsed:.2f}",
+                    ""
+                )
+                
+                rich_log.info(f"Successfully processed wallet {wallet_pk} in {elapsed:.2f}s. Found {swaps_found} swaps.")
+                
+            except Exception as e:
+                # Record error in results
+                results[wallet_pk] = {
+                    "success": False,
+                    "swaps_found": 0,
+                    "new_wallets_found": 0,
+                    "error": str(e)
+                }
+                
+                # Record processing time if timer exists
+                if f"wallet_{wallet_pk}" in rich_log.timers:
+                    elapsed = rich_log.stop_timer(f"wallet_{wallet_pk}")
+                    results[wallet_pk]["time"] = elapsed
+                else:
+                    results[wallet_pk]["time"] = 0.0
+                    
+                # Add to summary table
+                chunk_table.add_row(
+                    wallet_pk[:12] + "...",
+                    "[red]Failed[/red]",
+                    "0",
+                    f"{results[wallet_pk]['time']:.2f}",
+                    str(e)[:30] + "..." if len(str(e)) > 30 else str(e)
+                )
+                
+                rich_log.error(f"Error processing wallet {wallet_pk}: {e}")
+                stats.add_error(f"Error processing wallet {wallet_pk}: {e}")
+                dashboard.set_status(f"[red]Error processing wallet {wallet_pk}[/red]", color="red")
+    
+    # Calculate chunk success rate
+    success_count = sum(1 for r in results.values() if r["success"])
+    total_swaps = sum(r["swaps_found"] for r in results.values())
+    total_new_wallets = sum(r["new_wallets_found"] for r in results.values())
+    
+    # Stop the overall chunk timer
+    chunk_elapsed = rich_log.stop_timer(f"chunk_{len(wallets)}_wallets")
+    
+    # Log performance metrics
+    wallets_per_second = len(wallets) / chunk_elapsed if chunk_elapsed > 0 else 0
+    swaps_per_second = total_swaps / chunk_elapsed if chunk_elapsed > 0 else 0
+    
+    rich_log.info(f"Completed chunk of {len(wallets)} wallets in {chunk_elapsed:.2f}s: {success_count} successes, {len(wallets) - success_count} failures")
+    rich_log.info(f"Performance: {wallets_per_second:.2f} wallets/sec, {swaps_per_second:.2f} swaps/sec")
+    
+    # Display chunk summary in dashboard
+    dashboard.add_action(f"Completed chunk: {success_count}/{len(wallets)} wallets successful, {total_swaps} swaps found, {wallets_per_second:.2f} wallets/sec", style="green")
+    
+    # Return the detailed results dictionary
+    return results
+
+async def _process_wallet_with_semaphore(pool, session, wallet_pk, semaphore):
+    """Helper function to process a wallet with semaphore control.
+    Returns tuple of (swaps_found, new_wallets_found)
+    """
+    async with semaphore:
+        try:
+            # Get initial stats to calculate differences
+            swaps_before = stats.total_swaps_found
+            wallets_before = stats.total_new_wallets_found
+            
+            # Process the wallet
+            await crawl_wallet(pool, wallet_pk)
+            
+            # Calculate stats differences
+            swaps_found = stats.total_swaps_found - swaps_before
+            new_wallets_found = stats.total_new_wallets_found - wallets_before
+            
+            return swaps_found, new_wallets_found
+        except Exception as e:
+            # Log the error but allow it to be caught by the caller
+            rich_log.error(f"Error in _process_wallet_with_semaphore for {wallet_pk}: {e}", exc_info=True)
+            raise
+
 async def main():
     """Main loop for the crawler. Fetches wallets from a queue and crawls them."""
-    # Print startup header
-    console.print(Panel(
-        "[bold cyan]Solana Token-Centric Crawler[/bold cyan]\n"
-        "[yellow]Discovering tokens and wallets across the Solana ecosystem[/yellow]",
-        title="[bold magenta]Crypto Pipeline[/bold magenta]",
-        border_style="magenta", 
-        expand=False
-    ))
+    # Parse command line arguments
+    parser = argparse.ArgumentParser(description="Solana Token-Centric Crawler")
+    parser.add_argument("--instance-id", type=int, default=0, help="Instance ID for running multiple crawlers")
+    parser.add_argument("--coordinator", action="store_true", help="Enable coordinator integration")
+    args = parser.parse_args()
     
+    # Override environment variables with command line args
+    global USE_COORDINATOR, INSTANCE_ID
+    USE_COORDINATOR = args.coordinator or USE_COORDINATOR
+    INSTANCE_ID = args.instance_id
+    
+    # Use the instance ID in dashboard and logs
+    instance_suffix = f" (Instance #{INSTANCE_ID})" if INSTANCE_ID > 0 else ""
+    
+    # Print startup header with instance ID and coordinator mode
+    dashboard.add_action(f"Startup: Solana Token-Centric Crawler{instance_suffix} {' (Coordinator Mode)' if USE_COORDINATOR else ''}", style="magenta")
+    dashboard.set_status("[yellow]Starting up...[/yellow]", color="yellow")
+
     # Start main timer for session
     session_timer = rich_log.start_timer("main_session")
-    
+
     if not DB:
-        rich_log.critical("DB_URL not set. Crawler cannot start. Please set the DB_URL environment variable.")
-        
-        # Print error message
-        console.print(Panel(
-            "[bold red]Database connection string (DB_URL) is not set![/bold red]\n"
-            "Please set the DB_URL environment variable and restart the crawler.",
-            title="[bold red]Critical Error[/bold red]",
-            border_style="red",
-            expand=False
-        ))
+        rich_log.critical(f"DB_URL not set{instance_suffix}. Crawler cannot start. Please set the DB_URL environment variable.")
+        dashboard.set_status("[red]Database connection string (DB_URL) is not set![/red]", color="red")
+        dashboard.add_error("DB_URL is not set!")
+        with Live(dashboard.render(), refresh_per_second=4, console=console):
+            await asyncio.sleep(3)
         return
-        
+
     try:
         # Create connection pool
         pool_timer = rich_log.start_timer("create_pool")
-        rich_log.info("Creating database connection pool")
+        rich_log.info(f"Creating database connection pool{instance_suffix}")
+        dashboard.set_status("[cyan]Connecting to database...[/cyan]", color="cyan")
         
-        pool = await asyncpg.create_pool(DB, min_size=4, max_size=16, command_timeout=60)
+        # Use optimized pool size - more connections for better throughput
+        # For multiple instances, reduce the min_size to avoid exhausting connections
+        min_pool_size = max(5, 20 // max(1, INSTANCE_ID))  # Scale down for multiple instances
+        max_pool_size = max(20, 100 // max(1, INSTANCE_ID))  # Scale down for multiple instances
         
-        # Stop pool timer
+        # If using coordinator, increase min pool size for better responsiveness
+        if USE_COORDINATOR:
+            min_pool_size = max(min_pool_size, 10)
+        
+        pool = await asyncpg.create_pool(
+            DB,
+            min_size=min_pool_size,
+            max_size=max_pool_size,
+            command_timeout=60
+        )
+        
         pool_elapsed = rich_log.stop_timer("create_pool")
-        rich_log.info(f"Database pool created in {pool_elapsed:.3f}s")
-        
-        # Print connection success
-        console.print(Panel(
-            f"[bold cyan]Database:[/bold cyan] [yellow]PostgreSQL[/yellow]\n"
-            f"[bold cyan]Pool size:[/bold cyan] [yellow]4-16 connections[/yellow]\n"
-            f"[bold cyan]Connection time:[/bold cyan] [yellow]{pool_elapsed:.3f}s[/yellow]",
-            title="[bold green]Database Connected[/bold green]",
-            border_style="green",
-            expand=False
-        ))
-        
+        rich_log.info(f"Database pool created in {pool_elapsed:.3f}s{instance_suffix} (min={min_pool_size}, max={max_pool_size})")
+        dashboard.add_action(f"Database connected in {pool_elapsed:.2f}s (pool: {min_pool_size}-{max_pool_size})", style="green")
+        dashboard.set_status("[green]Database connected![/green]", color="green")
     except Exception as e:
         rich_log.critical(f"Failed to create database pool: {e}")
-        
-        # Print error message
-        rich_log.print_error("Database Connection", "Failed to create connection pool", str(e))
+        dashboard.set_status("[red]Failed to create connection pool![/red]", color="red")
+        dashboard.add_error(f"Failed to create connection pool: {e}")
+        with Live(dashboard.render(), refresh_per_second=4, console=console):
+            await asyncio.sleep(1)
         return
-        
+
     # Create necessary schema tables
     try:
+        dashboard.set_status("[cyan]Creating/ensuring schema tables...[/cyan]", color="cyan")
         await create_schema(pool)
+        dashboard.add_action("Schema tables created/verified", style="green")
+        dashboard.set_status("[green]Schema ready![/green]", color="green")
     except Exception as e:
         rich_log.critical(f"Failed to initialize schema: {e}")
-        
-        # Print error message
-        rich_log.print_error("Schema Initialization", "Failed to create required tables", str(e))
+        dashboard.set_status("[red]Failed to create required tables![/red]", color="red")
+        dashboard.add_error(f"Failed to create required tables: {e}")
+        with Live(dashboard.render(), refresh_per_second=4, console=console):
+            await asyncio.sleep(3)
         return
-        
-    # Live dashboard: stats table + status panel
-    layout = Layout()
-    layout.split_column(
-        Layout(name="upper", ratio=2),
-        Layout(name="middle", ratio=1),
-        Layout(name="lower", ratio=1)
-    )
-    layout["upper"].update(stats.summary_table())
-    layout["middle"].update(stats.status_panel())
-    layout["lower"].update(stats.error_panel())
     
-    # Create two separate worker pools
-    wallet_semaphore = asyncio.Semaphore(3)  # Limit REST API calls when processing wallets
-    token_semaphore = asyncio.Semaphore(5)   # Limit RPC calls when processing tokens
-    
-    with Live(layout, refresh_per_second=4, console=console, transient=True) as live:
-        async with aiohttp.ClientSession() as session:
-            while True:
-                try:
-                    stats.set_status("[yellow]Checking queues and reseeding if needed...[/yellow]", "yellow")
-                    layout["middle"].update(stats.status_panel())
-                    layout["lower"].update(stats.error_panel())
-                    live.update(layout)
-                    await reseed_if_needed(pool)
+    # Initialize coordinator client if enabled
+    global coordinator_client
+    if USE_COORDINATOR:
+        try:
+            dashboard.set_status("[cyan]Initializing coordinator integration...[/cyan]", color="cyan")
+            coordinator_client = CoordinatorClient(INSTANCE_ID, pool)
+            registration_success = await coordinator_client.register()
+            
+            if registration_success:
+                coordinator_client.start_heartbeat()
+                dashboard.add_action(f"Coordinator integration active for instance {INSTANCE_ID}", style="green")
+                dashboard.set_status("[green]Coordinator integration ready![/green]", color="green")
+            else:
+                rich_log.warning("Failed to register with coordinator. Continuing in standalone mode.")
+                dashboard.add_action("Failed to register with coordinator. Continuing in standalone mode.", style="yellow")
+                dashboard.set_status("[yellow]Coordinator registration failed. Using standalone mode.[/yellow]", color="yellow")
+                USE_COORDINATOR = False
+                coordinator_client = None
+        except Exception as e:
+            rich_log.error(f"Error initializing coordinator: {e}")
+            dashboard.add_error(f"Coordinator initialization error: {e}")
+            dashboard.set_status("[yellow]Coordinator initialization failed. Using standalone mode.[/yellow]", color="yellow")
+            USE_COORDINATOR = False
+            coordinator_client = None
+
+    # Determine semaphore counts based on mode
+    if WALLET_ONLY_MODE:
+        rich_log.info("WALLET_ONLY_MODE Activated: Adjusting concurrency for wallet-focused crawling.")
+        if USE_CHUNKED_PROCESSING:
+            # With chunking, we set wallet_semaphore_count to CHUNK_SIZE
+            # The actual concurrency will be handled by the chunk processor
+            wallet_semaphore_count = CHUNK_SIZE
+            token_semaphore_count = 1     # Token processing is skipped, set to nominal value
+            dashboard.add_action(f"WALLET_ONLY_MODE: Using chunked processing with chunk size {CHUNK_SIZE}. Token processing disabled.", style="yellow")
+        else:
+            # Traditional high-concurrency approach without chunking
+            wallet_semaphore_count = 150  # 10x the optimal chunk size as recommended
+            token_semaphore_count = 1     # Token processing is skipped, set to nominal value
+            dashboard.add_action(f"WALLET_ONLY_MODE: Wallet workers increased to {wallet_semaphore_count}. Token processing disabled.", style="yellow")
+    else:
+        wallet_semaphore_count = 150 # Default wallet workers
+        token_semaphore_count = 75  # Default token processors
+
+    wallet_semaphore = asyncio.Semaphore(wallet_semaphore_count)
+    token_semaphore = asyncio.Semaphore(token_semaphore_count) # Will be used if not WALLET_ONLY_MODE
+    rich_log.info(f"Concurrency Settings: Wallet Workers = {wallet_semaphore_count}, Token Processors = {token_semaphore_count}")
+    dashboard.add_action(f"Concurrency: {wallet_semaphore_count} wallet workers, {token_semaphore_count} token processors.", style="cyan")
+
+    async with aiohttp.ClientSession() as session:
+        start_time = time.time()
+        try:
+            with Live(dashboard.render(), refresh_per_second=4, console=console) as live:
+                while True:
+                    # Always update the dashboard
+                    live.update(dashboard.render())
+                    # Print current stats as an action
+                    dashboard.add_action(f"Stats: {stats.total_wallets_crawled} wallets, {stats.total_tokens_processed} tokens, {stats.total_swaps_found} swaps", style="cyan")
                     
-                    # Prioritize wallet processing if there are wallets in the queue
-                    wallet_to_crawl = await pop_wallet(pool)
-                    if wallet_to_crawl:
-                        stats.set_status(f"[cyan]Crawling wallet:[/cyan] [bold]{wallet_to_crawl}[/bold]", "cyan")
-                        layout["middle"].update(stats.status_panel())
-                        layout["lower"].update(stats.error_panel())
-                        live.update(layout)
-                        try:
-                            async with wallet_semaphore:
-                                await crawl_wallet(pool, wallet_to_crawl)
-                            stats.set_status(f"[green]Finished wallet:[/green] [bold]{wallet_to_crawl}[/bold]", "green")
-                        except Exception as e:
-                            rich_log.error(f"Error during crawl_wallet for {wallet_to_crawl}: {e}", exc_info=True)
-                            stats.set_status(f"[red]Error crawling wallet:[/red] [bold]{wallet_to_crawl}[/bold]", "red")
-                            stats.add_error(f"Wallet {wallet_to_crawl}: {e}")
-                            
-                            # Print error message
-                            rich_log.print_error("Wallet Crawling", f"Error processing wallet {wallet_to_crawl}", str(e))
-                            
-                        layout["upper"].update(stats.summary_table())
-                        layout["middle"].update(stats.status_panel())
-                        layout["lower"].update(stats.error_panel())
-                        live.update(layout)
-                        await asyncio.sleep(1.0)
-                        continue
+                    # Check if we should use the coordinator or direct queue access
+                    if USE_COORDINATOR and coordinator_client:
+                        # Coordinator mode
                         
-                    # If no wallets, process tokens
-                    mint_to_process = await pop_token(pool)
-                    if mint_to_process:
-                        stats.set_status(f"[magenta]Processing token:[/magenta] [bold]{mint_to_process}[/bold]", "magenta")
-                        layout["middle"].update(stats.status_panel())
-                        layout["lower"].update(stats.error_panel())
-                        live.update(layout)
-                        try:
-                            async with token_semaphore:
-                                await process_token(pool, session, mint_to_process)
-                            stats.set_status(f"[green]Finished token:[/green] [bold]{mint_to_process}[/bold]", "green")
-                        except Exception as e:
-                            rich_log.error(f"Error processing token {mint_to_process}: {e}", exc_info=True)
-                            stats.set_status(f"[red]Error processing token:[/red] [bold]{mint_to_process}[/bold]", "red")
-                            stats.add_error(f"Token {mint_to_process}: {e}")
+                        # Process wallets first (prioritize)
+                        assigned_wallets = await coordinator_client.get_assigned_wallets()
+                        
+                        if assigned_wallets:
+                            dashboard.set_status(f"[cyan]Processing {len(assigned_wallets)} assigned wallets from coordinator[/cyan]", color="cyan")
+                            dashboard.add_action(f"Processing {len(assigned_wallets)} wallets assigned by coordinator", style="cyan")
                             
-                            # Print error message
-                            rich_log.print_error("Token Processing", f"Error processing token {mint_to_process}", str(e))
+                            if WALLET_ONLY_MODE and USE_CHUNKED_PROCESSING:
+                                # Process assigned wallets in chunks
+                                for i in range(0, len(assigned_wallets), CHUNK_SIZE):
+                                    wallet_chunk = assigned_wallets[i:i+CHUNK_SIZE]
+                                    dashboard.set_status(f"[cyan]Processing chunk of {len(wallet_chunk)} wallets[/cyan]", color="cyan")
+                                    try:
+                                        # Process the chunk
+                                        results = await process_wallet_chunk(pool, wallet_chunk, wallet_semaphore)
+                                        
+                                        # Mark wallets as completed in coordinator
+                                        for wallet_pk in wallet_chunk:
+                                            # Get swaps found for this wallet if available
+                                            swaps_found = 0  # Default if not tracked
+                                            await coordinator_client.complete_wallet(wallet_pk, swaps_found)
+                                            
+                                        dashboard.set_status(f"[green]Finished processing chunk of {len(wallet_chunk)} wallets[/green]", color="green")
+                                    except Exception as e:
+                                        rich_log.error(f"Error during chunk processing: {e}", exc_info=True)
+                                        stats.add_error(f"Chunk processing error: {e}")
+                                        dashboard.set_status(f"[red]Error during chunk processing[/red]", color="red")
+                            else:
+                                # Process assigned wallets one by one
+                                for wallet_pk in assigned_wallets:
+                                    dashboard.set_status(f"[cyan]Crawling wallet:[/cyan] [bold]{wallet_pk}[/bold]", color="cyan")
+                                    dashboard.add_action(f"Crawling wallet: {wallet_pk}", style="cyan")
+                                    try:
+                                        async with wallet_semaphore:
+                                            # Track swaps found for this wallet
+                                            swaps_found_before = stats.total_swaps_found
+                                            await crawl_wallet(pool, wallet_pk)
+                                            swaps_found = stats.total_swaps_found - swaps_found_before
+                                            
+                                            # Mark wallet as completed in coordinator
+                                            await coordinator_client.complete_wallet(wallet_pk, swaps_found)
+                                            
+                                        dashboard.add_action(f"Finished crawling wallet: {wallet_pk}", style="green")
+                                        dashboard.set_status(f"[green]Finished crawling wallet:[/green] [bold]{wallet_pk}[/bold]", color="green")
+                                    except Exception as e:
+                                        rich_log.error(f"Error during crawl_wallet for {wallet_pk}: {e}", exc_info=True)
+                                        stats.add_error(f"Error processing wallet {wallet_pk}: {e}")
+                                        dashboard.set_status(f"[red]Error processing wallet {wallet_pk}[/red]", color="red")
+                        
+                        # Process tokens if not in wallet-only mode
+                        if not WALLET_ONLY_MODE:
+                            assigned_tokens = await coordinator_client.get_assigned_tokens()
                             
-                        layout["upper"].update(stats.summary_table())
-                        layout["middle"].update(stats.status_panel())
-                        layout["lower"].update(stats.error_panel())
-                        live.update(layout)
-                        await asyncio.sleep(0.5)
+                            if assigned_tokens:
+                                dashboard.set_status(f"[magenta]Processing {len(assigned_tokens)} assigned tokens from coordinator[/magenta]", color="magenta")
+                                dashboard.add_action(f"Processing {len(assigned_tokens)} tokens assigned by coordinator", style="magenta")
+                                
+                                for mint in assigned_tokens:
+                                    dashboard.set_status(f"[magenta]Processing token:[/magenta] [bold]{mint}[/bold]", color="magenta")
+                                    dashboard.add_action(f"Processing token: {mint}", style="magenta")
+                                    try:
+                                        async with token_semaphore:
+                                            # Track wallets found
+                                            wallets_found_before = stats.total_new_wallets_found
+                                            await process_token(pool, session, mint)
+                                            wallets_found = stats.total_new_wallets_found - wallets_found_before
+                                            
+                                            # Mark token as completed in coordinator
+                                            await coordinator_client.complete_token(mint, wallets_found)
+                                            
+                                        dashboard.add_action(f"Finished processing token: {mint}", style="green")
+                                        dashboard.set_status(f"[green]Finished processing token:[/green] [bold]{mint}[/bold]", color="green")
+                                    except Exception as e:
+                                        rich_log.error(f"Error processing token {mint}: {e}", exc_info=True)
+                                        stats.add_error(f"Error processing token {mint}: {e}")
+                                        dashboard.set_status(f"[red]Error processing token {mint}[/red]", color="red")
+                        
+                        # If nothing to do, wait for coordinator to assign work
+                        if not assigned_wallets and (WALLET_ONLY_MODE or not assigned_tokens):
+                            dashboard.set_status("[yellow]Waiting for coordinator to assign work...[/yellow]", color="yellow")
+                            dashboard.add_action("Waiting for coordinator to assign work...", style="yellow")
+                            await asyncio.sleep(1.0)  # Longer sleep in coordinator mode to reduce polling
+                    
                     else:
-                        stats.set_status("[yellow]No wallets or tokens available. Sleeping...[/yellow]", "yellow")
-                        layout["middle"].update(stats.status_panel())
-                        layout["lower"].update(stats.error_panel())
-                        live.update(layout)
-                        await asyncio.sleep(2.0)
-                    layout["upper"].update(stats.summary_table())
-                    layout["middle"].update(stats.status_panel())
-                    layout["lower"].update(stats.error_panel())
-                    live.update(layout)
-                except Exception as e:
-                    rich_log.error(f"Unexpected critical error in main loop: {e}", exc_info=True)
-                    stats.set_status(f"[red]Critical error: {e}[/red]", "red")
+                        # Traditional queue mode (no coordinator)
+                        
+                        # Check queue status
+                        await reseed_if_needed(pool)
+                        live.update(dashboard.render())
+                        
+                        # Process wallets based on mode and chunking settings
+                        if WALLET_ONLY_MODE and USE_CHUNKED_PROCESSING:
+                            # Chunked processing for wallet-only mode
+                            # Get a batch of wallets from the queue
+                            wallets_to_process = []
+                            for _ in range(CHUNK_SIZE):
+                                wallet_to_crawl = await pop_wallet(pool)
+                                if wallet_to_crawl:
+                                    wallets_to_process.append(wallet_to_crawl)
+                                else:
+                                    break
+                            
+                            if wallets_to_process:
+                                dashboard.set_status(f"[cyan]Processing chunk of {len(wallets_to_process)} wallets[/cyan]", color="cyan")
+                                try:
+                                    # Process the chunk
+                                    await process_wallet_chunk(pool, wallets_to_process, wallet_semaphore)
+                                    dashboard.set_status(f"[green]Finished processing chunk of {len(wallets_to_process)} wallets[/green]", color="green")
+                                except Exception as e:
+                                    rich_log.error(f"Error during chunk processing: {e}", exc_info=True)
+                                    stats.add_error(f"Chunk processing error: {e}")
+                                    dashboard.set_status(f"[red]Error during chunk processing[/red]", color="red")
+                            else:
+                                # No wallets available in the queue
+                                dashboard.set_status("[yellow]No wallets available in WALLET_ONLY_MODE. Sleeping...[/yellow]", color="yellow")
+                                dashboard.add_action("No wallets available in WALLET_ONLY_MODE. Sleeping...", style="yellow")
+                                await asyncio.sleep(0.05)
+                        else:
+                            # Original processing logic (non-chunked)
+                            # Process wallets first (prioritize)
+                            wallet_to_crawl = await pop_wallet(pool)
+                            if wallet_to_crawl:
+                                dashboard.set_status(f"[cyan]Crawling wallet:[/cyan] [bold]{wallet_to_crawl}[/bold]", color="cyan")
+                                dashboard.add_action(f"Crawling wallet: {wallet_to_crawl}", style="cyan")
+                                try:
+                                    async with wallet_semaphore:
+                                        await crawl_wallet(pool, wallet_to_crawl)
+                                    dashboard.add_action(f"Finished crawling wallet: {wallet_to_crawl}", style="green")
+                                    dashboard.set_status(f"[green]Finished crawling wallet:[/green] [bold]{wallet_to_crawl}[/bold]", color="green")
+                                except Exception as e:
+                                    rich_log.error(f"Error during crawl_wallet for {wallet_to_crawl}: {e}", exc_info=True)
+                                    stats.add_error(f"Error processing wallet {wallet_to_crawl}: {e}")
+                                    dashboard.set_status(f"[red]Error processing wallet {wallet_to_crawl}[/red]", color="red")
+                            
+                            # If no wallets, process tokens (now also runs if a wallet was just processed)
+                            if not WALLET_ONLY_MODE: # Only process tokens if not in wallet-only mode
+                                mint_to_process = await pop_token(pool)
+                                if mint_to_process:
+                                    dashboard.set_status(f"[magenta]Processing token:[/magenta] [bold]{mint_to_process}[/bold]", color="magenta")
+                                    dashboard.add_action(f"Processing token: {mint_to_process}", style="magenta")
+                                    try:
+                                        async with token_semaphore:
+                                            await process_token(pool, session, mint_to_process)
+                                        dashboard.add_action(f"Finished processing token: {mint_to_process}", style="green")
+                                        dashboard.set_status(f"[green]Finished processing token:[/green] [bold]{mint_to_process}[/bold]", color="green")
+                                    except Exception as e:
+                                        rich_log.error(f"Error processing token {mint_to_process}: {e}", exc_info=True)
+                                        stats.add_error(f"Error processing token {mint_to_process}: {e}")
+                                        dashboard.set_status(f"[red]Error processing token {mint_to_process}[/red]", color="red")
+                                elif not wallet_to_crawl: # Only sleep if no wallet was processed AND no token was processed
+                                    dashboard.set_status("[yellow]No wallets or tokens available. Sleeping...[/yellow]", color="yellow")
+                                    dashboard.add_action("No wallets or tokens available. Sleeping...", style="yellow")
+                                    await asyncio.sleep(0.05)
+                            elif not wallet_to_crawl: # In WALLET_ONLY_MODE and no wallet was processed
+                                dashboard.set_status("[yellow]No wallets available in WALLET_ONLY_MODE. Sleeping...[/yellow]", color="yellow")
+                                dashboard.add_action("No wallets available in WALLET_ONLY_MODE. Sleeping...", style="yellow")
+                                await asyncio.sleep(0.05)
                     
-                    # Print error message
-                    rich_log.print_error("Main Loop", "Unexpected critical error", str(e))
-                    
-                    layout["lower"].update(stats.error_panel())
-                    live.update(layout)
-                    await asyncio.sleep(10.0)
-                    
-    # Calculate session duration
+                    # Print periodic summary
+                    current_time = time.time()
+                    if current_time - start_time > 30:
+                        elapsed_min = (current_time - start_time) / 60
+                        dashboard.add_action(f"Session running for {elapsed_min:.1f} min", style="cyan")
+                        start_time = current_time
+                        live.update(dashboard.render())
+        except asyncio.CancelledError:
+            dashboard.set_status("[yellow]Crawler task cancelled, shutting down...[/yellow]", color="yellow")
+            dashboard.add_action("Crawler task cancelled, shutting down...", style="yellow")
+        except Exception as e:
+            rich_log.error(f"Unexpected critical error in main loop: {e}", exc_info=True)
+            dashboard.add_error(f"Unexpected critical error: {e}")
+            dashboard.set_status("[red]Unexpected critical error![/red]", color="red")
+            with Live(dashboard.render(), refresh_per_second=4, console=console):
+                await asyncio.sleep(3)
+    
+    # Stop coordinator heartbeat if active
+    if coordinator_client:
+        coordinator_client.stop_heartbeat()
+        
     session_duration = rich_log.stop_timer("main_session")
-    
-    # Print session summary
-    console.print(stats.summary_table())
-    
-    console.print(Panel(
-        f"[bold cyan]Session duration:[/bold cyan] [yellow]{session_duration/60:.1f} minutes[/yellow]\n"
-        f"[bold cyan]Wallets crawled:[/bold cyan] [yellow]{stats.total_wallets_crawled}[/yellow]\n"
-        f"[bold cyan]Tokens processed:[/bold cyan] [yellow]{stats.total_tokens_processed}[/yellow]\n"
-        f"[bold cyan]Swaps found:[/bold cyan] [yellow]{stats.total_swaps_found}[/yellow]",
-        title="[bold green]Crawler Session Complete[/bold green]",
-        border_style="green",
-        expand=False
-    ))
+    dashboard.add_action(f"Session complete. Duration: {session_duration/60:.1f} min", style="green")
+    dashboard.set_status("[green]Session complete![/green]", color="green")
+    with Live(dashboard.render(), refresh_per_second=4, console=console):
+        await asyncio.sleep(5)
 
 if __name__ == "__main__":
     rich_log.info("Starting crawl_worker.py script...")
+    
+    # Parse command line arguments
+    parser = argparse.ArgumentParser(description="Solana Token-Centric Crawler")
+    parser.add_argument("--instance-id", type=int, default=0, help="Instance ID for running multiple crawlers")
+    args = parser.parse_args()
+    
+    # Use the instance ID in log messages to differentiate multiple instances
+    instance_suffix = f" (Instance #{args.instance_id})" if args.instance_id > 0 else ""
+    rich_log.info(f"Starting crawler{instance_suffix}")
+    
     # Basic check for environment variables at start
     if not DB or not HELIUS_RPC_URL:
-        rich_log.critical("CRITICAL: DB_URL or HELIUS_RPC_URL environment variables are not set. Exiting crawl_worker.")
+        rich_log.critical(f"CRITICAL{instance_suffix}: DB_URL or HELIUS_RPC_URL environment variables are not set. Exiting crawl_worker.")
         
         # Print error message
         console.print(Panel(
@@ -1300,7 +1735,7 @@ if __name__ == "__main__":
             f"• HELIUS_API_KEY: {'[green]Set[/green]' if os.getenv('HELIUS_API_KEY') else '[red]Missing[/red]'}\n" 
             f"• HELIUS_REST_URL: {'[green]Set[/green]' if os.getenv('HELIUS_REST_URL') else '[red]Missing[/red]'}\n\n" 
             "[yellow]Please set all required environment variables and restart.[/yellow]",
-            title="[bold red]Configuration Error[/bold red]",
+            title=f"[bold red]Configuration Error{instance_suffix}[/bold red]",
             border_style="red",
             expand=False
         ))
@@ -1309,19 +1744,19 @@ if __name__ == "__main__":
         try:
             asyncio.run(main())
         except KeyboardInterrupt:
-            rich_log.info("Received keyboard interrupt. Shutting down gracefully.")
+            rich_log.info(f"Received keyboard interrupt{instance_suffix}. Shutting down gracefully.")
             console.print(Panel(
                 "[bold yellow]Received keyboard interrupt. Shutting down...[/bold yellow]",
-                title="[bold yellow]Graceful Shutdown[/bold yellow]",
+                title=f"[bold yellow]Graceful Shutdown{instance_suffix}[/bold yellow]",
                 border_style="yellow",
                 expand=False
             ))
         except Exception as e:
-            rich_log.critical(f"Unhandled exception in main: {e}", exc_info=True)
+            rich_log.critical(f"Unhandled exception in main{instance_suffix}: {e}", exc_info=True)
             console.print(Panel(
                 f"[bold red]Unhandled exception:[/bold red]\n{str(e)}",
-                title="[bold red]Fatal Error[/bold red]",
+                title=f"[bold red]Fatal Error{instance_suffix}[/bold red]",
                 border_style="red",
                 expand=False
             ))
-    rich_log.info("crawl_worker.py script finished or exited.") 
+    rich_log.info(f"crawl_worker.py script finished or exited{instance_suffix}.") 
