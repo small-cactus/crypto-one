@@ -14,6 +14,7 @@ from rich.box import ROUNDED
 from rich.layout import Layout
 from rich.live import Live
 from rich.progress_bar import ProgressBar
+import threading
 
 # Configure file-based logging for all the standard logs
 log_dir = os.path.join(os.getcwd(), "logs")
@@ -31,6 +32,9 @@ root_logger.setLevel(logging.DEBUG)  # Capture everything in the file
 
 # Console for rich output
 console = Console()
+
+# Thread-local storage to track Live displays
+_thread_local = threading.local()
 
 class Timer:
     """Simple timer class for performance tracking"""
@@ -74,6 +78,8 @@ class RichLogger:
             'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So': 'mSOL',
             'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB': 'USDT'
         }
+        # Lock for thread safety
+        self.lock = threading.Lock()
     
     def start_timer(self, name: str) -> Timer:
         """Start a new timer with the given name
@@ -84,10 +90,11 @@ class RichLogger:
         Returns:
             The timer object
         """
-        timer = Timer(name)
-        self.timers[name] = timer
-        self.file_logger.debug(f"Started timer: {name}")
-        return timer
+        with self.lock:
+            timer = Timer(name)
+            self.timers[name] = timer
+            self.file_logger.debug(f"Started timer: {name}")
+            return timer
     
     def stop_timer(self, name: str) -> Optional[float]:
         """Stop a timer and return elapsed time
@@ -98,11 +105,12 @@ class RichLogger:
         Returns:
             Elapsed time in seconds or None if timer not found
         """
-        if name in self.timers:
-            elapsed = self.timers[name].stop()
-            self.file_logger.debug(f"Stopped timer: {name}, elapsed: {elapsed:.3f}s")
-            return elapsed
-        return None
+        with self.lock:
+            if name in self.timers:
+                elapsed = self.timers[name].stop()
+                self.file_logger.debug(f"Stopped timer: {name}, elapsed: {elapsed:.3f}s")
+                return elapsed
+            return None
     
     def debug(self, message: str, *args, **kwargs):
         """Log a debug message (file only)"""
@@ -151,11 +159,12 @@ class RichLogger:
         Returns:
             Token name if known, otherwise abbreviated mint (first 5...last 5 chars)
         """
-        if mint in self.token_names:
-            return self.token_names[mint]
-        if not mint:
-            return "UNKNOWN"
-        return f"{mint[:5]}...{mint[-5:]}"
+        with self.lock:
+            if mint in self.token_names:
+                return self.token_names[mint]
+            if not mint:
+                return "UNKNOWN"
+            return f"{mint[:5]}...{mint[-5:]}"
     
     def wallet_display(self, wallet: str) -> str:
         """Format wallet address for display
@@ -358,15 +367,27 @@ class RichLogger:
         Returns:
             A rich Progress object
         """
-        return Progress(
-            SpinnerColumn(),
-            TextColumn("[bold blue]{task.description}"),
-            BarColumn(bar_width=40),
-            TextColumn("[bold cyan]{task.completed}/{task.total}"),
-            TimeElapsedColumn(),
-            console=self.console,
-            transient=True
-        )
+        # Check if we're inside a Live context
+        if hasattr(_thread_local, 'in_live_context') and _thread_local.in_live_context:
+            # Create a simpler progress bar without spinners if inside a Live context
+            return Progress(
+                TextColumn("[bold blue]{task.description}"),
+                BarColumn(),
+                TextColumn("[bold cyan]{task.completed}/{task.total}"),
+                console=self.console,
+                expand=True
+            )
+        else:
+            # Create a full-featured progress bar if not in a Live context
+            return Progress(
+                SpinnerColumn(),
+                TextColumn("[bold blue]{task.description}"),
+                BarColumn(bar_width=40),
+                TextColumn("[bold cyan]{task.completed}/{task.total}"),
+                TimeElapsedColumn(),
+                console=self.console,
+                transient=True
+            )
     
     def print_swap_details(self, swap):
         """Print rich details about a swap
@@ -492,4 +513,104 @@ class RichLogger:
         """
         if mint and name:
             self.token_names[mint] = name
-            self.debug(f"Manually updated token name: {mint} -> {name}") 
+            self.debug(f"Manually updated token name: {mint} -> {name}")
+
+class Dashboard:
+    """
+    Unified dashboard for terminal UI/UX using rich Layout and Live.
+    Shows stats, status, errors, and recent actions in a single, beautiful view.
+    """
+    def __init__(self, stats_obj=None):
+        self.stats = stats_obj  # Should be a Stats instance or similar
+        self.status_message = "[yellow]Starting...[/yellow]"
+        self.status_color = "yellow"
+        self.errors = []
+        self.recent_actions = []  # List of (timestamp, message, style)
+        self.max_actions = 8
+        self.lock = threading.Lock()
+
+    def set_status(self, message, color="yellow"):
+        with self.lock:
+            self.status_message = message
+            self.status_color = color
+
+    def add_error(self, message):
+        with self.lock:
+            self.errors.append(message)
+            if len(self.errors) > 3:
+                self.errors = self.errors[-3:]
+
+    def add_action(self, message, style="white"):
+        with self.lock:
+            ts = datetime.datetime.now().strftime("%H:%M:%S")
+            self.recent_actions.append((ts, message, style))
+            if len(self.recent_actions) > self.max_actions:
+                self.recent_actions = self.recent_actions[-self.max_actions:]
+
+    def render(self):
+        """
+        Returns a rich Layout object representing the current dashboard state.
+        """
+        layout = Layout()
+        layout.split_column(
+            Layout(name="header", size=3),
+            Layout(name="main", ratio=2),
+            Layout(name="footer", size=10)
+        )
+        # Header: Title and status
+        layout["header"].split_row(
+            Layout(self._render_title(), name="title"),
+            Layout(self._render_status(), name="status", size=40)
+        )
+        # Main: Stats and errors
+        layout["main"].split_row(
+            Layout(self._render_stats(), name="stats", size=40),
+            Layout(self._render_errors(), name="errors", size=60),
+            Layout(self._render_actions(), name="actions")
+        )
+        # Footer: Recent actions
+        layout["footer"].update(self._render_actions(full=True))
+        return layout
+
+    def _render_title(self):
+        return Panel(
+            Text("Solana Token-Centric Crawler Dashboard", style="bold magenta"),
+            style="bold magenta",
+            border_style="magenta",
+            padding=(0,2),
+            expand=True
+        )
+
+    def _render_status(self):
+        return Panel(
+            Text.from_markup(self.status_message),
+            title="Status",
+            style=f"bold {self.status_color}",
+            border_style=self.status_color,
+            expand=True
+        )
+
+    def _render_stats(self):
+        if self.stats:
+            table = self.stats.summary_table()
+        else:
+            table = Table(title="Crawler Stats", box=ROUNDED, style="bold cyan")
+            table.add_column("Metric", style="bold yellow")
+            table.add_column("Count", style="bold white")
+            table.add_row("-", "-")
+        return Panel(table, title="Stats", border_style="cyan", expand=True)
+
+    def _render_errors(self):
+        if not self.errors:
+            return Panel("[green]No recent errors[/green]", title="Errors", style="bold green", border_style="green", expand=True)
+        error_text = "\n".join(f"[red]{e}[/red]" for e in self.errors)
+        return Panel(Text.from_markup(error_text), title="Errors", style="bold red", border_style="red", expand=True)
+
+    def _render_actions(self, full=False):
+        actions = self.recent_actions if full else self.recent_actions[-3:]
+        table = Table(title="Recent Actions" if full else "Last Actions", box=ROUNDED, show_header=False)
+        table.add_column("Time", style="dim")
+        table.add_column("Action", style="white")
+        for ts, msg, style in actions:
+            table.add_row(ts, f"[{style}]{msg}[/{style}]")
+        return Panel(table, border_style="blue", expand=True) 

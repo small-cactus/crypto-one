@@ -31,10 +31,22 @@ HELIUS = "https://api.helius.xyz/v0" # This constant might become obsolete if RE
 _JUPITER = "https://quote-api.jup.ag/v6/price"
 
 # --- PATCHED _find_swap as per info.info step 2 ---
-SWAP_TAGS = {
-    "swap", "raydiumSwap", "orcaSwap", "jupiterSwap", "meteoraSwap",
-    "token_swap", "amm_swap"
-}
+# Broadened SWAP_TAGS to include all common swap types, case-insensitive (always lowercased)
+SWAP_TAGS = {t.lower() for t in [
+    # generic
+    "swap", "token_swap", "amm_swap",
+    # Jupiter
+    "jupiterswap", "jupiterv3swap", "jupiterv4swap", "jupiterv6swap",
+    # Raydium
+    "raydiumswap", "raydiumv2swap", "raydiumv4swap",
+    # Orca
+    "orcaswap", "orcav2swap",
+    # Meteora
+    "meteoraswap", "meteorav2swap",
+    # Saber / Cavern
+    "cavernousswap", "saberswap",
+    # Add more as you discover them!
+]}
 
 # Helius API Configuration
 API_KEY = os.getenv("HELIUS_API_KEY")
@@ -50,8 +62,8 @@ if not RPC_URL: # Though not used in this file directly for requests, good to ch
     logger.warning("WARNING: HELIUS_RPC_URL environment variable not set. RPC calls elsewhere might fail.")
 
 # --- Define Rate Limiters ---
-holder_limiter = AsyncLimiter(15, 1)  # 15 req / sec for getTokenLargestAccounts
-tx_limiter = AsyncLimiter(10, 1)      # Changed from 15 to 10 REST calls / sec for transactions
+holder_limiter = AsyncLimiter(1000, 1)  # 15 req / sec for getTokenLargestAccounts
+tx_limiter = AsyncLimiter(250, 1)      # Changed from 15 to 10 REST calls / sec for transactions
 
 def helius_rest(path: str, **params) -> str:
     """
@@ -88,6 +100,7 @@ async def helius_get_txs(session: aiohttp.ClientSession, wallet: str, before: st
     """
     Return a list of parsed txs (up to 100) for `wallet` from Helius.
     Implements jittered sleep, exponential backoff for 429s, and uses helius_rest.
+    NOW fetches ALL transaction types (no type=SWAP filter) so that all swap types can be extracted client-side.
     Args:
         session: The aiohttp ClientSession.
         wallet: The wallet public key.
@@ -116,10 +129,16 @@ async def helius_get_txs(session: aiohttp.ClientSession, wallet: str, before: st
     if status_update is None:
         status_update = lambda msg, color=None: None
     # Parameters for the Helius API call
-    api_params = {"limit": 100}
+    # --- PATCH: Add versionedTransactionDetails and maxSupportedTransactionVersion for full v0/v1 support ---
+    api_params = {
+        "limit": 100,
+        "versionedTransactionDetails": "full",          # <-- NEW
+        "maxSupportedTransactionVersion": 0              # <-- NEW
+    }
     if before: 
         api_params["before"] = before
     path = f"addresses/{wallet}/transactions"
+    logger.info(f"helius_get_txs: Using Helius API for ALL transaction types for wallet {wallet} (params: {api_params})")
     
     # Track transaction stats
     tx_stats = {
@@ -299,8 +318,6 @@ async def helius_get_txs(session: aiohttp.ClientSession, wallet: str, before: st
                             
                             rich_log.stop_timer(f"wallet_txs_{wallet}")
                             return []
-                        # Optional: add a short delay before retrying other server-side errors
-                        await asyncio.sleep(random.uniform(1,3))
 
 
         except aiohttp.ClientError as e: # Covers ClientResponseError, ClientConnectorError, etc.
@@ -373,67 +390,57 @@ async def helius_get_txs(session: aiohttp.ClientSession, wallet: str, before: st
     
     return [] # Return empty list if all retries fail
 
+# Loosened tag test: match any instruction whose type contains 'swap'
 def _find_swap(ix_list):
-    """Finds the first swap instruction in a list of instructions, matching any known swap tag.
+    """Finds the first swap instruction in a list of instructions, matching any type containing 'swap' (case-insensitive),
+    or Jupiter router by programId. EXTENDED: Accepts Jupiter v6 router by programId.
     Args:
         ix_list (list): A list of instruction dictionaries.
     Returns:
         dict or None: The swap instruction if found, otherwise None.
     """
-    # Using tx.get("parsedInstructions") or tx.get("instructions") or []
-    # This is now handled where extract_swaps calls _find_swap
-    logger.debug(f"Searching for swap instruction in list of {len(ix_list)} instructions.")
-    
-    # Only log detailed instruction analysis in rich format if we have only a few 
-    # to avoid spamming the terminal for transactions with many instructions
     show_details = len(ix_list) <= 10
-    
     if show_details:
         rich_log.debug(f"Examining {len(ix_list)} instructions for swap operations")
-        instruction_types = {}  # Count instruction types
-    
-    for ix in ix_list:
-        ix_type = ix.get("type")
-        
-        # Track instruction types if showing details
+        instruction_types = {}
+    for ix_index, ix in enumerate(ix_list):
+        # Defensive: Check ix is a dict
+        if not isinstance(ix, dict):
+            logger.warning(f"[_find_swap] Instruction at index {ix_index} is not a dict (type={type(ix)}). Value: {repr(ix)[:200]}. Skipping.")
+            continue
+        t = (ix.get("type") or "").lower()
+        # EXTENDED: Accept Jupiter router by programId if type is empty
+        program_id = ix.get("programId")
         if show_details:
-            if ix_type:
-                instruction_types[ix_type] = instruction_types.get(ix_type, 0) + 1
+            if t:
+                instruction_types[t] = instruction_types.get(t, 0) + 1
             else:
                 instruction_types["<unknown>"] = instruction_types.get("<unknown>", 0) + 1
-        
-        logger.debug(f"Checking instruction type: {ix_type}")
-        if ix_type in SWAP_TAGS:
-            logger.debug(f"Found swap instruction with type '{ix_type}': {ix}")
-            
-            # Show details of the swap instruction
-            if show_details:
-                rich_log.console.print(Panel(
-                    f"[bold cyan]Type:[/bold cyan] [green]{ix_type}[/green]\n"
-                    f"[bold cyan]Source:[/bold cyan] [yellow]{_mint_from(ix, 'source') or 'Unknown'}[/yellow]\n"
-                    f"[bold cyan]Destination:[/bold cyan] [yellow]{_mint_from(ix, 'dest') or 'Unknown'}[/yellow]\n"
-                    f"[bold cyan]Amount In:[/bold cyan] [yellow]{_amount_from(ix, 'source')}[/yellow]\n"
-                    f"[bold cyan]Amount Out:[/bold cyan] [yellow]{_amount_from(ix, 'dest')}[/yellow]",
-                    title="[bold green]Swap Instruction Found[/bold green]",
-                    border_style="green",
-                    expand=False
-                ))
-            
-            return ix
-    
-    # Show instruction type summary if we didn't find a swap
-    if show_details and instruction_types:
-        rich_log.debug("No swap instruction found in this transaction")
-        if len(instruction_types) > 0:
-            types_table = Table(title="Instruction Types", border_style="yellow")
-            types_table.add_column("Type", style="cyan")
-            types_table.add_column("Count", style="yellow")
-            
-            for ins_type, count in instruction_types.items():
-                types_table.add_row(ins_type or "<unknown>", str(count))
-                
-            rich_log.console.print(types_table)
-    
+        logger.debug(f"Checking instruction type: {t}, programId: {program_id}")
+        if "swap" in t or program_id == "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4":
+            # Make absolutely sure what we return is a dict
+            if isinstance(ix, dict):
+                logger.debug(f"Found swap instruction with type '{t}' or Jupiter router: {ix}")
+                if show_details:
+                    rich_log.console.print(Panel(
+                        f"[bold cyan]Type:[/bold cyan] [green]{t}[/green]\n"
+                        f"[bold cyan]Source:[/bold cyan] [yellow]{_mint_from(ix, 'source') or 'Unknown'}[/yellow]\n"
+                        f"[bold cyan]Destination:[/bold cyan] [yellow]{_mint_from(ix, 'dest') or 'Unknown'}[/yellow]\n"
+                        f"[bold cyan]Amount In:[/bold cyan] [yellow]{_amount_from(ix, 'source')}[/yellow]\n"
+                        f"[bold cyan]Amount Out:[/bold cyan] [yellow]{_amount_from(ix, 'dest')}[/yellow]",
+                        title="[bold green]Swap Instruction Found[/bold green]",
+                        border_style="green",
+                        expand=False
+                    ))
+                return ix
+    if show_details and 'instruction_types' in locals() and instruction_types and any(k != "<unknown>" for k in instruction_types):
+        rich_log.debug("No swap instruction found in this transaction (at least one non-<unknown> type present)")
+        types_table = Table(title="Instruction Types", border_style="yellow")
+        types_table.add_column("Type", style="cyan")
+        types_table.add_column("Count", style="yellow")
+        for ins_type, count in instruction_types.items():
+            types_table.add_row(ins_type or "<unknown>", str(count))
+        rich_log.console.print(types_table)
     logger.debug("No swap instruction found in this batch.")
     return None
 
@@ -480,19 +487,16 @@ def _amount_from(ix, side):
         logger.warning(f"Could not convert '{side}Amount' ('{amount_raw}') to float: {e}. Defaulting to 0.0.")
         return 0.0
 
+# Add a safe helper for first element extraction
+
+def _safe_first(lst):
+    """Return the first element of a list, or None if empty or not a list."""
+    return lst[0] if isinstance(lst, list) and lst else None
+
 def extract_swaps(txs: list, wallet: str):
     """Yield rows ready for COPY INTO raw_swaps plus next 'before' signature.
-    
-    Processes a list of transactions, extracts swap details, and formats them for database insertion.
-    
-    Args:
-        txs (list[dict]): A list of transaction dictionaries from Helius.
-        wallet (str): The wallet public key for which swaps are being extracted.
-        
-    Returns:
-        tuple: (list_of_rows, last_signature)
-               list_of_rows contains tuples for `raw_swaps` table.
-               last_signature is the signature of the last transaction processed.
+    PATCH: Now supports Helius v0/v1 events.swap structure for direct swap extraction.
+    Handles empty tokenInputs/tokenOutputs safely.
     """
     # Start timer for extraction
     timer_extraction = rich_log.start_timer(f"extract_swaps_{wallet}")
@@ -506,7 +510,10 @@ def extract_swaps(txs: list, wallet: str):
             "Missing timestamp": 0,
             "Invalid timestamp": 0,
             "No swap instructions": 0,
-            "Missing mints": 0
+            "Missing mints": 0,
+            "Non-dict transaction": 0,  # New: Track non-dict txs
+            "Non-dict instruction": 0,  # New: Track non-dict instructions
+            "Malformed swap event": 0,   # PATCH: Track malformed swap events
         }
     }
     
@@ -522,75 +529,123 @@ def extract_swaps(txs: list, wallet: str):
     rows, last_sig = [], None
     
     try:
-        with progress if progress else rich_log.console:
-            for tx_index, tx in enumerate(txs):
-                # Update progress if we have many transactions
-                if progress:
-                    progress.update(task_id, completed=tx_index)
-                
-                # Track transactions processed
-                extraction_stats["transactions_processed"] += 1
-                
-                last_sig = tx.get("signature") 
-                if not last_sig:
-                    logger.warning(f"Transaction at index {tx_index} for wallet {wallet} is missing a signature. Skipping.")
-                    extraction_stats["skipped"]["Missing signature"] += 1
-                    continue
+        # DO NOT use 'with progress:' or any Live context here to avoid Rich LiveError (nested Live contexts not allowed)
+        for tx_index, tx in enumerate(txs):
+            # If you want, log progress or update dashboard here
+            if progress:
+                logger.info(f"Swap extraction progress: {tx_index+1}/{len(txs)} for wallet {wallet}")
+            # Track transactions processed
+            extraction_stats["transactions_processed"] += 1
+            
+            # Defensive: Check tx is a dict
+            if not isinstance(tx, dict):
+                logger.warning(f"[extract_swaps] Transaction at index {tx_index} for wallet {wallet} is not a dict (type={type(tx)}). Value: {repr(tx)[:200]}. Skipping.")
+                extraction_stats["skipped"]["Non-dict transaction"] += 1
+                continue
+            
+            last_sig = tx.get("signature") 
+            if not last_sig:
+                logger.warning(f"Transaction at index {tx_index} for wallet {wallet} is missing a signature. Skipping.")
+                extraction_stats["skipped"]["Missing signature"] += 1
+                continue
+            timestamp_unix = tx.get("timestamp")
+            if timestamp_unix is None:
+                logger.warning(f"Transaction {last_sig} for wallet {wallet} is missing a timestamp. Skipping.")
+                extraction_stats["skipped"]["Missing timestamp"] += 1
+                continue
+            try:
+                block_datetime = datetime.datetime.fromtimestamp(timestamp_unix, tz=datetime.timezone.utc)
+            except Exception as e:
+                logger.warning(f"Could not convert timestamp {timestamp_unix} for tx {last_sig} (wallet {wallet}) to datetime: {e}. Skipping.")
+                extraction_stats["skipped"]["Invalid timestamp"] += 1
+                continue
+            # Build instruction_sources from parsedInstructions or instructions
+            instruction_sources = tx.get("parsedInstructions") or tx.get("instructions") or []
 
-                timestamp_unix = tx.get("timestamp")
-                if timestamp_unix is None:
-                    logger.warning(f"Transaction {last_sig} for wallet {wallet} is missing a timestamp. Skipping.")
-                    extraction_stats["skipped"]["Missing timestamp"] += 1
-                    continue
-                
-                try:
-                    block_datetime = datetime.datetime.fromtimestamp(timestamp_unix, tz=datetime.timezone.utc)
-                except Exception as e:
-                    logger.warning(f"Could not convert timestamp {timestamp_unix} for tx {last_sig} (wallet {wallet}) to datetime: {e}. Skipping.")
-                    extraction_stats["skipped"]["Invalid timestamp"] += 1
-                    continue
-                
-                # Shield _find_swap against missing parsedInstructions
-                instruction_sources = tx.get("parsedInstructions") or tx.get("instructions") or []
-                swap_instruction_details = _find_swap(instruction_sources)
+            # NEW: Add all parsedInstructions from meta.innerInstructions (CPI swaps)
+            for inner_item in tx.get("meta", {}).get("innerInstructions", []):
+                # Defensive: Only extend if inner_item is a dict and has 'parsedInstructions' as a list
+                if isinstance(inner_item, dict):
+                    parsed_inner = inner_item.get("parsedInstructions", [])
+                    if isinstance(parsed_inner, list):
+                        instruction_sources.extend(parsed_inner)
+                    else:
+                        logger.warning(f"[extract_swaps] innerInstructions[parsedInstructions] is not a list in tx {last_sig} (wallet {wallet}). Skipping this inner item.")
+                        extraction_stats["skipped"]["Non-dict instruction"] += 1
+                else:
+                    logger.warning(f"[extract_swaps] innerInstructions item is not a dict in tx {last_sig} (wallet {wallet}). Skipping this inner item.")
+                    extraction_stats["skipped"]["Non-dict instruction"] += 1
 
-                if not swap_instruction_details:
-                    extraction_stats["skipped"]["No swap instructions"] += 1
-                    continue
-                
-                mint_in = _mint_from(swap_instruction_details, "source")
-                mint_out = _mint_from(swap_instruction_details, "dest")
-                qty_in = _amount_from(swap_instruction_details, "source")
-                qty_out = _amount_from(swap_instruction_details, "dest")
+            # Defensive: Only keep dicts in instruction_sources
+            filtered_instruction_sources = []
+            for ix in instruction_sources:
+                if isinstance(ix, dict):
+                    filtered_instruction_sources.append(ix)
+                else:
+                    logger.warning(f"[extract_swaps] Instruction in tx {last_sig} (wallet {wallet}) is not a dict (type={type(ix)}). Value: {repr(ix)[:200]}. Skipping this instruction.")
+                    extraction_stats["skipped"]["Non-dict instruction"] += 1
 
-                if not all([mint_in, mint_out]): 
-                    logger.warning(f"Missing mint_in or mint_out in swap for tx {last_sig} (wallet {wallet}). Details: In={mint_in}, Out={mint_out}. Skipping.")
-                    extraction_stats["skipped"]["Missing mints"] += 1
-                    continue
+            swap_instruction_details = _find_swap(filtered_instruction_sources)
 
-                row_data = (
-                    block_datetime,
-                    wallet, 
-                    mint_in,
-                    mint_out,
-                    qty_in,
-                    qty_out,
-                    last_sig 
-                )
-                rows.append(row_data)
-                extraction_stats["swaps_found"] += 1
-                
-                # Show swap details
-                swap_details = {
-                    "block_time": block_datetime,
-                    "wallet": wallet,
-                    "mint_in": mint_in,
-                    "mint_out": mint_out,
-                    "qty_in": qty_in,
-                    "qty_out": qty_out,
-                    "tx_sig": last_sig
+            # ------------------------------------------------------------------
+            # PATCH: Recognize new top-level events.swap (Helius v0/v1 API)
+            # ------------------------------------------------------------------
+            swap_event = tx.get("events", {}).get("swap")
+            if swap_event and not swap_instruction_details:
+                logger.info(f"[extract_swaps] Found events.swap in tx {last_sig} for wallet {wallet}.")
+                t_in  = _safe_first(swap_event.get("tokenInputs"))
+                t_out = _safe_first(swap_event.get("tokenOutputs"))
+                swap_instruction_details = {
+                    "type": "helius_event_swap",
+                    "sourceMint": (t_in or {}).get("mint")
+                                  or (swap_event.get("nativeInput")  or {}).get("account"),
+                    "destMint":   (t_out or {}).get("mint")
+                                  or (swap_event.get("nativeOutput") or {}).get("account"),
+                    "sourceAmount": (t_in  or {}).get("rawTokenAmount", {}).get("tokenAmount")
+                                    or (swap_event.get("nativeInput")  or {}).get("amount"),
+                    "destAmount":   (t_out or {}).get("rawTokenAmount", {}).get("tokenAmount")
+                                    or (swap_event.get("nativeOutput") or {}).get("amount"),
                 }
-                rich_log.print_swap_details(swap_details)
+                logger.debug(f"[extract_swaps] Parsed events.swap details: {swap_instruction_details}")
+            if not swap_instruction_details:
+                extraction_stats["skipped"]["No swap instructions"] += 1
+                continue
+            try:
+                mint_in  = _mint_from(swap_instruction_details, "source")
+                mint_out = _mint_from(swap_instruction_details, "dest")
+                qty_in   = _amount_from(swap_instruction_details, "source")
+                qty_out  = _amount_from(swap_instruction_details, "dest")
+            except IndexError:
+                # tokenInputs or tokenOutputs array was empty – treat as non‑swap
+                logger.warning(f"[extract_swaps] Malformed swap event (IndexError) in tx {last_sig} for wallet {wallet}. Skipping.")
+                extraction_stats["skipped"]["Malformed swap event"] += 1
+                continue
+            if not all([mint_in, mint_out]): 
+                logger.warning(f"Missing mint_in or mint_out in swap for tx {last_sig} (wallet {wallet}). Details: In={mint_in}, Out={mint_out}. Skipping.")
+                extraction_stats["skipped"]["Missing mints"] += 1
+                continue
+            row_data = (
+                block_datetime,
+                wallet, 
+                mint_in,
+                mint_out,
+                qty_in,
+                qty_out,
+                last_sig 
+            )
+            rows.append(row_data)
+            extraction_stats["swaps_found"] += 1
+            # Show swap details
+            swap_details = {
+                "block_time": block_datetime,
+                "wallet": wallet,
+                "mint_in": mint_in,
+                "mint_out": mint_out,
+                "qty_in": qty_in,
+                "qty_out": qty_out,
+                "tx_sig": last_sig
+            }
+            rich_log.print_swap_details(swap_details)
     finally:
         # Complete progress if we have it
         if progress and task_id:
@@ -623,7 +678,9 @@ def extract_swaps(txs: list, wallet: str):
         for reason, count in extraction_stats["skipped"].items():
             if count > 0:
                 skipped_table.add_row(reason, str(count))
-                
+                logger.info(f"[extract_swaps] Skipped {count} transactions/instructions due to: {reason}")
+                # Log the reason and count for each skip
+        
         rich_log.console.print(skipped_table)
 
     if rows:
@@ -720,23 +777,12 @@ async def get_price(session: aiohttp.ClientSession, trade_row, window_hours: int
     return tr_id, p_now, p_future
 
 async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
-                             status_update=lambda *_: None, top_n: int = 250,
+                             status_update=lambda *_: None, top_n: int = 100,  # PATCH: Default top_n=20 to avoid deprioritized errors
                              db_conn=None):
     """
-    Return a list of wallet addresses that hold the given SPL-Token mint.
-    Steps:
-    1. getTokenLargestAccounts -> list of token-account addresses
-    2. getMultipleAccounts (jsonParsed) -> grab `data.parsed.info.owner`
-
-    Args:
-        session (aiohttp.ClientSession): The HTTP session.
-        mint (str): The token mint address.
-        status_update (callable, optional): Callback for status updates. Defaults to a no-op.
-        top_n (int): Process the top N largest token accounts. Default reduced to 250 for "elephant" tokens.
-        db_conn: Optional database connection to fetch token metadata
-
-    Returns:
-        list[str]: A list of owner public key strings. Returns an empty list on error or if no holders.
+    Return a tuple: (list of wallet addresses that hold the given SPL-Token mint, error_message or None).
+    On error, returns ([], error_message).
+    PATCH: Default top_n=20 to avoid 'request deprioritized' errors for large mints (e.g., USDC).
     """
     # If we have a database connection, try to fetch the token name
     if db_conn:
@@ -774,7 +820,7 @@ async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
         status_update(f"[red]Holder fetch config error for {mint}[/red]", "red")
         _add_error_to_stats("Holders config error", err_msg)
         rich_log.print_error("Token Holder Fetch", f"Configuration error: {err_msg}")
-        return []
+        return [], err_msg
 
     # rpc_url = f"{RPC_URL}?api-key={API_KEY}"
     rpc_url = RPC_URL if '?api-key=' in RPC_URL else f"{RPC_URL}?api-key={API_KEY}" # Safeguard against double-appending
@@ -793,104 +839,112 @@ async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
     }
 
     token_accts = []
-    try:
-        # Start timer for step 1
-        timer_step1 = rich_log.start_timer(f"token_holders_step1_{mint}")
-        
-        # Print API call details
-        rich_log.print_api_call_start("getTokenLargestAccounts", {
-            "mint": mint,
-            "top_n": top_n,
-            "commitment": "confirmed"
-        })
-        
-        async with holder_limiter:
-            logger.debug(f"helius_get_holders (step 1): Attempting POST to {rpc_url} with payload: {json.dumps(payload_largest)}")
-            async with session.post(rpc_url, json=payload_largest, timeout=20) as r_largest:
-                logger.info(f"helius_get_holders (step 1): Mint {mint}, Response status: {r_largest.status}")
-                
-                if r_largest.status != 200:
-                    error_text_largest = await r_largest.text()
-                    logger.error(f"helius_get_holders (step 1): Mint {mint}, RPC error. Status: {r_largest.status}, Message: {error_text_largest}. URL: {rpc_url}")
-                    status_update(f"[red]RPC error (step 1) {r_largest.status} for {mint}[/red]", "red")
-                    _add_error_to_stats(f"RPC error S1: {r_largest.status}", error_text_largest)
-                    
-                    # Rich log the API error
+    error_message = None
+    # PATCH: Add retry loop for step 1 (getTokenLargestAccounts)
+    step1_retries = 3
+    for attempt in range(1, step1_retries + 1):
+        try:
+            # Start timer for step 1 (per attempt)
+            timer_step1 = rich_log.start_timer(f"token_holders_step1_{mint}_attempt{attempt}")
+            rich_log.print_api_call_start("getTokenLargestAccounts", {
+                "mint": mint,
+                "top_n": top_n,
+                "commitment": "confirmed",
+                "attempt": f"{attempt}/{step1_retries}"
+            })
+            async with holder_limiter:
+                logger.debug(f"helius_get_holders (step 1): Attempt {attempt} POST to {rpc_url} with payload: {json.dumps(payload_largest)}")
+                async with session.post(rpc_url, json=payload_largest, timeout=90) as r_largest:
+                    logger.info(f"helius_get_holders (step 1): Mint {mint}, Attempt {attempt}, Response status: {r_largest.status}")
+                    if r_largest.status != 200:
+                        error_text_largest = await r_largest.text()
+                        logger.error(f"helius_get_holders (step 1): Mint {mint}, Attempt {attempt}, RPC error. Status: {r_largest.status}, Message: {error_text_largest}. URL: {rpc_url}")
+                        status_update(f"[red]RPC error (step 1) {r_largest.status} for {mint} (attempt {attempt})[/red]", "red")
+                        _add_error_to_stats(f"RPC error S1: {r_largest.status}", error_text_largest)
+                        rich_log.print_api_call_result(
+                            "getTokenLargestAccounts", 
+                            rich_log.stop_timer(f"token_holders_step1_{mint}_attempt{attempt}"), 
+                            False, 
+                            error=f"HTTP {r_largest.status}: {error_text_largest[:200]}..."
+                        )
+                        error_message = f"RPC error (step 1): {error_text_largest}"
+                        # Only retry on deprioritized, otherwise break
+                        break
+                    data_largest = await r_largest.json()
+                    # DEBUG: Print and log the full response from getTokenLargestAccounts
+                    print("\n[DEBUG] getTokenLargestAccounts raw response:")
+                    print(json.dumps(data_largest, indent=2))
+                    logger.info(f"[DEBUG] getTokenLargestAccounts raw response: {json.dumps(data_largest)[:1000]}")
+                    rich_log.log_response_data("getTokenLargestAccounts", data_largest, await r_largest.text())
+                    step1_time = rich_log.stop_timer(f"token_holders_step1_{mint}_attempt{attempt}")
                     rich_log.print_api_call_result(
                         "getTokenLargestAccounts", 
-                        rich_log.stop_timer(f"token_holders_step1_{mint}"), 
-                        False, 
-                        error=f"HTTP {r_largest.status}: {error_text_largest[:200]}..."
+                        step1_time, 
+                        True, 
+                        result={
+                            "Accounts found": len(data_largest.get("result", {}).get("value", [])),
+                            "Response time": f"{step1_time:.2f}s",
+                            "attempt": f"{attempt}/{step1_retries}"
+                        }
                     )
-                    return []
-                
-                data_largest = await r_largest.json()
-                rich_log.log_response_data("getTokenLargestAccounts", data_largest, await r_largest.text())
-                
-                # Record time for step 1
-                step1_time = rich_log.stop_timer(f"token_holders_step1_{mint}")
-                
-                # Rich log API success
-                rich_log.print_api_call_result(
-                    "getTokenLargestAccounts", 
-                    step1_time, 
-                    True, 
-                    result={
-                        "Accounts found": len(data_largest.get("result", {}).get("value", [])),
-                        "Response time": f"{step1_time:.2f}s"
-                    }
-                )
-
-        if "error" in data_largest:
-            rpc_err_msg = data_largest['error'].get('message', 'Unknown RPC error')
-            logger.warning(f"helius_get_holders (step 1): Mint {mint}, RPC call returned an error in JSON: {data_largest['error']}. Payload: {payload_largest}")
-            status_update(f"[red]RPC error (step 1, in JSON) for {mint}[/red]", "red")
-            _add_error_to_stats("RPC error S1 (JSON)", rpc_err_msg)
-            rich_log.print_error("Token Holder Fetch", "RPC Error in JSON response", rpc_err_msg)
-            return []
-
-        if "result" not in data_largest or "value" not in data_largest["result"]:
-            warn_msg = "'result.value' not found in response (S1)"
-            logger.warning(f"helius_get_holders (step 1): Mint {mint}, {warn_msg}. Data: {data_largest}")
-            status_update(f"[yellow]No 'result.value' (step 1) for {mint}[/yellow]", "yellow")
-            _add_error_to_stats(warn_msg)
-            rich_log.print_error("Token Holder Fetch", "Invalid response format", "Missing 'result.value' in response")
-            return []
-
-        accounts_data = data_largest["result"]["value"]
-        if not accounts_data:
-            info_msg = "No token accounts returned by RPC (S1)"
-            logger.info(f"helius_get_holders (step 1): {info_msg} for mint {mint}.")
-            status_update(f"[yellow]No token accounts returned by RPC for {mint} (step 1)[/yellow]", "yellow")
-            _add_error_to_stats(info_msg) # Show in errors as it's a key reason for no holders
-            rich_log.print_error("Token Holder Fetch", "No token accounts", f"No token accounts found for {mint}")
-            return []
-
-        # Get the top_n accounts - we'll filter for non-zero balances in the next step
-        token_accts = [acc["address"] for acc in accounts_data[:top_n] if acc and "address" in acc]
-        
-        logger.info(
-            f"helius_get_holders (step 1): Collected {len(token_accts)} token "
-            f"accounts for mint {mint} (from {len(accounts_data)} returned, requested top_n={top_n})."
-        )
-
-    except asyncio.TimeoutError:
-        err_msg = "Timeout (S1)"
-        logger.error(f"helius_get_holders (step 1): Timeout for mint {mint}. URL: {rpc_url}", exc_info=True)
-        status_update(f"[red]Timeout (step 1) for {mint}[/red]", "red")
-        _add_error_to_stats(err_msg)
-        rich_log.print_error("Token Holder Fetch (Step 1)", "Timeout", "Request timed out after 20s")
-        rich_log.stop_timer(f"token_holders_step1_{mint}")
-        return []
-    except Exception as e:
-        err_msg = f"Unexpected error (S1): {e}"
-        logger.error(f"helius_get_holders (step 1): Unexpected error for mint {mint}. URL: {rpc_url}. Error: {e}", exc_info=True)
-        status_update(f"[red]Unexpected error (step 1) for {mint}: {e}[/red]", "red")
-        _add_error_to_stats("Unexpected error S1", str(e))
-        rich_log.print_error("Token Holder Fetch (Step 1)", f"Error: {type(e).__name__}", str(e))
-        rich_log.stop_timer(f"token_holders_step1_{mint}")
-        return []
-
+            # PATCH: Retry with back-off if 'Request deprioritized' error is returned in JSON
+            if "error" in data_largest:
+                rpc_err_msg = data_largest['error'].get('message', 'Unknown RPC error')
+                if "Request deprioritized" in rpc_err_msg:
+                    logger.warning(f"helius_get_holders (step 1): Mint {mint}, got 'Request deprioritized' on attempt {attempt}. Backing off and retrying...")
+                    status_update(f"[yellow]Request deprioritized for {mint} (attempt {attempt}). Backing off and retrying...[/yellow]", "yellow")
+                    await asyncio.sleep(random.uniform(8, 12))  # back-off before retry
+                    continue  # retry the for-loop
+                logger.warning(f"helius_get_holders (step 1): Mint {mint}, RPC call returned an error in JSON: {data_largest['error']}. Payload: {payload_largest}")
+                status_update(f"[red]RPC error (step 1, in JSON) for {mint} (attempt {attempt})[/red]", "red")
+                _add_error_to_stats("RPC error S1 (JSON)", rpc_err_msg)
+                rich_log.print_error("Token Holder Fetch", "RPC Error in JSON response", rpc_err_msg)
+                error_message = f"RPC error (step 1, in JSON): {rpc_err_msg}"
+                break
+            if "result" not in data_largest or "value" not in data_largest["result"]:
+                warn_msg = "'result.value' not found in response (S1)"
+                logger.warning(f"helius_get_holders (step 1): Mint {mint}, {warn_msg} (attempt {attempt}). Data: {data_largest}")
+                status_update(f"[yellow]No 'result.value' (step 1) for {mint} (attempt {attempt})[/yellow]", "yellow")
+                _add_error_to_stats(warn_msg)
+                rich_log.print_error("Token Holder Fetch", "Invalid response format", "Missing 'result.value' in response")
+                error_message = warn_msg
+                break
+            accounts_data = data_largest["result"]["value"]
+            if not accounts_data:
+                info_msg = "No token accounts returned by RPC (S1)"
+                logger.info(f"helius_get_holders (step 1): {info_msg} for mint {mint} (attempt {attempt}).")
+                status_update(f"[yellow]No token accounts returned by RPC for {mint} (step 1, attempt {attempt})[/yellow]", "yellow")
+                _add_error_to_stats(info_msg) # Show in errors as it's a key reason for no holders
+                rich_log.print_error("Token Holder Fetch", "No token accounts", f"No token accounts found for {mint}")
+                error_message = info_msg
+                break
+            # Get the top_n accounts - we'll filter for non-zero balances in the next step
+            token_accts = [acc["address"] for acc in accounts_data[:top_n] if acc and "address" in acc]
+            logger.info(
+                f"helius_get_holders (step 1): Collected {len(token_accts)} token "
+                f"accounts for mint {mint} (from {len(accounts_data)} returned, requested top_n={top_n}). (attempt {attempt})"
+            )
+            # Success, break out of retry loop
+            break
+        except asyncio.TimeoutError:
+            err_msg = f"Timeout (S1, attempt {attempt})"
+            logger.error(f"helius_get_holders (step 1): Timeout for mint {mint} (attempt {attempt}). URL: {rpc_url}", exc_info=True)
+            status_update(f"[red]Timeout (step 1) for {mint} (attempt {attempt})[/red]", "red")
+            _add_error_to_stats(err_msg)
+            rich_log.print_error("Token Holder Fetch (Step 1)", "Timeout", f"Request timed out after 90s (attempt {attempt})")
+            rich_log.stop_timer(f"token_holders_step1_{mint}_attempt{attempt}")
+            error_message = err_msg
+            # Only retry on deprioritized, otherwise break
+            break
+        except Exception as e:
+            err_msg = f"Unexpected error (S1, attempt {attempt}): {e}"
+            logger.error(f"helius_get_holders (step 1): Unexpected error for mint {mint} (attempt {attempt}). URL: {rpc_url}. Error: {e}", exc_info=True)
+            status_update(f"[red]Unexpected error (step 1) for {mint} (attempt {attempt}): {e}[/red]", "red")
+            _add_error_to_stats("Unexpected error S1", str(e))
+            rich_log.print_error("Token Holder Fetch (Step 1)", f"Error: {type(e).__name__}", str(e))
+            rich_log.stop_timer(f"token_holders_step1_{mint}_attempt{attempt}")
+            error_message = err_msg
+            break
 
     if not token_accts:
         info_msg = "No relevant token accounts after S1 processing"
@@ -898,7 +952,8 @@ async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
         status_update(f"[yellow]No relevant token accounts for {mint} (step 1 done)[/yellow]", "yellow")
         _add_error_to_stats(info_msg) # Important for diagnostics
         rich_log.print_error("Token Holder Fetch", "No token accounts found", "No accounts to process after filtering")
-        return []
+        error_message = info_msg
+        return [], error_message
 
     # --- 2️⃣  getMultipleAccounts  -----------------------------------------
     logger.info(f"helius_get_holders (step 2): Fetching owner info for {len(token_accts)} token accounts of mint {mint}.")
@@ -908,13 +963,9 @@ async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
     progress = rich_log.create_progress(f"Processing token accounts for {rich_log.token_name(mint)}")
     task_id = progress.add_task("Retrieving account details...", total=len(token_accts) if token_accts else 0)
     
-    payload_info = {
-        "jsonrpc": "2.0",
-        "id": request_id_info,
-        "method": "getMultipleAccounts",
-        "params": [token_accts, {"encoding": "jsonParsed", "commitment": "confirmed"}],
-    }
-    
+    # --- PATCH: Batch getMultipleAccounts in chunks of 20 ---
+    batch_size = 200  # 100 is safe for both free & paid Helius tiers
+    account_details = []  # Collect all account details from all batches
     owners = []
     try:
         # Start timer for step 2
@@ -924,153 +975,168 @@ async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
         rich_log.print_api_call_start("getMultipleAccounts", {
             "accounts": f"{len(token_accts)} token accounts",
             "encoding": "jsonParsed",
-            "commitment": "confirmed"
+            "commitment": "confirmed",
+            "batch_size": batch_size
         })
         
-        with progress:
-            async with holder_limiter: # Reuse limiter; could be a different one if Helius has different limits
-                logger.debug(f"helius_get_holders (step 2): Attempting POST to {rpc_url} with payload: {json.dumps(payload_info)}")
-                async with session.post(rpc_url, json=payload_info, timeout=60) as r_info: # Increased timeout for potentially larger response
-                    logger.info(f"helius_get_holders (step 2): Mint {mint}, Response status for getMultipleAccounts: {r_info.status}")
-                    progress.update(task_id, description=f"Response received (status: {r_info.status})")
-                    
+        # DO NOT use 'with progress:' here to avoid Rich LiveError (nested Live contexts not allowed)
+        # Instead, just update progress manually or use logging/dashboard
+        for i in range(0, len(token_accts), batch_size):
+            batch = token_accts[i:i+batch_size]
+            payload_info = {
+                "jsonrpc": "2.0",
+                "id": f"{request_id_info}_{i//batch_size+1}",
+                "method": "getMultipleAccounts",
+                "params": [batch, {"encoding": "jsonParsed", "commitment": "confirmed"}],
+            }
+            logger.info(f"helius_get_holders (step 2): Batch {i//batch_size+1} - Requesting {len(batch)} accounts for mint {mint}")
+            # Instead of progress.update, log progress or update dashboard if needed
+            logger.info(f"Batch {i//batch_size+1}/{(len(token_accts) + batch_size - 1) // batch_size} for {mint}: {len(batch)} accounts")
+            async with holder_limiter:
+                async with session.post(rpc_url, json=payload_info, timeout=60) as r_info:
+                    logger.info(f"helius_get_holders (step 2): Mint {mint}, Batch {i//batch_size+1}, Response status: {r_info.status}")
                     if r_info.status != 200:
                         error_text_info = await r_info.text()
-                        logger.error(f"helius_get_holders (step 2): Mint {mint}, RPC error. Status: {r_info.status}, Message: {error_text_info}. URL: {rpc_url}")
-                        status_update(f"[red]RPC error (step 2) {r_info.status} for {mint}[/red]", "red")
+                        logger.error(f"helius_get_holders (step 2): Mint {mint}, Batch {i//batch_size+1}, RPC error. Status: {r_info.status}, Message: {error_text_info}. URL: {rpc_url}")
+                        status_update(f"[red]RPC error (step 2, batch {i//batch_size+1}) {r_info.status} for {mint}[/red]", "red")
                         _add_error_to_stats(f"RPC error S2: {r_info.status}", error_text_info)
-                        
                         # Rich log the API error
                         rich_log.print_api_call_result(
                             "getMultipleAccounts", 
                             rich_log.stop_timer(f"token_holders_step2_{mint}"), 
                             False, 
-                            error=f"HTTP {r_info.status}: {error_text_info[:200]}..."
+                            error=f"HTTP {r_info.status}: {error_text_info[:200]}... (batch {i//batch_size+1})"
                         )
-                        return []
-                    
+                        error_message = f"RPC error (step 2, batch {i//batch_size+1}): {error_text_info}"
+                        return [], error_message
                     info_data = await r_info.json()
+                    # Log response for this batch
                     rich_log.log_response_data("getMultipleAccounts", info_data, await r_info.text())
-                    
-                    # Record time for step 2 API call
-                    step2_api_time = rich_log.stop_timer(f"token_holders_step2_{mint}")
-                    
-                    # Rich log API success
-                    rich_log.print_api_call_result(
-                        "getMultipleAccounts", 
-                        step2_api_time, 
-                        True, 
-                        result={
-                            "Accounts retrieved": len(info_data.get("result", {}).get("value", [])),
-                            "Response time": f"{step2_api_time:.2f}s",
-                            "Response size": f"{len(await r_info.text()) / 1024:.1f} KB"
-                        }
-                    )
+                    # Check for error in JSON
+                    if "error" in info_data:
+                        rpc_err_msg_s2 = info_data['error'].get('message', 'Unknown RPC error S2')
+                        logger.warning(f"helius_get_holders (step 2): Mint {mint}, Batch {i//batch_size+1}, RPC call (getMultipleAccounts) returned an error in JSON: {info_data['error']}. Payload: {payload_info}")
+                        status_update(f"[red]RPC error (step 2, batch {i//batch_size+1}, in JSON) for {mint}[/red]", "red")
+                        _add_error_to_stats("RPC error S2 (JSON)", rpc_err_msg_s2)
+                        rich_log.print_error("Token Holder Fetch (Step 2)", "RPC Error in response", rpc_err_msg_s2)
+                        error_message = f"RPC error (step 2, batch {i//batch_size+1}, in JSON): {rpc_err_msg_s2}"
+                        return [], error_message
+                    if "result" not in info_data or "value" not in info_data["result"]:
+                        warn_msg_s2 = f"'result.value' not found in response (S2, batch {i//batch_size+1})"
+                        logger.warning(f"helius_get_holders (step 2): Mint {mint}, Batch {i//batch_size+1}, {warn_msg_s2}. Data: {info_data}")
+                        status_update(f"[yellow]No 'result.value' (step 2, batch {i//batch_size+1}) for {mint}[/yellow]", "yellow")
+                        _add_error_to_stats(warn_msg_s2)
+                        rich_log.print_error("Token Holder Fetch (Step 2)", "Invalid response format", "Missing 'result.value' field")
+                        error_message = warn_msg_s2
+                        return [], error_message
+                    chunk = info_data["result"]["value"]
+                    account_details.extend(chunk)
+                    logger.info(f"helius_get_holders (step 2): Mint {mint}, Batch {i//batch_size+1}, Retrieved {len(chunk)} account details.")
+                    # Instead of progress.update, log batch completion
+                    logger.info(f"Batch {i//batch_size+1} complete! {len(account_details)}/{len(token_accts)} accounts processed.")
+        # Record time for step 2 API call
+        step2_api_time = rich_log.stop_timer(f"token_holders_step2_{mint}")
+        # Rich log API success
+        rich_log.print_api_call_result(
+            "getMultipleAccounts", 
+            step2_api_time, 
+            True, 
+            result={
+                "Accounts retrieved": len(account_details),
+                "Batches": (len(token_accts) + batch_size - 1) // batch_size,
+                "Response time": f"{step2_api_time:.2f}s",
+            }
+        )
 
-            if "error" in info_data:
-                rpc_err_msg_s2 = info_data['error'].get('message', 'Unknown RPC error S2')
-                logger.warning(f"helius_get_holders (step 2): Mint {mint}, RPC call (getMultipleAccounts) returned an error in JSON: {info_data['error']}. Payload: {payload_info}")
-                status_update(f"[red]RPC error (step 2, in JSON) for {mint}[/red]", "red")
-                _add_error_to_stats("RPC error S2 (JSON)", rpc_err_msg_s2)
-                rich_log.print_error("Token Holder Fetch (Step 2)", "RPC Error in response", rpc_err_msg_s2)
-                return []
+        if not account_details:
+            info_msg_no_final_owners = "No account details found after processing"
+            logger.info(f"helius_get_holders: {info_msg_no_final_owners} for token {mint} from {len(account_details)} details processed.")
+            status_update(f"[yellow]No account details for {mint}[/yellow]", "yellow")
+            _add_error_to_stats(info_msg_no_final_owners, f"{len(account_details)} acct_details processed")
+            rich_log.print_error("Token Holder Fetch", "No account details found", 
+                               f"Processed {len(account_details)} accounts but found no account details")
+            error_message = info_msg_no_final_owners
+            return [], error_message
 
-            if "result" not in info_data or "value" not in info_data["result"]:
-                warn_msg_s2 = "'result.value' not found in response (S2)"
-                logger.warning(f"helius_get_holders (step 2): Mint {mint}, {warn_msg_s2}. Data: {info_data}")
-                status_update(f"[yellow]No 'result.value' (step 2) for {mint}[/yellow]", "yellow")
-                _add_error_to_stats(warn_msg_s2)
-                rich_log.print_error("Token Holder Fetch (Step 2)", "Invalid response format", "Missing 'result.value' field")
-                return []
-
-            account_details = info_data["result"]["value"]
-            if not account_details:
-                info_msg_s2 = "No account details by getMultipleAccounts (S2)"
-                logger.info(f"helius_get_holders (step 2): {info_msg_s2} for mint {mint}.")
-                status_update(f"[yellow]No account details for {mint} (step 2)[/yellow]", "yellow")
-                _add_error_to_stats(info_msg_s2) # Important for diagnostics
-                rich_log.print_error("Token Holder Fetch (Step 2)", "No account details", "Empty account details returned")
-                return []
+        # Start processing timer
+        processing_timer = rich_log.start_timer(f"token_holders_processing_{mint}")
+        progress.update(task_id, completed=0, total=len(account_details))
+        
+        for i, acct_detail in enumerate(account_details):
+            progress.update(task_id, completed=i)
             
-            # Start processing timer
-            processing_timer = rich_log.start_timer(f"token_holders_processing_{mint}")
-            progress.update(task_id, completed=0, total=len(account_details))
+            # Check for None and expected structure before accessing deeply nested keys
+            if not acct_detail:
+                logger.debug(f"helius_get_holders (step 2): Encountered None account_detail item for mint {mint}. Skipping.")
+                skipped_accounts["Invalid data format"] += 1
+                continue
+
+            account_data = acct_detail.get("data")
+            if not account_data or not isinstance(account_data, dict):
+                logger.debug(f"helius_get_holders (step 2): Missing/invalid 'data' in account_detail for mint {mint}. Skipping.")
+                skipped_accounts["Invalid data format"] += 1
+                continue
+
+            parsed_info_outer = account_data.get("parsed")
+            if not parsed_info_outer or not isinstance(parsed_info_outer, dict):
+                logger.debug(f"helius_get_holders (step 2): Missing/invalid 'parsed' in account_data for mint {mint}. Skipping.")
+                skipped_accounts["Invalid data format"] += 1
+                continue
             
-            for i, acct_detail in enumerate(account_details):
-                progress.update(task_id, completed=i)
+            info = parsed_info_outer.get("info")
+            if not info or not isinstance(info, dict):
+                logger.debug(f"helius_get_holders (step 2): Missing/invalid 'info' in parsed_info for mint {mint}. Skipping.")
+                skipped_accounts["Invalid data format"] += 1
+                continue
+
+            owner = info.get("owner")
+            if not owner:
+                logger.debug(f"helius_get_holders (step 2): Missing owner in info for mint {mint}. Skipping.")
+                skipped_accounts["Missing owner"] += 1
+                continue
+            
+            # Filter for accounts with non-zero balance
+            token_amount_info = info.get("tokenAmount")
+            if not token_amount_info or not isinstance(token_amount_info, dict):
+                logger.debug(f"helius_get_holders (step 2): Missing/invalid tokenAmount for mint {mint}. Skipping.")
+                skipped_accounts["Invalid data format"] += 1
+                continue
                 
-                # Check for None and expected structure before accessing deeply nested keys
-                if not acct_detail:
-                    logger.debug(f"helius_get_holders (step 2): Encountered None account_detail item for mint {mint}. Skipping.")
-                    skipped_accounts["Invalid data format"] += 1
-                    continue
-
-                account_data = acct_detail.get("data")
-                if not account_data or not isinstance(account_data, dict):
-                    logger.debug(f"helius_get_holders (step 2): Missing/invalid 'data' in account_detail for mint {mint}. Skipping.")
-                    skipped_accounts["Invalid data format"] += 1
-                    continue
-
-                parsed_info_outer = account_data.get("parsed")
-                if not parsed_info_outer or not isinstance(parsed_info_outer, dict):
-                    logger.debug(f"helius_get_holders (step 2): Missing/invalid 'parsed' in account_data for mint {mint}. Skipping.")
-                    skipped_accounts["Invalid data format"] += 1
-                    continue
+            # Get the UI amount and check if it's > 0
+            ui_amount = token_amount_info.get("uiAmount")
+            if ui_amount is None:
+                logger.debug(f"helius_get_holders (step 2): Missing uiAmount for mint {mint}. Skipping.")
+                skipped_accounts["Invalid data format"] += 1
+                continue
                 
-                info = parsed_info_outer.get("info")
-                if not info or not isinstance(info, dict):
-                    logger.debug(f"helius_get_holders (step 2): Missing/invalid 'info' in parsed_info for mint {mint}. Skipping.")
-                    skipped_accounts["Invalid data format"] += 1
-                    continue
-
-                owner = info.get("owner")
-                if not owner:
-                    logger.debug(f"helius_get_holders (step 2): Missing owner in info for mint {mint}. Skipping.")
-                    skipped_accounts["Missing owner"] += 1
-                    continue
+            try:
+                amount = float(ui_amount)
+            except (ValueError, TypeError):
+                logger.debug(f"helius_get_holders (step 2): Invalid uiAmount '{ui_amount}' for mint {mint}. Skipping.")
+                skipped_accounts["Invalid data format"] += 1
+                continue
                 
-                # Filter for accounts with non-zero balance
-                token_amount_info = info.get("tokenAmount")
-                if not token_amount_info or not isinstance(token_amount_info, dict):
-                    logger.debug(f"helius_get_holders (step 2): Missing/invalid tokenAmount for mint {mint}. Skipping.")
-                    skipped_accounts["Invalid data format"] += 1
-                    continue
-                    
-                # Get the UI amount and check if it's > 0
-                ui_amount = token_amount_info.get("uiAmount")
-                if ui_amount is None:
-                    logger.debug(f"helius_get_holders (step 2): Missing uiAmount for mint {mint}. Skipping.")
-                    skipped_accounts["Invalid data format"] += 1
-                    continue
-                    
-                try:
-                    amount = float(ui_amount)
-                except (ValueError, TypeError):
-                    logger.debug(f"helius_get_holders (step 2): Invalid uiAmount '{ui_amount}' for mint {mint}. Skipping.")
-                    skipped_accounts["Invalid data format"] += 1
-                    continue
-                    
-                # Only include accounts with positive balance
-                if amount <= 0:
-                    logger.debug(f"helius_get_holders (step 2): Skipping zero/negative balance account for mint {mint}, owner {owner}: {amount}")
-                    skipped_accounts["Zero balances"] += 1
-                    continue
-                    
-                # Filter out program addresses (typically non-ed25519 curve)
-                # Quick heuristic: standard ed25519 keys are 44 chars in base58
-                if owner and len(owner) == 44:
-                    owners.append(owner)
-                    logger.debug(f"helius_get_holders (step 2): Added owner {owner} for mint {mint}, balance: {amount}")
-                else:
-                    logger.debug(f"helius_get_holders (step 2): Skipping non-standard address {owner} for mint {mint}")
-                    skipped_accounts["Program addresses"] += 1
-                    
-            # Complete the progress
-            progress.update(task_id, completed=len(account_details), description="Account processing complete!")
-            
-            # Record processing time
-            processing_time = rich_log.stop_timer(f"token_holders_processing_{mint}")
-            
+            # Only include accounts with positive balance
+            if amount <= 0:
+                logger.debug(f"helius_get_holders (step 2): Skipping zero/negative balance account for mint {mint}, owner {owner}: {amount}")
+                skipped_accounts["Zero balances"] += 1
+                continue
+                
+            # Filter out program addresses (typically non-ed25519 curve)
+            # Quick heuristic: standard ed25519 keys are 44 chars in base58
+            if owner and len(owner) == 44:
+                owners.append(owner)
+                logger.debug(f"helius_get_holders (step 2): Added owner {owner} for mint {mint}, balance: {amount}")
+            else:
+                logger.debug(f"helius_get_holders (step 2): Skipping non-standard address {owner} for mint {mint}")
+                skipped_accounts["Program addresses"] += 1
+                
+        # Complete the progress
+        progress.update(task_id, completed=len(account_details), description="Account processing complete!")
+        
+        # Record processing time
+        processing_time = rich_log.stop_timer(f"token_holders_processing_{mint}")
+        
         # Deduplicate owners
         original_count = len(owners)
         if owners:
@@ -1090,7 +1156,8 @@ async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
             _add_error_to_stats(info_msg_no_final_owners, f"{len(account_details)} acct_details processed")
             rich_log.print_error("Token Holder Fetch", "No eligible holders found", 
                                f"Processed {len(account_details)} accounts but found no eligible holders after filtering")
-            return []
+            error_message = info_msg_no_final_owners
+            return [], error_message
 
         # Stop the overall timer
         overall_time = rich_log.stop_timer(f"token_holders_{mint}")
@@ -1110,7 +1177,7 @@ async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
 
         logger.info(f"helius_get_holders: Successfully processed token {mint}. Found {len(owners)} distinct wallet owners with positive balances from {len(token_accts)} token accounts (top_n={top_n}).")
         status_update(f"[green]Found {len(owners)} holders for {mint}[/green]", "green")
-        return owners
+        return owners, None
 
     except asyncio.TimeoutError:
         err_msg_s2_timeout = "Timeout (S2)"
@@ -1119,7 +1186,8 @@ async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
         _add_error_to_stats(err_msg_s2_timeout)
         rich_log.print_error("Token Holder Fetch (Step 2)", "Timeout", "Request timed out after 60s")
         rich_log.stop_timer(f"token_holders_{mint}")
-        return []
+        error_message = err_msg_s2_timeout
+        return [], error_message
     except Exception as e:
         err_msg_s2_exc = f"Unexpected error (S2): {e}"
         logger.error(f"helius_get_holders (step 2): Unexpected error for mint {mint} during getMultipleAccounts. URL: {rpc_url}. Error: {e}", exc_info=True)
@@ -1127,7 +1195,8 @@ async def helius_get_holders(session: aiohttp.ClientSession, mint: str, *,
         _add_error_to_stats("Unexpected error S2", str(e))
         rich_log.print_error("Token Holder Fetch (Step 2)", f"Error: {type(e).__name__}", str(e))
         rich_log.stop_timer(f"token_holders_{mint}")
-        return []
+        error_message = err_msg_s2_exc
+        return [], error_message
 
 # --- Example Usage (for testing, can be removed or kept in __main__) ---
 async def _run_examples():
