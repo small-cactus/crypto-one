@@ -1,2 +1,165 @@
-/venv
-/logs
+# Virtual environment
+/venv/
+venv/
+.venv/
+env/
+ENV/
+
+# Logs
+/logs/
+*.log
+logs/
+
+# Database files
+*.db
+*.duckdb
+*.sqlite
+*.sqlite3
+solana.duckdb
+
+# Model files and checkpoints
+*.pt
+*.pth
+*.pkl
+*.ckpt
+*.h5
+*.hdf5
+*.safetensors
+*.onnx
+checkpoint/
+checkpoints/
+models/
+
+# Data files
+*.csv
+*.parquet
+*.json
+*.npy
+*.npz
+data/
+predictions/
+
+# Analysis and plots
+analysis_plots/
+*.png
+*.jpg
+*.jpeg
+*.gif
+*.svg
+*.pdf
+
+# Architecture comparison directories
+architecture_comparison_*/
+
+# Cache and temporary files
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+.cache/
+.pytest_cache/
+.mypy_cache/
+.dmypy.json
+dmypy.json
+.pyre/
+.pytype/
+
+# IDE and editor files
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Docker
+docker/postgres_data/
+docker/volumes/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb
+
+# Distribution / packaging
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Unit test / coverage reports
+htmlcov/
+.tox/
+.coverage
+.coverage.*
+.cache
+nosetests.xml
+coverage.xml
+*.cover
+.hypothesis/
+test/
+
+# Specific large files identified
+combined_worker_mbs_debug.log
+overfitting_diagnosis_report_*.json
+inference_results_*.csv
+token_analysis_*.csv
+
+# Temporary and backup files
+*.bak
+*.tmp
+*.temp
+*.old
+*.orig
+
+# OS files
+Thumbs.db
+.Spotlight-V100
+.Trashes
+
+# Git
+.git/
+
+# Specific project directories with large files
+crypto_one_ft/features/*.pkl
+crypto_one_ft/features/enhanced/*.pkl
+crypto_one_ft/models/*.pt
+crypto_one_ft/inference_deployment/models/*.pt
+
+# Keep important configuration files
+!requirements.txt
+!config.yaml
+!Makefile
+!*.md
+!*.sql
+!*.sh
+
+# But exclude large log-like markdown files
+EXTREME_VALUES_FIX_SUMMARY.md
+ML_PIPELINE_SUMMARY.md
+MODEL_ACCURACY_IMPROVEMENTS.md
+NEW_MODEL_INTEGRATION_SUMMARY.md
+ONCHAIN_ANALYSIS_BREAKTHROUGH.md
+OPTIMIZATION_GUIDE.md
+PRICE_WORKER_UPDATE.md
+REAL_FEATURES_UPDATE_SUMMARY.md
+SWAP_LABELING_OPTIMIZATION.md
+TRAINING_INFERENCE_ALIGNMENT_SUMMARY.md

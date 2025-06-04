@@ -1,0 +1,42 @@
+CRYPTO ONE FT - INSTALLATION INSTRUCTIONS
+=========================================
+
+FOR MAC USERS:
+
+1. Copy this entire folder to your Desktop
+
+2. Open Terminal:
+   - Press Command + Space
+   - Type: Terminal
+   - Press Enter
+
+3. In Terminal, type exactly (including spaces):
+   cd Desktop/inference_deployment
+
+4. Press Enter
+
+5. Type exactly:
+   chmod +x start.sh
+
+6. Press Enter
+
+7. Type exactly:
+   ./start.sh
+
+8. Press Enter
+
+9. Follow the instructions on screen
+
+The script will install everything needed automatically.
+This may take 5-10 minutes the first time.
+
+When asked for your password, type your Mac password.
+You won't see the characters as you type - this is normal.
+
+TO STOP: Press Control + C
+
+TO RUN AGAIN: Just repeat steps 2-4 and 7-8
+
+NEED HELP?
+The application is designed to guide you through everything.
+Just follow the on-screen prompts! 

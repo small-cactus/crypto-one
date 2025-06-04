@@ -95,4 +95,69 @@ clean_pycache:
 	find . | grep -E "(__pycache__)|(\\.pyc$)" | xargs rm -rf
 	@echo "Cleanup complete."
 
-.PHONY: default dev setup_env export_env migrate seed workers stop_workers train serve docker_postgres_run docker_postgres_stop docker_postgres_logs clean_pycache 
+# --- ML Pipeline Operations ---
+# Test ML pipeline components
+test_ml:
+	@echo "Running ML pipeline tests..."
+	python3 test_ml_pipeline.py
+	@echo "ML pipeline tests complete."
+
+# Build features from database for ML pipeline
+ml_features:
+	@echo "Building ML features from database..."
+	@echo "This requires DB_HOST, DB_PORT, DB_NAME, DB_USER, DB_PASSWORD to be set."
+	python3 scripts/feature_builder.py
+	@echo "Feature building complete. Output saved to data/features.csv"
+
+# Train the ML model
+ml_train:
+	@echo "Training ML model..."
+	@echo "This requires features to be built first (run 'make ml_features')"
+	python3 scripts/train_model.py
+	@echo "Model training complete. Best model saved to models/best_model.pth"
+
+# Run inference on new trades
+ml_predict:
+	@echo "Running inference on new trades..."
+	@echo "This requires a trained model (run 'make ml_train' first)"
+	python3 scripts/inference.py
+	@echo "Inference complete. Predictions saved to predictions/"
+
+# Complete ML pipeline (features -> train -> predict)
+ml_pipeline: ml_features ml_train ml_predict
+	@echo "Complete ML pipeline executed successfully!"
+
+# Train on sample data (for testing without database)
+ml_train_sample:
+	@echo "Training on sample data..."
+	@echo "First, creating sample data..."
+	@python3 test_ml_pipeline.py > /dev/null 2>&1 || true
+	@echo "Updating config to use sample data..."
+	@cp config.yaml config.yaml.bak
+	@python3 update_config_for_sample.py
+	@echo "Training model on sample data..."
+	python3 scripts/train_model.py
+	@echo "Restoring original config..."
+	@mv config.yaml.bak config.yaml
+	@echo "Sample training complete!"
+
+# View training history
+ml_history:
+	@if [ -f "models/training_history.json" ]; then \
+		echo "Training History:"; \
+		python3 -c "import json; h=json.load(open('models/training_history.json')); \
+		print(f'Best epoch: {h[\"best_epoch\"]} with metric: {h[\"best_metric\"]:.4f}'); \
+		print(f'Total epochs: {h[\"total_epochs\"]}')"; \
+	else \
+		echo "No training history found. Run 'make ml_train' first."; \
+	fi
+
+# Clean ML pipeline artifacts
+ml_clean:
+	@echo "Cleaning ML pipeline artifacts..."
+	@rm -rf data/features.csv data/sample_features.csv
+	@rm -rf models/*.pth models/*.pkl models/*.json
+	@rm -rf predictions/*.csv predictions/*.json
+	@echo "ML pipeline artifacts cleaned."
+
+.PHONY: default dev setup_env export_env migrate seed workers stop_workers train serve docker_postgres_run docker_postgres_stop docker_postgres_logs clean_pycache test_ml ml_features ml_train ml_predict ml_pipeline ml_train_sample ml_history ml_clean 

@@ -1,0 +1,110 @@
+database:
+  query_params:
+    end_date: null
+    include_augmented: true
+    include_simulated: true
+    limit: null
+    start_date: null
+  tables:
+    matched_trades: matched_trades
+    price_history: price_history
+    raw_swaps: raw_swaps
+    token_context: token_context
+features:
+  output:
+    features_file: data/features.csv
+    scaler_file: models/scaler.pkl
+    split_method: chronological
+    validation_split: 0.2
+  price_windows:
+  - 1
+  - 6
+  - 24
+  roi_thresholds:
+    negative_threshold: -1.0
+    positive_threshold: 1.0
+  scaling:
+    log_transform_features:
+    - roi_percentage
+    - volume_24h
+    - price_change_24h
+    outlier_caps:
+      current_price:
+      - 0.0001
+      - 10000
+      entry_price:
+      - 0.0001
+      - 10000
+      price_change_1h:
+      - -50
+      - 50
+      price_change_24h:
+      - -90
+      - 90
+      price_change_6h:
+      - -75
+      - 75
+      roi_percentage:
+      - -99
+      - 999
+      volatility_1h:
+      - 0
+      - 100
+      volatility_24h:
+      - 0
+      - 100
+      volatility_6h:
+      - 0
+      - 100
+    scaler_type: robust
+  wallet_features:
+    history_days: 30
+    min_trades: 5
+inference:
+  batch_size: 256
+  data_source:
+    file_path: null
+    recent_hours: 24
+    type: database
+  model_path: models/best_model.pth
+  output:
+    confidence_threshold: null
+    format: csv
+    include_probabilities: true
+    output_dir: predictions
+logging:
+  format: '%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+  level: INFO
+  log_file: logs/pipeline.log
+  log_to_file: false
+training:
+  checkpoint:
+    save_optimizer: false
+    save_path: models/best_model.pth
+  class_weights:
+    use_weights: true
+    weight_method: balanced
+  early_stopping:
+    enabled: true
+    mode: max
+    monitor: val_f1_macro
+    patience: 20
+  hyperparameters:
+    batch_size: 512
+    learning_rate: 0.002
+    max_epochs: 50
+    weight_decay: 0.0001
+  model:
+    activation: elu
+    dropout_rate: 0.25
+    hidden_layers:
+    - 512
+    - 256
+    - 128
+    - 64
+    - 32
+    - 16
+    use_residual: true
+  output:
+    history_file: models/training_history.json
+    print_every: 1

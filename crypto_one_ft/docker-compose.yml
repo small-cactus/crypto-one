@@ -1,0 +1,118 @@
+services:
+  # PostgreSQL Database
+  postgres:
+    image: postgres:15
+    container_name: crypto_one_postgres
+    environment:
+      POSTGRES_USER: crypto
+      POSTGRES_PASSWORD: crypto
+      POSTGRES_DB: crypto_one
+    ports:
+      - "5434:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crypto -d crypto_one"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - crypto_network
+
+  # Helius Stream Collector with DexScreener
+  collector:
+    build: .
+    container_name: crypto_one_collector
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: crypto
+      POSTGRES_PASSWORD: crypto
+      POSTGRES_DB: crypto_one
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      HELIUS_API_KEY: ${HELIUS_API_KEY}
+    command: python -m collectors.helius_stream_collector
+    restart: unless-stopped
+    networks:
+      - crypto_network
+
+  # DexScreener Real-time Fetcher
+  dexscreener:
+    build: .
+    container_name: crypto_one_dexscreener
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: crypto
+      POSTGRES_PASSWORD: crypto
+      POSTGRES_DB: crypto_one
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+    command: python -m enrichers.dexscreener_realtime_fetcher
+    restart: unless-stopped
+    networks:
+      - crypto_network
+
+  # Fast Metrics Updater
+  fast_metrics:
+    build: .
+    container_name: crypto_one_fast_metrics
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: crypto
+      POSTGRES_PASSWORD: crypto
+      POSTGRES_DB: crypto_one
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+    command: python -m enrichers.fast_metrics_updater
+    restart: unless-stopped
+    networks:
+      - crypto_network
+
+  # Trade Matcher
+  trade_matcher:
+    build: .
+    container_name: crypto_one_trade_matcher
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: crypto
+      POSTGRES_PASSWORD: crypto
+      POSTGRES_DB: crypto_one
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+    command: python -m matchers.trade_matcher
+    restart: unless-stopped
+    networks:
+      - crypto_network
+
+  # Monitor (optional, for visualization)
+  monitor:
+    build: .
+    container_name: crypto_one_monitor
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_USER: crypto
+      POSTGRES_PASSWORD: crypto
+      POSTGRES_DB: crypto_one
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+    command: python monitor_activity.py
+    restart: unless-stopped
+    networks:
+      - crypto_network
+
+networks:
+  crypto_network:
+    driver: bridge
+
+volumes:
+  postgres_data: 
