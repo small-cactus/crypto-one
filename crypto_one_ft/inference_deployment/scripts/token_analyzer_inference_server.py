@@ -64,16 +64,26 @@ from dotenv import load_dotenv
 load_dotenv()
 
 # --- Rich Console and Logging Configuration ---
+# --- Logging Configuration ---
 console = Console()
 
-# Configure logging to be minimal
 logging.basicConfig(
-    level=logging.WARNING,  # Only show warnings and errors
+    level=logging.WARNING,
     format="%(message)s",
     datefmt="[%X]",
     handlers=[RichHandler(console=console, rich_tracebacks=True, show_path=False, show_level=False, show_time=False)]
 )
-logger = logging.getLogger("rich") # Use rich logger
+
+logger = logging.getLogger("rich")
+
+# File-based logging for debugging container crashes
+log_dir = deployment_root / "logs"
+log_dir.mkdir(exist_ok=True)
+file_handler = logging.FileHandler(log_dir / "token_analyzer.log")
+file_handler.setFormatter(logging.Formatter("%(asctime)s - %(levelname)s - %(message)s"))
+file_handler.setLevel(logging.DEBUG)
+logger.addHandler(file_handler)
+logger.setLevel(logging.DEBUG)
 # Disable specific loggers
 logging.getLogger("httpx").setLevel(logging.ERROR)
 logging.getLogger("httpcore").setLevel(logging.ERROR)
@@ -271,14 +281,16 @@ def start_inference_server() -> Optional[subprocess.Popen]:
         else:
             env["PYTHONPATH"] = python_path
         
+        log_path = log_dir / "inference_server.log"
         proc = subprocess.Popen(
             [sys.executable, str(SERVER_SCRIPT)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True, # For easier debugging of server output
-            cwd=str(working_dir),  # Run from deployment directory
+            stdout=open(log_path, "a"),
+            stderr=subprocess.STDOUT,
+            text=True,
+            cwd=str(working_dir),
             env=env
         )
+        logger.debug(f"Started inference server, logging to {log_path}")
         
         # Check if process started successfully
         time.sleep(1)  # Give it a moment to start
