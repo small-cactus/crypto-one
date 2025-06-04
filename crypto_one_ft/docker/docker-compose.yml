@@ -1,0 +1,116 @@
+services:
+  db:
+    image: postgres:15
+    env_file: ../.env
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER:-crypto}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-crypto}
+      - POSTGRES_DB=${POSTGRES_DB:-crypto_one}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    ports:
+      - "5433:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U crypto -d crypto_one"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    networks:
+      - crypto_internal
+  
+  collector:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: python collectors/helius_stream_collector.py
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: ../.env
+    restart: unless-stopped
+    networks:
+      - crypto_internal
+  
+  enricher:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: python -u enrichers/token_metrics_updater.py
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: ../.env
+    environment:
+      - PYTHONUNBUFFERED=1
+    restart: unless-stopped
+    networks:
+      - crypto_internal
+  
+  fast-enricher:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: python enrichers/fast_metrics_updater.py
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: ../.env
+    restart: unless-stopped
+    networks:
+      - crypto_internal
+  
+
+  
+  matcher:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: docker-matcher-1
+    depends_on:
+      db:
+        condition: service_healthy
+      collector:
+        condition: service_started
+    env_file:
+      - ../../.env
+    volumes:
+      - ../../:/app
+    command: python matchers/trade_matcher.py
+    restart: unless-stopped
+    networks:
+      - crypto_internal
+  
+  trainer:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: bash -c "sleep 180 && python models/train.py"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: ../.env
+    networks:
+      - crypto_internal
+  
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    command: python models/inference_server.py
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: ../.env
+    restart: unless-stopped
+    networks:
+      - crypto_internal
+    
+volumes:
+  pgdata: 
+
+networks:
+  crypto_internal:
+    driver: bridge
+    

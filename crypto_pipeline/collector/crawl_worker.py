@@ -71,7 +71,7 @@ from rich.layout import Layout
 
 # === CONFIGURATION ===
 # Set to True to focus only on crawling wallets, ignoring token processing and discovery
-WALLET_ONLY_MODE = True
+WALLET_ONLY_MODE = True # WALLET ONLY MODE IS ENABLED BY DEFAULT
 # Chunk-based processing configuration
 USE_CHUNKED_PROCESSING = True
 CHUNK_SIZE = 15  # Optimal chunk size from benchmarking (15 gives 6.89 wallets/sec throughput)
@@ -1391,12 +1391,16 @@ async def main():
     parser = argparse.ArgumentParser(description="Solana Token-Centric Crawler")
     parser.add_argument("--instance-id", type=int, default=0, help="Instance ID for running multiple crawlers")
     parser.add_argument("--coordinator", action="store_true", help="Enable coordinator integration")
+    parser.add_argument("--wallet-only", action="store_true", help="Enable wallet-only mode") # Added wallet-only arg
+    parser.add_argument("--total-instances", type=int, default=1, help="Total number of crawler instances being run") # Added total-instances
     args = parser.parse_args()
     
     # Override environment variables with command line args
-    global USE_COORDINATOR, INSTANCE_ID
+    global USE_COORDINATOR, INSTANCE_ID, WALLET_ONLY_MODE
     USE_COORDINATOR = args.coordinator or USE_COORDINATOR
     INSTANCE_ID = args.instance_id
+    WALLET_ONLY_MODE = args.wallet_only or WALLET_ONLY_MODE # Apply wallet-only mode from arg
+    TOTAL_INSTANCES = args.total_instances # Get total instances
     
     # Use the instance ID in dashboard and logs
     instance_suffix = f" (Instance #{INSTANCE_ID})" if INSTANCE_ID > 0 else ""
@@ -1422,25 +1426,57 @@ async def main():
         rich_log.info(f"Creating database connection pool{instance_suffix}")
         dashboard.set_status("[cyan]Connecting to database...[/cyan]", color="cyan")
         
-        # Use optimized pool size - more connections for better throughput
-        # For multiple instances, reduce the min_size to avoid exhausting connections
-        min_pool_size = max(5, 20 // max(1, INSTANCE_ID))  # Scale down for multiple instances
-        max_pool_size = max(20, 100 // max(1, INSTANCE_ID))  # Scale down for multiple instances
+        # Dynamically adjust pool size based on total instances
+        # Aim for a collective max_size of ~150-200 and min_size of ~20-50 for all crawlers
+        # Ensure individual instance minimums don't go too low (e.g., at least 2-3)
         
-        # If using coordinator, increase min pool size for better responsiveness
+        # Calculate base pool sizes per instance
+        # Example: 10 instances, target total max 150 -> 15 per instance
+        # Example: 1 instance, target total max 100 (capped) -> 100 for this instance
+        
+        target_total_max_pool = 150
+        target_total_min_pool = 30
+
+        # Individual instance max pool size
+        # If only 1 instance, it can take a larger pool, up to a cap (e.g., 100)
+        # If multiple instances, divide the total target by the number of instances.
+        if TOTAL_INSTANCES <= 1:
+            max_pool_size_per_instance = min(target_total_max_pool, 100) # Cap for single instance
+        else:
+            max_pool_size_per_instance = max(5, target_total_max_pool // TOTAL_INSTANCES)
+        
+        # Individual instance min pool size
+        # Similar logic, but ensure it's at least a small number (e.g., 2)
+        if TOTAL_INSTANCES <= 1:
+            min_pool_size_per_instance = min(target_total_min_pool, 20) # Cap for single instance
+        else:
+            min_pool_size_per_instance = max(2, target_total_min_pool // TOTAL_INSTANCES)
+            
+        # Ensure min is not greater than max
+        min_pool_size_per_instance = min(min_pool_size_per_instance, max_pool_size_per_instance -1)
+        min_pool_size_per_instance = max(1, min_pool_size_per_instance) # Absolute minimum of 1
+        max_pool_size_per_instance = max(min_pool_size_per_instance +1, max_pool_size_per_instance) # Ensure max is at least min+1
+
+        # If using coordinator, slightly increase min pool size for responsiveness, if possible
         if USE_COORDINATOR:
-            min_pool_size = max(min_pool_size, 10)
-        
+            min_pool_size_per_instance = max(min_pool_size_per_instance, 5) # Ensure at least 5 for coordinator if possible
+            min_pool_size_per_instance = min(min_pool_size_per_instance, max_pool_size_per_instance -1)
+            min_pool_size_per_instance = max(1, min_pool_size_per_instance) # Re-check absolute minimum
+            max_pool_size_per_instance = max(min_pool_size_per_instance +1, max_pool_size_per_instance) # Re-check max
+
+        rich_log.info(f"Instance {INSTANCE_ID}/{TOTAL_INSTANCES}: Calculated DB pool min={min_pool_size_per_instance}, max={max_pool_size_per_instance}")
+        dashboard.add_action(f"Instance {INSTANCE_ID}: DB Pool Min={min_pool_size_per_instance}, Max={max_pool_size_per_instance}", style="blue")
+
         pool = await asyncpg.create_pool(
             DB,
-            min_size=min_pool_size,
-            max_size=max_pool_size,
+            min_size=min_pool_size_per_instance,
+            max_size=max_pool_size_per_instance,
             command_timeout=60
         )
         
         pool_elapsed = rich_log.stop_timer("create_pool")
-        rich_log.info(f"Database pool created in {pool_elapsed:.3f}s{instance_suffix} (min={min_pool_size}, max={max_pool_size})")
-        dashboard.add_action(f"Database connected in {pool_elapsed:.2f}s (pool: {min_pool_size}-{max_pool_size})", style="green")
+        rich_log.info(f"Database pool created in {pool_elapsed:.3f}s{instance_suffix} (min={min_pool_size_per_instance}, max={max_pool_size_per_instance})")
+        dashboard.add_action(f"Database connected in {pool_elapsed:.2f}s (pool: {min_pool_size_per_instance}-{max_pool_size_per_instance})", style="green")
         dashboard.set_status("[green]Database connected![/green]", color="green")
     except Exception as e:
         rich_log.critical(f"Failed to create database pool: {e}")
@@ -1717,6 +1753,9 @@ if __name__ == "__main__":
     # Parse command line arguments
     parser = argparse.ArgumentParser(description="Solana Token-Centric Crawler")
     parser.add_argument("--instance-id", type=int, default=0, help="Instance ID for running multiple crawlers")
+    parser.add_argument("--coordinator", action="store_true", help="Enable coordinator integration")
+    parser.add_argument("--wallet-only", action="store_true", help="Enable wallet-only mode") # Added wallet-only arg
+    parser.add_argument("--total-instances", type=int, default=1, help="Total number of crawler instances being run") # Added total-instances
     args = parser.parse_args()
     
     # Use the instance ID in log messages to differentiate multiple instances

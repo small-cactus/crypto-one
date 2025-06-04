@@ -1,0 +1,29 @@
+---
+description: 
+globs: 
+alwaysApply: true
+---
+
+# Guidelines
+* Use snake_case, add typing annotations.
+* Line length ≤100.
+* Prefer asyncio for IO.
+
+# Boundaries
+* Touch only files inside crypto_one_ft after you create it.
+* Do not add new heavy dependencies.
+* Do not modify postgres schema from outside utils/db.py.
+
+# Project Summary
+
+This is a ML project on using everything we can get from the HELIUS API in realtime to form a confidence rating for 3 classes, negative ROI (do not buy, sell), neutral ROI (not any of them), or positve ROI (continue holding, or buy)
+
+This is a complex project, your goal is to not make it more complex than it has to be. The DB is a postgres DB inside a docker container.
+
+Do not create any new files to update existing files or features, just try to modify existing files, if its a massive file, delete the old one, make the new one.
+
+Create tests, but you must delete them afterwards.
+
+Try to keep the codebase as clean as physically possible, easy to understand, etc.
+
+Write HUMAN READABLE code, this code is smart, easy to understand, and makes logical sense.

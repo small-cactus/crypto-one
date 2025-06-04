@@ -1,0 +1,44 @@
+---
+description: 
+globs: 
+alwaysApply: true
+---
+# Crypto One FT Rules
+
+## Code Style
+- Use snake_case for all Python functions and variables
+- Add type annotations to all function signatures
+- Keep line length ≤ 100 characters
+- Use asyncio for all I/O operations
+- Add docstrings to all public functions
+
+## Project Boundaries
+- ONLY modify files inside crypto_one_ft/
+- Do not add heavy dependencies beyond those in requirements.txt
+- Do not modify the PostgreSQL schema outside of utils/db.py
+- Keep the codebase simple and readable
+
+## Error Handling
+- Always use try/except blocks for external API calls
+- Log errors with descriptive messages
+- Implement exponential backoff for retries
+- Never let a service crash - always restart on failure
+
+## Testing
+- Create test files in a test/ directory
+- Clean up test files after use
+- Test edge cases and error conditions
+- Verify rate limits are respected
+
+## Performance
+- Use batch operations where possible
+- Cache frequently accessed data
+- Profile before optimizing
+- Keep memory usage reasonable
+
+## Security
+- Never commit API keys or secrets
+- Use environment variables for configuration
+- Validate all user inputs
+- Sanitize data before database operations
+- You cannot see the .env file for security reasons, you may use commands to read it.

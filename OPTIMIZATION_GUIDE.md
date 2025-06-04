@@ -11,6 +11,7 @@ This document details the performance optimizations and improvements made to the
 5. [Operation Guide](#operation-guide)
 6. [Monitoring](#monitoring)
 7. [Troubleshooting](#troubleshooting)
+8. [Database Connection Pooling](#database-connection-pooling)
 
 ## Performance Bottlenecks
 
@@ -249,6 +250,38 @@ Use the provided scripts:
 
 - `./stop_distributed.sh`: Stop all components
 - `./check_distributed.sh`: Check running components
+
+## Database Connection Pooling
+
+**Old Strategy (before May 21, 2025):**
+- Each `crawl_worker.py` instance used a fixed pool size (e.g., min 20, max 100).
+- `monitor_crawlers.py` used a small pool (min 1, max 5).
+- This could lead to exceeding PostgreSQL's `max_connections` if many crawlers were run.
+
+**New Strategy (as of May 21, 2025):**
+- The `start_system.sh` script now passes a `--total-instances` argument to each `crawl_worker.py`.
+- Each `crawl_worker.py` instance dynamically calculates its `min_pool_size` and `max_pool_size` based on the total number of instances being run.
+    - **Target Total Max Connections (All Crawlers):** ~150
+    - **Target Total Min Connections (All Crawlers):** ~30
+    - Example: If 10 instances are run, each will aim for `max_pool_size` of `150 / 10 = 15` and `min_pool_size` of `30 / 10 = 3` (with safeguards to ensure min is at least 1-2 and max is reasonably larger than min).
+    - A single instance can use a larger pool, capped at `min=20, max=100`.
+    - If `USE_COORDINATOR` is true, the `min_pool_size` for that instance is slightly boosted (e.g., to at least 5) if possible, for better coordinator responsiveness.
+- The `monitor_crawlers.py` script continues to use a small, fixed pool (min 1, max 5) as it only performs light queries.
+
+**IMPORTANT: PostgreSQL Server Configuration**
+
+While the client-side pooling is now more intelligent, your PostgreSQL server itself has a master connection limit defined by the `max_connections` setting in its `postgresql.conf` file.
+
+- **Check Current Limit:** You can check the current `max_connections` by running `SHOW max_connections;` in a `psql` terminal connected to your database.
+- **Default:** The default is often 100.
+- **If Errors Persist:** If you still encounter "sorry, too many clients already" errors, especially when running a large number of crawlers or if other applications are heavily using the database, you **must** increase this server-side `max_connections` setting.
+- **How to Change:** 
+    1. Locate your `postgresql.conf` file (the path varies by OS and installation method).
+    2. Edit the `max_connections` line (e.g., `max_connections = 300`).
+    3. Restart your PostgreSQL server for the change to take effect.
+- **Consider Resources:** Increasing `max_connections` also increases the memory PostgreSQL reserves for each connection, so ensure your server has adequate RAM.
+
+This new strategy aims to prevent individual crawlers from exhausting the connection limit, but the global server limit is paramount.
 
 ## Conclusion
 
