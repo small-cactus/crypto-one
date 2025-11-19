@@ -6,7 +6,7 @@ Hierarchical Transformer for crypto sequence analysis (EXIT timing):
 - Spotlight-biased causal attention (additive log-prior)
 - Event-time head aligned to labels: logits order is [censor, t=1, ..., t=H]
 - Multi-horizon auxiliary heads for ranking / returns
-- Configurable numerical precision (defaults to fp16)
+- Configurable numerical precision (defaults to fp32)
 
 Input structure: [batch, periods, sub_steps, features]
 - Works with arbitrary resolutions (per-second, per-minute, aggregated bars, etc.)
@@ -50,7 +50,7 @@ def _resolve_precision(
         tag = inverse.get(precision, "custom")
         return tag, precision
 
-    tag = (precision or "fp16").lower()
+    tag = (precision or "fp32").lower()
     resolved = _PRECISION_ALIASES.get(tag)
     if resolved is None:
         raise ValueError(f"Unsupported precision '{precision}'. Use one of: fp16, fp32, fp64.")
@@ -780,7 +780,7 @@ class HierarchicalBuySignalTransformer(nn.Module):
         
         self.temperature = 0.07
 
-        # Ensure module parameters/buffers honor requested precision (defaults to fp16).
+        # Ensure module parameters/buffers honor requested precision (defaults to fp32).
         self.to(dtype=self.model_dtype)
 
     def forward(self, x, attention_weights=None, token_ids=None, cross_token_bank=None):

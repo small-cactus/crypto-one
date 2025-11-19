@@ -6,7 +6,7 @@ Hierarchical Transformer for crypto sequence analysis:
 - Spotlight-biased causal attention (additive log-prior)
 - Event-time head aligned to labels: logits order is [censor, t=1, ..., t=H]
 - Multi-horizon auxiliary heads for ranking / returns
-- Configurable numerical precision (defaults to fp16 for training/inference throughput)
+- Configurable numerical precision (defaults to fp32 for stability and CPU friendliness)
 
 Input structure: [batch, periods, sub_steps, features]
 - Works with arbitrary resolutions (1-second ticks, 15-minute aggregates, etc.)
@@ -38,7 +38,7 @@ def _resolve_precision(
     precision: Optional[Union[str, torch.dtype]] = None,
     use_double_precision: bool = False,
 ) -> Tuple[str, torch.dtype]:
-    """Map user-friendly precision tags to torch dtypes (defaults to fp16)."""
+    """Map user-friendly precision tags to torch dtypes (defaults to fp32)."""
 
     if use_double_precision:
         return "fp64", torch.float64
@@ -52,7 +52,7 @@ def _resolve_precision(
         tag = inverse.get(precision, "custom")
         return tag, precision
 
-    tag = (precision or "fp16").lower()
+    tag = (precision or "fp32").lower()
     resolved = _PRECISION_ALIASES.get(tag)
     if resolved is None:
         raise ValueError(f"Unsupported precision '{precision}'. Use one of: fp16, fp32, fp64.")
@@ -777,7 +777,7 @@ class HierarchicalBuySignalTransformer(nn.Module):
         
         self.temperature = 0.07
 
-        # Ensure module parameters/buffers honor requested precision (defaults to fp16).
+        # Ensure module parameters/buffers honor requested precision (defaults to fp32).
         self.to(dtype=self.model_dtype)
 
     def forward(self, x, attention_weights=None, token_ids=None, cross_token_bank=None):
