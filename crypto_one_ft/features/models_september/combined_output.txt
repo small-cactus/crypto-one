@@ -1,0 +1,389 @@
+[1m[34m
+🔄 Combined Buy + Sell Model Performance Test (Robust, Fixed, Sequential)[0m
+======================================================================
+[1m[34m
+Loading pre-built 15-minute feature bundles[0m
+✓ Loaded 3,882 sequences for 15-minute combined analysis
+✓ Using ROI column: return_105m
+✓ Inferred step size: 15 minutes | Max evaluation horizon: 900 minutes
+[1m[34m
+Loading Models[0m
+[MODEL] Using double precision (float64) for hierarchical financial data
+[MODEL] Input: 10 features per second, Max structure: 60m × 1s
+[MODEL] Hierarchical attention with 4 layers, 4 heads
+
+============================================================
+Hierarchical Transformer Model Created
+============================================================
+Input: 10 features per second
+Max structure: 60 minutes × 1 seconds
+Architecture: 4 layers, 4 heads, 64D hidden
+Total parameters: 517,607 (0.52M)
+Trainable parameters: 517,607 (0.52M)
+Memory optimizations: Enabled
+Hierarchical attention: Within-period (1s) + Across-period (60 steps)
+============================================================
+
+⚠️  Buy model: Missing keys (using init): 4 keys -> roi_head.exit_timing_head.0.weight, roi_head.exit_timing_head.0.bias, roi_head.exit_timing_head.3.weight, roi_head.exit_timing_head.3.bias
+✓ Buy model loaded: best_model.pt
+[MODEL] Using double precision (float64) for hierarchical financial data
+[MODEL] Input: 10 features per second, Max structure: 60m × 1s
+[MODEL] Hierarchical attention with 4 layers, 4 heads
+
+============================================================
+Hierarchical Transformer Model Created
+============================================================
+Input: 10 features per second
+Max structure: 60 minutes × 1 seconds
+Architecture: 4 layers, 4 heads, 64D hidden
+Total parameters: 517,607 (0.52M)
+Trainable parameters: 517,607 (0.52M)
+Memory optimizations: Enabled
+Hierarchical attention: Within-period (1s) + Across-period (60 steps)
+============================================================
+
+⚠️  Sell model: Missing keys (using init): 4 keys -> roi_head.entry_timing_head.0.weight, roi_head.entry_timing_head.0.bias, roi_head.entry_timing_head.3.weight, roi_head.entry_timing_head.3.bias
+✓ Sell model loaded: best_model_sell.pt
+
+Running Buy inference on 3,882 sequences...
+Buy model output keys: ['predictions', 'group_probs', 'contrastive_features', 'hidden_states']
+Predictions keys: ['ranking_score_15m', 'return_15m', 'graded_relevance_15m', 'ranking_score_30m', 'return_30m', 'graded_relevance_30m', 'ranking_score_45m', 'return_45m', 'graded_relevance_45m', 'ranking_score_60m', 'return_60m', 'graded_relevance_60m', 'ranking_score_75m', 'return_75m', 'graded_relevance_75m', 'ranking_score_90m', 'return_90m', 'graded_relevance_90m', 'ranking_score_105m', 'return_105m', 'graded_relevance_105m', 'ranking_score_120m', 'return_120m', 'graded_relevance_120m', 'ranking_score_135m', 'return_135m', 'graded_relevance_135m', 'ranking_score_150m', 'return_150m', 'graded_relevance_150m', 'ranking_score_165m', 'return_165m', 'graded_relevance_165m', 'ranking_score_180m', 'return_180m', 'graded_relevance_180m', 'ranking_score_195m', 'return_195m', 'graded_relevance_195m', 'ranking_score_210m', 'return_210m', 'graded_relevance_210m', 'ranking_score_225m', 'return_225m', 'graded_relevance_225m', 'ranking_score_240m', 'return_240m', 'graded_relevance_240m', 'ranking_score_255m', 'return_255m', 'graded_relevance_255m', 'ranking_score_270m', 'return_270m', 'graded_relevance_270m', 'ranking_score_285m', 'return_285m', 'graded_relevance_285m', 'ranking_score_300m', 'return_300m', 'graded_relevance_300m', 'ranking_score_315m', 'return_315m', 'graded_relevance_315m', 'ranking_score_330m', 'return_330m', 'graded_relevance_330m', 'ranking_score_345m', 'return_345m', 'graded_relevance_345m', 'ranking_score_360m', 'return_360m', 'graded_relevance_360m', 'ranking_score_375m', 'return_375m', 'graded_relevance_375m', 'ranking_score_390m', 'return_390m', 'graded_relevance_390m', 'ranking_score_405m', 'return_405m', 'graded_relevance_405m', 'ranking_score_420m', 'return_420m', 'graded_relevance_420m', 'ranking_score_435m', 'return_435m', 'graded_relevance_435m', 'ranking_score_450m', 'return_450m', 'graded_relevance_450m', 'ranking_score_465m', 'return_465m', 'graded_relevance_465m', 'ranking_score_480m', 'return_480m', 'graded_relevance_480m', 'ranking_score_495m', 'return_495m', 'graded_relevance_495m', 'ranking_score_510m', 'return_510m', 'graded_relevance_510m', 'ranking_score_525m', 'return_525m', 'graded_relevance_525m', 'ranking_score_540m', 'return_540m', 'graded_relevance_540m', 'ranking_score_555m', 'return_555m', 'graded_relevance_555m', 'ranking_score_570m', 'return_570m', 'graded_relevance_570m', 'ranking_score_585m', 'return_585m', 'graded_relevance_585m', 'ranking_score_600m', 'return_600m', 'graded_relevance_600m', 'ranking_score_615m', 'return_615m', 'graded_relevance_615m', 'ranking_score_630m', 'return_630m', 'graded_relevance_630m', 'ranking_score_645m', 'return_645m', 'graded_relevance_645m', 'ranking_score_660m', 'return_660m', 'graded_relevance_660m', 'ranking_score_675m', 'return_675m', 'graded_relevance_675m', 'ranking_score_690m', 'return_690m', 'graded_relevance_690m', 'ranking_score_705m', 'return_705m', 'graded_relevance_705m', 'ranking_score_720m', 'return_720m', 'graded_relevance_720m', 'ranking_score_735m', 'return_735m', 'graded_relevance_735m', 'ranking_score_750m', 'return_750m', 'graded_relevance_750m', 'ranking_score_765m', 'return_765m', 'graded_relevance_765m', 'ranking_score_780m', 'return_780m', 'graded_relevance_780m', 'ranking_score_795m', 'return_795m', 'graded_relevance_795m', 'ranking_score_810m', 'return_810m', 'graded_relevance_810m', 'ranking_score_825m', 'return_825m', 'graded_relevance_825m', 'ranking_score_840m', 'return_840m', 'graded_relevance_840m', 'ranking_score_855m', 'return_855m', 'graded_relevance_855m', 'ranking_score_870m', 'return_870m', 'graded_relevance_870m', 'ranking_score_885m', 'return_885m', 'graded_relevance_885m', 'ranking_score_900m', 'return_900m', 'graded_relevance_900m', 'hazard_logits_30m', 'hazard_probs_30m', 'hazard_1m', 'hazard_5m', 'hazard_censor', 'roi_entry_confidence', 'roi_exit_confidence', 'roi_expected_return', 'roi_risk_probability', 'roi_prediction_confidence']
+Buy confidence source: roi_entry_confidence
+Buy confidence values (first batch): [1.09559551 1.09799    1.09933808 1.10126081 1.10627305 1.10363363
+ 1.10042621 6.65733488 1.10047529 1.09870811 1.10018514 1.10506322
+ 1.10425194 1.10223555 1.10033353 0.99887518 1.00299211 1.00143984
+ 1.00488291 1.00853    1.01395015 1.01097322 1.01142037 1.01044846
+ 1.00900855 1.00907744 1.00900015 1.00715897 1.00705588 1.00539472
+ 1.005003   1.00454288 1.00397757 1.00252263 1.0022148  1.00139545
+ 0.99883814 0.99566    0.99195985 0.99142297 0.99168743 1.09397083
+ 1.09399589 1.09048207 4.12614462 1.09037338 1.08715383 1.08965819
+ 1.08501296 1.08301884 1.07635049 1.07294632 1.08007416 1.08417432
+ 1.08831364 1.08478194 1.08568097 1.08463759 1.08203034 1.08329129
+ 1.0846251  1.08220194 1.08399172 1.08524658]
+Confidence range: 0.9914 to 6.6573
+✓ Buy inference complete: 3882 sequences in 2.35s (1652.4 seq/s)
+  Buy probability range: 0.604 - 1.000
+
+Running Sell inference on 3,882 sequences...
+Sell model output keys: ['predictions', 'group_probs', 'contrastive_features', 'hidden_states']
+Predictions keys: ['ranking_score_15m', 'return_15m', 'graded_relevance_15m', 'ranking_score_30m', 'return_30m', 'graded_relevance_30m', 'ranking_score_45m', 'return_45m', 'graded_relevance_45m', 'ranking_score_60m', 'return_60m', 'graded_relevance_60m', 'ranking_score_75m', 'return_75m', 'graded_relevance_75m', 'ranking_score_90m', 'return_90m', 'graded_relevance_90m', 'ranking_score_105m', 'return_105m', 'graded_relevance_105m', 'ranking_score_120m', 'return_120m', 'graded_relevance_120m', 'ranking_score_135m', 'return_135m', 'graded_relevance_135m', 'ranking_score_150m', 'return_150m', 'graded_relevance_150m', 'ranking_score_165m', 'return_165m', 'graded_relevance_165m', 'ranking_score_180m', 'return_180m', 'graded_relevance_180m', 'ranking_score_195m', 'return_195m', 'graded_relevance_195m', 'ranking_score_210m', 'return_210m', 'graded_relevance_210m', 'ranking_score_225m', 'return_225m', 'graded_relevance_225m', 'ranking_score_240m', 'return_240m', 'graded_relevance_240m', 'ranking_score_255m', 'return_255m', 'graded_relevance_255m', 'ranking_score_270m', 'return_270m', 'graded_relevance_270m', 'ranking_score_285m', 'return_285m', 'graded_relevance_285m', 'ranking_score_300m', 'return_300m', 'graded_relevance_300m', 'ranking_score_315m', 'return_315m', 'graded_relevance_315m', 'ranking_score_330m', 'return_330m', 'graded_relevance_330m', 'ranking_score_345m', 'return_345m', 'graded_relevance_345m', 'ranking_score_360m', 'return_360m', 'graded_relevance_360m', 'ranking_score_375m', 'return_375m', 'graded_relevance_375m', 'ranking_score_390m', 'return_390m', 'graded_relevance_390m', 'ranking_score_405m', 'return_405m', 'graded_relevance_405m', 'ranking_score_420m', 'return_420m', 'graded_relevance_420m', 'ranking_score_435m', 'return_435m', 'graded_relevance_435m', 'ranking_score_450m', 'return_450m', 'graded_relevance_450m', 'ranking_score_465m', 'return_465m', 'graded_relevance_465m', 'ranking_score_480m', 'return_480m', 'graded_relevance_480m', 'ranking_score_495m', 'return_495m', 'graded_relevance_495m', 'ranking_score_510m', 'return_510m', 'graded_relevance_510m', 'ranking_score_525m', 'return_525m', 'graded_relevance_525m', 'ranking_score_540m', 'return_540m', 'graded_relevance_540m', 'ranking_score_555m', 'return_555m', 'graded_relevance_555m', 'ranking_score_570m', 'return_570m', 'graded_relevance_570m', 'ranking_score_585m', 'return_585m', 'graded_relevance_585m', 'ranking_score_600m', 'return_600m', 'graded_relevance_600m', 'ranking_score_615m', 'return_615m', 'graded_relevance_615m', 'ranking_score_630m', 'return_630m', 'graded_relevance_630m', 'ranking_score_645m', 'return_645m', 'graded_relevance_645m', 'ranking_score_660m', 'return_660m', 'graded_relevance_660m', 'ranking_score_675m', 'return_675m', 'graded_relevance_675m', 'ranking_score_690m', 'return_690m', 'graded_relevance_690m', 'ranking_score_705m', 'return_705m', 'graded_relevance_705m', 'ranking_score_720m', 'return_720m', 'graded_relevance_720m', 'ranking_score_735m', 'return_735m', 'graded_relevance_735m', 'ranking_score_750m', 'return_750m', 'graded_relevance_750m', 'ranking_score_765m', 'return_765m', 'graded_relevance_765m', 'ranking_score_780m', 'return_780m', 'graded_relevance_780m', 'ranking_score_795m', 'return_795m', 'graded_relevance_795m', 'ranking_score_810m', 'return_810m', 'graded_relevance_810m', 'ranking_score_825m', 'return_825m', 'graded_relevance_825m', 'ranking_score_840m', 'return_840m', 'graded_relevance_840m', 'ranking_score_855m', 'return_855m', 'graded_relevance_855m', 'ranking_score_870m', 'return_870m', 'graded_relevance_870m', 'ranking_score_885m', 'return_885m', 'graded_relevance_885m', 'ranking_score_900m', 'return_900m', 'graded_relevance_900m', 'hazard_logits_30m', 'hazard_probs_30m', 'hazard_1m', 'hazard_5m', 'hazard_censor', 'roi_entry_confidence', 'roi_exit_confidence', 'roi_expected_return', 'roi_risk_probability', 'roi_prediction_confidence']
+Sell confidence source: roi_exit_confidence
+Sell confidence values (first batch): [-5.56323694e-02 -5.52868321e-02 -5.40773610e-02 -5.39678797e-02
+ -5.33157722e-02 -5.42672755e-02 -5.53047960e-02  2.14964615e+01
+ -5.53673929e-02 -5.50268017e-02 -5.46274928e-02 -5.52687890e-02
+ -5.49266512e-02 -5.56168282e-02 -5.61212081e-02 -8.30051448e-02
+ -7.58512609e-02 -7.55076301e-02 -6.81691591e-02 -6.09674413e-02
+ -5.42308961e-02 -5.37502350e-02 -5.32313180e-02 -5.29766953e-02
+ -5.23343368e-02 -5.24634692e-02 -5.19133791e-02 -5.17190020e-02
+ -5.12165804e-02 -5.02214610e-02 -5.04184231e-02 -5.00991740e-02
+ -4.99838128e-02 -4.95423830e-02 -4.92176579e-02 -4.86268886e-02
+ -4.74475834e-02 -4.52971378e-02 -4.38006190e-02 -4.33219443e-02
+ -4.30606907e-02 -1.00679274e-02 -1.73777651e-02 -1.86241050e-02
+  2.29642426e+01 -1.19451829e-02 -1.09859427e-02 -1.85420837e-02
+ -1.97521802e-02 -2.08863558e-02 -2.20514477e-02 -2.09569527e-02
+ -2.64578761e-02 -3.22902365e-02 -3.89871310e-02 -4.11127215e-02
+ -4.79151732e-02 -5.44941887e-02 -5.42781929e-02 -5.38322940e-02
+ -6.08886280e-02 -6.66522016e-02 -6.63782862e-02 -6.65910490e-02]
+Confidence range: -0.0830 to 22.9642
+✓ Sell inference complete: 3882 sequences in 2.17s (1789.2 seq/s)
+  Sell probability range: 0.444 - 1.000
+
+[1mSpecified thresholds Performance (after fees) — ALL trades:[0m
+  Trades: [36m2541[0m  |  Neutral (±0.20%): 106 (4.2%)
+  Win rate (excl. neutral): [32m51.7%[0m
+  Avg return (raw mean): [32m6.29%[0m
+  Winsorized mean (1%): [32m2.11%[0m  |  Trimmed mean (10%): [32m0.01%[0m
+  Median return: [31m-0.06%[0m
+  Avg gain / Avg loss: [33m20.42% / -8.23%[0m
+  Win profile → mean: 20.42% | winsorized: 15.03% | trimmed: 5.20% | median: 2.76%
+  Loss profile → mean: -8.23% | winsorized: -8.07% | trimmed: -5.02% | median: -3.37%
+  Avg gross gain / loss magnitude (pre-cost): [33m20.62% / 8.03%[0m
+  Avg round-trip cost (fees+slip): [33m0.200%[0m  |  Median: [33m0.200%[0m
+  Profitable rate (>0.5%): [32m43.4%[0m
+  Stability: raw-winsor Δ=4.18pp | raw-trim Δ=6.28pp | IQR=5.64pp | top-5 abs share=19.6% | bottom-5 abs share=0.0% | clipped=52
+  Risk ratios: sharpe=3.80 | sortino=29.86 | calmar=2645775.92 | kelly_cagr=81507408.0%
+  Drawdown & recovery: maxdd=-99.88% | recovery=3090.0m | equity_vol=2684798041.39%
+  Streaks: winstreak=8 | losstreak=9 | maxlossseq=9
+  Exposure: ratio=56.8% | ppm=0.410% | time_in_market=56.8% | utilization=56.8%
+  Benchmark linkage: corr=-0.00 | alpha=-133.82% | beta=-0.00 | info_ratio=-5.24
+  Rolling stability (20 trades): 0.60 → 0.46 → 0.63
+  Outlier share top10: 40.1% | expected downside per loss=-8.23%
+
+[1mBreak-even analysis:[0m
+  Mean-based BE win rate: [33m28.7%[0m  |  Robust (median) BE win rate: [33m55.0%[0m
+  Inputs → gross gain/ loss (mean): 20.62% / 8.03%, avg round-trip cost: 0.200%
+  Observed win rate (excl. neutral): [31m51.7%[0m
+
+[1mReturn distribution (percent, after fees):[0m
+  p01=-54.75%  p05=-18.14%  p25=-2.97%  p50=-0.06%  p75=2.68%  p95=26.55%  p99=136.45%
+
+[1mTotal combined profit (parallel):[0m
+  Total profit (Σ net returns): [36m15976.54%[0m
+  Start capital (parallel, 2541 trades × 1.0): [36m2541.000000[0m
+  End capital: [36m2700.765433[0m
+  Parallel ROI: [32m6.29%[0m
+
+[1mCompounded sequential ROI (reinvest each trade):[0m
+  Compounded ROI (raw): [32m34518712.14%[0m
+  Compounded ROI (winsorized 1%): [32m137077.43%[0m
+
+[1mExecution timing diagnostics:[0m
+  Buy minute μ/med/win: 60.0/60.0/60.0  |  Position μ/med/win: 0.500/0.500/0.500
+  Sell minute μ/med/win: 61.0/61.0/61.0  |  Position μ/med/win: 0.509/0.508/0.508
+  Hold duration μ/med/win: 15.3/15.0/15.0 min  |  σ=17.6 min  p95=15.0 min
+  Exposure: total 39000.0 minutes (650.00 hours)
+
+[1mSequence span return (minute 0 → final minute):[0m
+  Mean=150.66%  Median=3.44%  Winsor mean=71.08%  Positive rate=56.2%
+
+[1mAlpha vs sequence trend (trade net – sequence drift):[0m
+  Mean=-133.82%  Median=-3.14%  Winsor mean=-59.13%  Positive rate=44.0%  Median ratio=0.01×
+
+[1mLive validation ratios:[0m
+  Profit factor=2.65  |  Payoff ratio (avg/median/winsor)=2.48/0.82/1.86
+  Win/Loss count ratio=1.07  |  Avg profit vs loss Δ=148.2%  |  Median Δ=-18.2%  |  Winsor Δ=86.3%
+  Loss vs profit Δ (avg/median/winsor)=-59.7%/22.2%/-46.3%
+  Exit mix: sell-signal 100.0%  |  time-stop 0.0%  |  neutral (|ret|<deadband) 4.2%
+  Return volatility: σ=83.35%  |  Downside σ=13.25%  |  Upside σ=116.05%
+  Kelly fraction (avg payoff): 30.8%
+
+[1mSell Model Performance (post-exit drift, sequential):[0m
+  Signals (minutes with sell_conf ≥ 0.4): [36m138576[0m
+  Down/Flat next step: [31m49.4%[0m  (should be high)
+  Avg next-step return: [31m4.65%[0m  (should be ≤ 0)
+  Down >0.5% next-step: [32m43.5%[0m
+
+[1mBuy Model Performance (next-step drift after entry):[0m
+  Sequences evaluated: 2568
+  Up next step rate: [32m50.7%[0m
+  Avg next-step return: [32m6.15%[0m  (p05=-19.63%, p95=27.17%)
+
+[1mComparison Analysis[0m
+Testing nearby threshold combinations for context...
+Testing 6 × 7 = 42 threshold combinations
+  Buy T Sell T   Trades Win(exN)  AvgRetW   MedRet ProfRate     Score
+-------------------------------------------------------------------------------------------------------
+   0.35   0.40     2541    51.7%    2.11%   -0.06%    43.4% 51934.500
+   0.35   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+   0.35   0.60     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.35   0.70     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.35   0.85     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.35   0.90     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.35   0.95     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.40   0.40     2541    51.7%    2.11%   -0.06%    43.4% 51934.500
+   0.40   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+   0.40   0.60     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.40   0.70     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.40   0.85     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.40   0.90     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.40   0.95     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.45   0.40     2541    51.7%    2.11%   -0.06%    43.4% 51934.500
+   0.45   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+   0.45   0.60     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.45   0.70     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.45   0.85     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.45   0.90     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+[2m  Progress: 20/42 (47.6%)[0m
+   0.45   0.95     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.50   0.40     2541    51.7%    2.11%   -0.06%    43.4% 51934.500
+   0.50   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+   0.50   0.60     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.50   0.70     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.50   0.85     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.50   0.90     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.50   0.95     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.55   0.40     2541    51.7%    2.11%   -0.06%    43.4% 51934.500
+   0.55   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+   0.55   0.60     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.55   0.70     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.55   0.85     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.55   0.90     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.55   0.95     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+   0.75   0.40      105    59.2%   33.68%    3.62%    58.1% 507749400.827
+   0.75   0.55       86    57.0%  150.49%    8.45%    57.0% 1430435480230.728
+   0.75   0.60       86    59.3%  148.91%    9.55%    59.3% 778691541072.168
+   0.75   0.70       86    59.3%  148.91%    9.55%    59.3% 778691541072.168
+   0.75   0.85       86    59.3%  148.91%    9.55%    59.3% 778691541072.168
+[2m  Progress: 40/42 (95.2%)[0m
+   0.75   0.90       86    59.3%  148.91%    9.55%    59.3% 778691541072.168
+   0.75   0.95       86    59.3%  148.91%    9.55%    59.3% 778691541072.168
+[2m  Progress: 42/42 (100.0%)[0m
+
+[1mTop 10 Threshold Combinations by Score:[0m
+ Rank  Buy T Sell T   Trades Win(exN)  AvgRetW   MedRet ProfRate     Score
+----------------------------------------------------------------------------------------------------------------------
+ [32m   1[0m   0.35   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+ [32m   2[0m   0.40   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+ [32m   3[0m   0.45   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+ [33m   4[0m   0.50   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+ [33m   5[0m   0.55   0.55     2352    52.8%   20.59%    0.45%    49.9% 9984139045290782597477021499116224512.000
+ [33m   6[0m   0.35   0.60     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+ [33m   7[0m   0.35   0.70     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+ [36m   8[0m   0.35   0.85     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+ [36m   9[0m   0.35   0.90     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+ [36m  10[0m   0.35   0.95     2352    48.4%   18.42%   -0.69%    46.9% 5820341804945198.000
+
+Best Configuration:
+  Buy threshold: [36m0.35[0m
+  Sell threshold: [36m0.55[0m
+  Score: [32m9984139045290782597477021499116224512.000[0m
+  Trades: [36m2352[0m
+  Win(exN): [32m52.8%[0m
+  AvgRetW: [32m20.59%[0m
+  MedianRet: [32m0.45%[0m
+  ProfRate: [32m49.9%[0m
+  Profit factor 6.50 | Payoff (avg/med/win) 5.81/1.31/3.57 | Downside σ 21.97% | Kelly 44.2%
+
+[1m📊 Final Summary[0m
+✓ Tested 2,598 sequences on both models
+[33m✓ Transaction costs applied: 0.10% per side (entry+exit)[0m
+✓ Specified thresholds used: Buy=[36m0.45[0m, Sell=[36m0.4[0m
+✓ Buy model sequences with signal @0.45: 2,598 (100.0%)
+✓ Sequences with ANY sell signal in horizon @0.4: 2,591 (99.7%)
+✓ Specified thresholds performance (ALL trades):
+  • Trades: [36m2541[0m
+  • Win rate (excl. neutral): [32m51.7%[0m
+  • Average return (raw): [32m6.29%[0m
+  • Winsorized mean (1%): [32m2.11%[0m
+  • Trimmed mean (10%): [32m0.01%[0m
+  • Median return: [31m-0.06%[0m
+  • Profitable rate (>0.5%): [32m43.4%[0m
+  • Win profile (net): mean 20.42%, winsor 15.03%, trim 5.20%, median 2.76%
+  • Loss profile (net): mean -8.23%, winsor -8.07%, trim -5.02%, median -3.37%
+  • Stability checks: raw-winsor Δ 4.18pp, raw-trim Δ 6.28pp, IQR 5.64pp, top-5 share 19.6%, bottom-5 share 0.0%, clipped 52
+  • Total profit (Σ net returns): [32m15976.54%[0m
+  • Parallel ROI: [32m6.29%[0m
+  • Compounded ROI (raw): [32m34518712.14%[0m
+  • Compounded ROI (winsorized 1%): [32m137077.43%[0m
+  • Break-even win rate (mean/robust): [33m28.7%[0m / [33m55.0%[0m
+  • Execution timing (minutes): buy μ/med/win 60.0/60.0/60.0 | sell μ/med/win 61.0/61.0/61.0
+  • Execution position (0-1): buy μ/med/win 0.500/0.500/0.500 | sell μ/med/win 0.509/0.508/0.508
+  • Hold duration: μ 15.3m | med 15.0m | win 15.0m | σ 17.6m | p95 15.0m | exposure 39000m (~650.00h)
+  • Horizon coverage: 68655.0 minutes (47.68 days) | trades/year 2541.0
+    First trade: 2025-08-14 07:30:00+00:00 | Last trade: 2025-09-30 23:45:00+00:00
+  • Risk ratios: sharpe 3.80 | sortino 29.86 | calmar 2645775.92 | kelly_cagr 81507408.0%
+  • Drawdown & recovery: maxdd -99.88% | recovery 3090.0m | equity_vol 2684798041.39%
+  • Streaks: winstreak 8 | losstreak 9 | maxlossseq 9
+  • Exposure & utilization: ratio 56.8% | ppm 0.410% | time_in_market 56.8% | utilization 56.8%
+  • Sequence span (first→last minute) return: mean 150.66% | median 3.44% | winsor 71.08% | positive 56.2%
+  • Sequence span profit/loss split: gains μ/med/win 289.05%/22.81%/180.84% | losses μ/med/win 27.26%/16.74%/27.24% (magnitudes)
+  • Alpha vs sequence trend: mean -133.82% | median -3.14% | winsor -59.13% | positive 44.0% | median ratio 0.01×
+  • Distribution: top10 share 29.1% | bottom10 share 0.0% | ES(5%) -39.60%
+    Skewness 23.96 | excess kurtosis 785.03
+  • Drawdown clusters: count 60 | max_len 1293 | avg_len 37.10
+  • Benchmark linkage: corr -0.00 | alpha -133.82% | beta -0.00 | info_ratio -5.24
+  • Rolling stability (20 trades): 0.60 → 0.46 → 0.63 | Outlier share top10: 40.1% | expected downside per loss -8.23%
+  • Tail risk/upside: p5 -18.14% | p95 26.55%
+  • Predictive alignment: r2 0.00 | mae 0.501 | win_confμ 0.725 | loss_confμ 0.723
+  • Microstructure: lag_roi -133.82% | slip_impact +0.000% | eff_spread 0.200% | overlap_ratio 56.8%
+  • Trade dependency & consistency: autocorr_1 0.21 | subperiods q1_pf:3.52 | q2_pf:2.31 | q3_pf:0.79 | q4_pf:1.00 | cross_asset_var 0.0000
+  • Profit vs loss Δ (avg/median/winsor): +148.2% / -18.2% / +86.3% | inverse -59.7% / +22.2% / -46.3%
+  • Profit factor 2.65 | payoff ratios (avg/median/win) 2.48/0.82/1.86 | win/loss count ratio 1.07
+  • Exit mix: sell-signal 100.0% | time-stop 0.0% | neutral 4.2%
+  • Return volatility: σ 83.35% | downside σ 13.25% | upside σ 116.05% | Kelly fraction 30.8%
+  • Robustness checks:
+      NoisePerturbation PF 2.57 | WinRate 48.4%
+      Bootstrap PF μ±σ 2.67 ± 0.45 (iters=1000)
+      Subsample PF range 0.95–3.53 | Augmented PF 2.64
+  • Rolling stability:
+      RollingSharpe mean -0.01 | stdev 1.05 | tail -0.61, -0.68, -0.96, -1.47, -0.87
+      RollingPF mean 1.50 | stdev 1.80 | tail 0.72, 0.69, 0.60, 0.46, 0.63
+      ExposureAdj CAGR 465206028.3% | ES(5%) -39.60%
+  • Correlation & independence:
+      Autocorr (1/5/10) 0.21 / 0.06 / 0.02
+      Cross-asset corr mean 0.00 | alpha persistence 0.02
+  • Reliability & calibration:
+      Brier 0.303 | signal drift Δμ -0.034
+      Calibration buckets: 0.6-0.7→44.6%, 0.7-0.8→51.3%, 0.9-1.0→39.6%
+      Confusion matrix tp=1258 fp=1283 fn=0 tn=0
+  • Stress tests:
+      Slippage stress: 0.1%→PF2.65, 0.2%→PF2.55, 0.3%→PF2.46, 1.0%→PF1.91, 2.0%→PF1.39
+      Fee stress: 0.1%→PF2.65, 0.2%→PF2.55, 0.3%→PF2.46, 1.0%→PF1.91, 2.0%→PF1.39
+  • Bootstrap diagnostics:
+      PF μ±σ 2.67 ± 0.45 | 95% CI [1.88, 3.68]
+      Sharpe μ±σ 4.03 ± 0.63 | 95% CI [3.00, 5.36] (iters=1000)
+      Threshold sensitivity top combos: B0.35/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352), B0.40/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352), B0.45/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352), B0.50/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352), B0.55/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352)
+  • Threshold sensitivity top combos: B0.35/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352); B0.40/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352); B0.45/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352); B0.50/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352); B0.55/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352)
+
+✓ Best thresholds (Buy=0.35, Sell=0.55) performance (ALL trades):
+  • Trades: [36m2352[0m
+  • Win rate (excl. neutral): [32m52.8%[0m
+  • Average return (raw): [32m47.11%[0m
+  • Winsorized mean (1%): [32m20.59%[0m
+  • Trimmed mean (10%): [32m3.05%[0m
+  • Median return: [32m0.45%[0m
+  • Profitable rate (>0.5%): [32m49.9%[0m
+  • Win profile (net): mean 106.63%, winsor 65.38%, trim 24.44%, median 11.60%
+  • Loss profile (net): mean -18.35%, winsor -18.32%, trim -13.87%, median -8.86%
+  • Stability checks: raw-winsor Δ 26.52pp, raw-trim Δ 44.06pp, IQR 20.45pp, top-5 share 33.8%, bottom-5 share 0.0%, clipped 48
+  • Total profit (Σ net returns): [32m110804.14%[0m
+  • Parallel ROI: [32m47.11%[0m
+  • Compounded ROI (raw): [31m-60261318464065514421936619653798297600.00%[0m
+  • Compounded ROI (winsorized 1%): [32m17399455598575075797704638743803160690688.00%[0m
+  • Break-even win rate (mean/robust): [33m14.7%[0m / [33m43.3%[0m
+  • Execution timing (minutes): buy μ/med/win 60.0/60.0/60.0 | sell μ/med/win 86.7/80.0/86.7
+  • Execution position (0-1): buy μ/med/win 0.500/0.500/0.500 | sell μ/med/win 0.722/0.667/0.722
+  • Hold duration: μ 399.8m | med 300.0m | win 399.8m | σ 319.0m | p95 900.0m | exposure 940215m (~15670.25h)
+  • Horizon coverage: 940215.0 minutes (652.93 days) | trades/year 1314.8
+    First trade: 2025-08-14 07:30:00+00:00 | Last trade: 2025-09-30 23:45:00+00:00
+  • Risk ratios: sharpe 2.81 | sortino 87.38 | calmar -4733586.42 | kelly_cagr -14884070817209115886334935986486640640.0%
+  • Drawdown & recovery: maxdd -7116664627509709312343352016896.00% | recovery 300.0m | equity_vol 55755271159367513780259785240166409087327723688296448.00%
+  • Streaks: winstreak 165 | losstreak 98 | maxlossseq 98
+  • Exposure & utilization: ratio 100.0% | ppm 0.118% | time_in_market 100.0% | utilization 100.0%
+  • Sequence span (first→last minute) return: mean 192.22% | median 3.78% | winsor 96.22% | positive 55.4%
+  • Sequence span profit/loss split: gains μ/med/win 368.71%/30.39%/224.54% | losses μ/med/win 27.27%/21.10%/27.23% (magnitudes)
+  • Alpha vs sequence trend: mean -131.30% | median -3.08% | winsor -65.41% | positive 43.9% | median ratio 0.13×
+  • Distribution: top10 share 42.1% | bottom10 share 0.0% | ES(5%) -70.11%
+    Skewness 31.45 | excess kurtosis 1160.97
+  • Drawdown clusters: count 2 | max_len 2313 | avg_len 1158.00
+  • Benchmark linkage: corr 0.01 | alpha -131.30% | beta 0.00 | info_ratio -3.38
+  • Rolling stability (20 trades): 0.01 → 0.01 → 0.05 | Outlier share top10: 48.6% | expected downside per loss -18.35%
+  • Tail risk/upside: p5 -49.27% | p95 159.70%
+  • Predictive alignment: r2 0.00 | mae 0.489 | win_confμ 0.723 | loss_confμ 0.720
+  • Microstructure: lag_roi -131.30% | slip_impact +0.000% | eff_spread 0.200% | overlap_ratio 100.0%
+  • Trade dependency & consistency: autocorr_1 0.12 | subperiods q1_pf:10.99 | q2_pf:7.56 | q3_pf:0.86 | q4_pf:1.26 | cross_asset_var 0.0000
+  • Profit vs loss Δ (avg/median/winsor): +481.0% / +30.9% / +256.9% | inverse -82.8% / -23.6% / -72.0%
+  • Profit factor 6.50 | payoff ratios (avg/median/win) 5.81/1.31/3.57 | win/loss count ratio 1.12
+  • Exit mix: sell-signal 81.0% | time-stop 19.0% | neutral 1.1%
+  • Return volatility: σ 608.87% | downside σ 21.97% | upside σ 837.97% | Kelly fraction 44.2%
+  • Robustness checks:
+      NoisePerturbation PF 6.45 | WinRate 52.3%
+      Bootstrap PF μ±σ 6.50 ± 1.50 (iters=1000)
+      Subsample PF range 1.18–10.99 | Augmented PF 6.46
+  • Rolling stability:
+      RollingSharpe mean -0.55 | stdev 12.71 | tail -5.33, -5.40, -5.31, -4.92, -4.27
+      RollingPF mean inf | stdev nan | tail 0.01, 0.01, 0.01, 0.01, 0.05
+      ExposureAdj CAGR -33687347026704353483426940494513438720.0% | ES(5%) -70.11%
+  • Correlation & independence:
+      Autocorr (1/5/10) 0.12 / 0.13 / 0.03
+      Cross-asset corr mean 0.00 | alpha persistence 0.09
+  • Reliability & calibration:
+      Brier 0.290 | signal drift Δμ -0.032
+      Calibration buckets: 0.6-0.7→42.2%, 0.7-0.8→56.0%, 0.9-1.0→37.8%
+      Confusion matrix tp=1228 fp=1124 fn=0 tn=0
+  • Stress tests:
+      Slippage stress: 0.1%→PF6.50, 0.2%→PF6.42, 0.3%→PF6.33, 1.0%→PF5.77, 2.0%→PF5.05
+      Fee stress: 0.1%→PF6.50, 0.2%→PF6.42, 0.3%→PF6.33, 1.0%→PF5.77, 2.0%→PF5.05
+  • Bootstrap diagnostics:
+      PF μ±σ 6.50 ± 1.50 | 95% CI [4.09, 9.86]
+      Sharpe μ±σ 3.28 ± 0.83 | 95% CI [2.32, 5.28] (iters=1000)
+      Threshold sensitivity top combos: B0.35/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352), B0.40/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352), B0.45/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352), B0.50/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352), B0.55/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352)
+  • Threshold sensitivity top combos: B0.35/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352); B0.40/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352); B0.45/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352); B0.50/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352); B0.55/S0.55→score 9984139045290782597477021499116224512.0 (trades 2352)
+
+[1mMetric clarifications:[0m
+  • score = risk-adjusted composite of base return, win edge, stability, alpha, and exposure factors (see compute_threshold_score).
+  • alpha_vs_sequence values compare net trade returns against the raw sequence-span baseline (minute 0 → final minute).
+  • parallel_roi assumes equal capital deployed in parallel per trade; compounded_roi applies sequential reinvestment of net returns.
+  • sequence span return reflects the raw underlying price move before trade isolation; payoff ratios use mean win divided by |mean loss|.
+  • kelly_fraction is derived from empirical win/loss magnitudes; exposure totals represent cumulative hold time across all trades.
+  • break-even win rate = abs(loss%)/(win% + abs(loss%)), using observed gross gain/loss and round-trip costs.
+
+Comparison to best threshold in tested range:
+  Best in range: Buy=0.35, Sell=0.55
+  Best score: 9984139045290782597477021499116224512.000 vs Specified score: 51934.500
+  Specified rank: 40/42
+
+[32m🎯 Trading system analysis complete![0m
+[1m💰 Results include 0.10% transaction costs per side (entry+exit)[0m
+[1m📊 Focused analysis on Buy=0.45, Sell=0.4 thresholds[0m
+📁 Detailed trade log saved to /media/server/SSD/crypto-one/crypto_one_ft/features/models_september/combined_trade_analysis_sequential.csv

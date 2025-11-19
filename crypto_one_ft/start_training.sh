@@ -571,6 +571,7 @@ training_scripts=(
     "models/train_finetune.py:Fine-tune balanced model with advanced techniques"
     "models/train_ensemble.py:5-fold ensemble training for stability"
     "models/train_focal.py:Focal loss training for imbalanced data"
+    "models/train_sell.py:Sell timing model training"
 )
 
 # Display menu

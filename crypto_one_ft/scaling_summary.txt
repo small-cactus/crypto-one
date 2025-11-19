@@ -1,0 +1,14 @@
+PRICE SCALING SUMMARY
+====================
+
+✓ Applied scale factor: 9.06e+08
+✓ Price range: 100.000000 to 206.128937  
+✓ ROI calculations preserved exactly
+✓ Data saved to: E:/crypto-one/crypto_one_ft/features/sell_v89_scaled
+✓ Use this scaled data for training to fix the 'always buy at t0' issue
+
+Sample scaled prices:
+- Sequence 0: 182.90 -> 183.93 (ROI: 0.56%)
+- Sequence 1: 182.18 -> 186.13 (ROI: 2.17%)
+
+The model now has proper numerical values to work with!

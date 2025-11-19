@@ -1,0 +1,150 @@
+# Trading System Configuration
+# Full configuration for live trading with BUY and SELL models
+
+# Data Collection
+candles:
+  window_size: 30          # minutes
+  seconds_per_minute: 60   # seconds per minute for hierarchical structure
+  update_frequency: 1      # seconds between updates
+
+# Model Configuration
+models:
+  buy_model:
+    path: "../best_model.pt"
+    confidence_threshold: 0.75
+    device: "cuda"  # or "cpu"
+    batch_size: 32
+
+  sell_model:
+    path: "../best_model.pt"  # Using same model for now
+    confidence_threshold: 0.75
+    device: "cuda"
+    batch_size: 32
+
+# Exponential SELL Policy (already implemented)
+sell_policy:
+  type: "exponential_v1"
+  t0_min: 10        # Minutes where p0 applies
+  p0: 0.90          # Required SELL probability at t0
+  t1_min: 15        # Second anchor for calibrating tau
+  p1: 0.80          # Required SELL probability at t1
+  p_floor: 0.60     # Asymptotic floor
+  min_hold_hard: 0  # Minimum hold period in minutes
+  emergency_cutoff: 0.995  # Emergency exit threshold
+  confirm_hits: 2   # Confirmations required
+  ewma_alpha: 0.6   # EWMA smoothing factor
+  threshold_margin: 0.00
+  log_debug: true
+
+# API Configuration
+api:
+  validator_endpoint: "https://api.validator.com/tokens"
+  retry_attempts: 3
+  timeout: 10
+  cache_ttl: 300  # seconds
+
+  # Data feed endpoints
+  price_feed: "wss://stream.provider.com/prices"
+  trade_feed: "wss://stream.provider.com/trades"
+
+# Features Configuration (32 normalized features)
+features:
+  # Price-based features (normalized)
+  price_features:
+    - "mid_price_sol"
+    - "vwap_60s_sol"
+    - "price_gap_bp_1s"
+    - "ret_1s"
+
+  # Volume features
+  volume_features:
+    - "vol_sol_1s"
+    - "vol_buy_sol_1s"
+    - "vol_sell_sol_1s"
+    - "vol_sol_1m"
+    - "vol_sol_5m"
+
+  # Liquidity features
+  liquidity_features:
+    - "tvl_sol"
+    - "active_liq_sol_1pct"
+    - "slip_bp_0_5sol"
+    - "slip_bp_2sol"
+
+  # Activity features
+  activity_features:
+    - "swap_count_1s"
+    - "swaps_1m"
+    - "swaps_5m"
+    - "unique_buyers_5m"
+    - "unique_sellers_5m"
+
+  # Volatility features
+  volatility_features:
+    - "realized_vol_bp_60s"
+
+  # Metadata features
+  metadata_features:
+    - "pool_age_sec"
+    - "staleness_flag"
+
+  # Additional normalized features to reach 32
+  # These will be filled with technical indicators
+  technical_features:
+    - "rsi_14"
+    - "macd"
+    - "macd_signal"
+    - "bb_upper"
+    - "bb_lower"
+    - "bb_middle"
+    - "ema_9"
+    - "ema_21"
+    - "obv"
+    - "atr_14"
+    - "stoch_k"
+    - "stoch_d"
+
+# Trading Configuration
+trading:
+  # Position management
+  max_positions: 5
+  position_size_usd: 1000
+  max_exposure_usd: 5000
+
+  # Risk management
+  stop_loss_pct: 10.0      # Percentage stop loss
+  take_profit_pct: 50.0    # Percentage take profit
+  max_drawdown_pct: 20.0   # Maximum portfolio drawdown
+
+  # Execution
+  slippage_tolerance: 0.5  # Percentage slippage tolerance
+  gas_limit: 250000
+
+# Monitoring & Logging
+monitoring:
+  log_level: "INFO"
+  log_file: "logs/trading.log"
+  metrics_port: 8080
+  health_check_interval: 60  # seconds
+
+  # Performance tracking
+  track_metrics:
+    - "pnl"
+    - "win_rate"
+    - "sharpe_ratio"
+    - "max_drawdown"
+    - "positions_count"
+
+  # Alerts
+  alerts:
+    email_enabled: false
+    slack_enabled: false
+    webhook_url: ""
+
+# Safety Configuration
+safety:
+  emergency_stop: true
+  max_daily_loss_usd: 1000
+  max_consecutive_losses: 5
+  require_manual_approval: false
+  dry_run_mode: false  # Set to true for testing without real trades

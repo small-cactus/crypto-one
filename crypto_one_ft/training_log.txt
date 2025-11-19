@@ -1,0 +1,49 @@
+E:\crypto-one\crypto_one_ft\train_buy_binary.py:186: FutureWarning: You are using `torch.load` with `weights_only=False` (the current default value), which uses the default pickle module implicitly. It is possible to construct malicious pickle data which will execute arbitrary code during unpickling (See https://github.com/pytorch/pytorch/blob/main/SECURITY.md#untrusted-models for more details). In a future release, the default value for `weights_only` will be flipped to `True`. This limits the functions that could be executed during unpickling. Arbitrary objects will no longer be allowed to be loaded via this mode unless they are explicitly allowlisted by the user via `torch.serialization.add_safe_globals`. We recommend you start setting `weights_only=True` for any use case where you don't have full control of the loaded file. Please open an issue on GitHub for any issues related to this experimental feature.
+  model.load_state_dict(torch.load(os.path.join(model_dir, "best_model.pt")))
+C:\Users\antma\AppData\Roaming\Python\Python311\site-packages\sklearn\metrics\_classification.py:1471: UndefinedMetricWarning: Precision is ill-defined and being set to 0.0 due to no predicted samples. Use `zero_division` parameter to control this behavior.
+  _warn_prf(average, modifier, msg_start, len(result))
+Loading progressive training data...
+Loaded data: X=(50000, 256, 6), y=(50000,)
+Features: ['price', 'price_delta_pct', 'price_velocity_3s', 'price_accel', 'liquidity', 'drawdown_5s']
+Classes: ['WAIT', 'BUY']
+Label distribution: {'BUY': 2220, 'WAIT': 47780}
+Train: 40000, Val: 10000
+Creating binary model: 6 features, seq_len=256
+Using device: cuda
+Class weights: WAIT=0.523, BUY=11.280
+Epoch 1/3
+  Train Loss: 0.6831, Train Acc: 0.7202
+  Val Loss: 0.6659, Val Acc: 0.7481
+  Val PR-AUC: 0.0884
+
+Epoch 2/3
+  Train Loss: 0.6712, Train Acc: 0.7706
+  Val Loss: 0.6700, Val Acc: 0.7599
+  Val PR-AUC: 0.0876
+
+Epoch 3/3
+  Train Loss: 0.6703, Train Acc: 0.7566
+  Val Loss: 0.6661, Val Acc: 0.7735
+  Val PR-AUC: 0.0883
+
+=== FINAL EVALUATION ===
+\nClassification Report:
+              precision    recall  f1-score   support
+
+        WAIT       0.97      0.76      0.85      9553
+         BUY       0.08      0.42      0.13       447
+
+    accuracy                           0.75     10000
+   macro avg       0.52      0.59      0.49     10000
+weighted avg       0.93      0.75      0.82     10000
+
+\nConfusion Matrix:
+[[7293 2260]
+ [ 259  188]]
+\nPrecision-Recall AUC: 0.0884
+\nPerformance at different thresholds:
+  Threshold 0.3: Precision=0.045, Recall=1.000, F1=0.086
+  Threshold 0.5: Precision=0.077, Recall=0.421, F1=0.130
+  Threshold 0.7: Precision=0.133, Recall=0.152, F1=0.142
+  Threshold 0.9: Precision=0.000, Recall=0.000, F1=0.000
+\nModel saved to E:\crypto-one\crypto_one_ft\features\buy_binary_model_test

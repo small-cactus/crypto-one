@@ -1,0 +1,65 @@
+HIERARCHICAL TRANSFORMER PATTERN RECOGNITION ANALYSIS SUMMARY
+======================================================================
+
+Dataset Information:
+- Total sequences: 30
+- Sequence structure: 30 minutes × 60 seconds × 5 features
+- Total timesteps per sequence: 1,800
+- Features: price, volume_rate, trade_intensity, buy_sell_imbalance, liquidity
+- Samples analyzed: 20
+
+Data Quality Metrics:
+- Value range: [-1.0000, 121260690.1582]
+- Mean: 736010.6785, Std: 9328707.5077
+- NaN values: 0 (0.00%)
+- Infinite values: 0
+
+Attention Analysis:
+- Attention range: [0.0000, 0.8298]
+- Mean attention: 0.0053
+- Attention variance: 0.0008
+- Most attended minute (avg): 16.4
+- Attention concentration: 0.0008
+
+Feature Statistics:
+- price:
+  Range: [-0.0000, 1.3224]
+  Mean: 0.0394, Std: 0.2245
+  Variance: 0.0504
+- volume_rate:
+  Range: [0.0000, 29781.2131]
+  Mean: 415.0251, Std: 2061.6469
+  Variance: 4250387.8546
+- trade_intensity:
+  Range: [0.0000, 4.1333]
+  Mean: 0.7458, Std: 1.0125
+  Variance: 1.0251
+- buy_sell_imbalance:
+  Range: [-1.0000, 1.0000]
+  Mean: 0.1099, Std: 0.6576
+  Variance: 0.4325
+- liquidity:
+  Range: [0.0000, 121260690.1582]
+  Mean: 3679637.4724, Std: 20598367.4370
+  Variance: 424292741068255.1250
+
+Generated Visualizations:
+📊 Attention Heatmaps:
+  - within_minute_attention.png: 60-second attention patterns within minutes
+  - across_minute_attention.png: 30-minute correlation patterns
+  - hierarchical_attention_overview.png: Combined hierarchical view
+  - attention_flow_analysis.png: Temporal attention dynamics
+
+🧠 Feature Learning Analysis:
+  - raw_feature_distributions.png: Input feature distributions
+  - feature_correlation_matrix.png: Feature correlations
+  - feature_interactions.png: Feature interaction patterns
+
+Key Insights:
+- Hierarchical structure captures 30 minutes × 60 seconds patterns
+- Attention mechanism processes 1800 total timesteps per sequence
+- Model analyzes 5 features per timestep with hierarchical encoding
+- Basic visualization tools provide essential pattern analysis capabilities
+
+Generated on: 2025-09-08 20:56:26.085437
+Basic analysis completed successfully.

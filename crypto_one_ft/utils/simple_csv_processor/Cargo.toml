@@ -1,0 +1,8 @@
+[package]
+name = "simple_csv_processor"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# Minimal dependencies that should compile without complex build scripts
+serde_json = "1.0"

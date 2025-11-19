@@ -1,0 +1,65 @@
+HIERARCHICAL TRANSFORMER PATTERN RECOGNITION ANALYSIS SUMMARY
+======================================================================
+
+Dataset Information:
+- Total sequences: 100
+- Sequence structure: 30 minutes × 60 seconds × 5 features
+- Total timesteps per sequence: 1,800
+- Features: price, volume_rate, trade_intensity, buy_sell_imbalance, liquidity
+- Samples analyzed: 20
+
+Data Quality Metrics:
+- Value range: [-1.0000, 12719.6666]
+- Mean: 1116.9193, Std: 3234.7630
+- NaN values: 0 (0.00%)
+- Infinite values: 0
+
+Attention Analysis:
+- Attention range: [0.0000, 1.0000]
+- Mean attention: 0.0072
+- Attention variance: 0.0012
+- Most attended minute (avg): 18.1
+- Attention concentration: 0.0012
+
+Feature Statistics:
+- price:
+  Range: [-0.0000, 0.0259]
+  Mean: 0.0121, Std: 0.0126
+  Variance: 0.0002
+- volume_rate:
+  Range: [0.0000, 12719.6666]
+  Mean: 552.2287, Std: 1758.8566
+  Variance: 3093576.4645
+- trade_intensity:
+  Range: [0.0000, 4.9667]
+  Mean: 0.1589, Std: 0.4020
+  Variance: 0.1616
+- buy_sell_imbalance:
+  Range: [-1.0000, 1.0000]
+  Mean: -0.0860, Std: 0.8871
+  Variance: 0.7869
+- liquidity:
+  Range: [0.0000, 11269.0151]
+  Mean: 5032.2828, Std: 5462.0140
+  Variance: 29833597.0115
+
+Generated Visualizations:
+📊 Attention Heatmaps:
+  - within_minute_attention.png: 60-second attention patterns within minutes
+  - across_minute_attention.png: 30-minute correlation patterns
+  - hierarchical_attention_overview.png: Combined hierarchical view
+  - attention_flow_analysis.png: Temporal attention dynamics
+
+🧠 Feature Learning Analysis:
+  - raw_feature_distributions.png: Input feature distributions
+  - feature_correlation_matrix.png: Feature correlations
+  - feature_interactions.png: Feature interaction patterns
+
+Key Insights:
+- Hierarchical structure captures 30 minutes × 60 seconds patterns
+- Attention mechanism processes 1800 total timesteps per sequence
+- Model analyzes 5 features per timestep with hierarchical encoding
+- Basic visualization tools provide essential pattern analysis capabilities
+
+Generated on: 2025-09-08 20:54:21.518119
+Basic analysis completed successfully.

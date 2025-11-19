@@ -1,0 +1,5597 @@
+#!/usr/bin/env python3
+"""
+Real-time Coinbase execution harness for the 15-minute SOL buy/sell models.
+
+The script fetches freshly closed 15 m candles, applies the same normalisation
+as the offline feature builders, and scores them with the trained transformers.
+Trade decisions are printed to the terminal and (optionally) visualised via the
+pygame viewer provided by ``analyze.py``.
+""" 
+
+from __future__ import annotations
+
+import argparse
+import copy
+import json
+import math
+import logging
+import signal
+import sys
+import time
+import warnings
+import base64
+from collections import deque, OrderedDict
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
+try:
+    from zoneinfo import ZoneInfo  # Python 3.9+
+except ImportError:  # pragma: no cover
+    ZoneInfo = None  # type: ignore
+
+import numpy as np
+import pandas as pd
+import requests
+import torch
+
+from rich.console import Console, Group
+from rich.live import Live
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+from scipy.special import expit
+
+import threading
+import http.server
+import socketserver
+import random
+import os
+try:
+    import psutil  # type: ignore
+except Exception:  # pragma: no cover
+    psutil = None  # type: ignore
+
+try:
+    import base58  # type: ignore
+except Exception:  # pragma: no cover
+    base58 = None  # type: ignore
+
+try:
+    from solders.keypair import Keypair as SoldersKeypair  # type: ignore
+    from solders.pubkey import Pubkey as SoldersPubkey  # type: ignore
+    from solders.signature import Signature as SoldersSignature  # type: ignore
+    from solders.transaction import VersionedTransaction as SoldersVersionedTx  # type: ignore
+except Exception:  # pragma: no cover
+    SoldersKeypair = None  # type: ignore
+    SoldersPubkey = None  # type: ignore
+    SoldersSignature = None  # type: ignore
+    SoldersVersionedTx = None  # type: ignore
+
+try:
+    from solana.rpc.api import Client as SolanaRPCClient  # type: ignore
+    from solana.rpc.types import TxOpts, TokenAccountOpts  # type: ignore
+    from solana.publickey import PublicKey as SolanaPublicKey  # type: ignore
+    from solana.keypair import Keypair as SolanaKeypair  # type: ignore
+    from solana.transaction import Transaction  # type: ignore
+    from spl.token.instructions import (  # type: ignore
+        create_associated_token_account,
+        get_associated_token_address,
+    )
+except Exception:  # pragma: no cover
+    SolanaRPCClient = None  # type: ignore
+    TxOpts = None  # type: ignore
+    TokenAccountOpts = None  # type: ignore
+    SolanaPublicKey = None  # type: ignore
+    SolanaKeypair = None  # type: ignore
+    Transaction = None  # type: ignore
+
+try:
+    from solana.rpc.commitment import Processed  # type: ignore
+except Exception:  # pragma: no cover
+    Processed = "processed"  # type: ignore
+
+try:
+    from spl.token.constants import TOKEN_PROGRAM_ID as SPL_TOKEN_PROGRAM_ID  # type: ignore
+    from spl.token.constants import TOKEN_2022_PROGRAM_ID as SPL_TOKEN_2022_PROGRAM_ID  # type: ignore
+except Exception:  # pragma: no cover
+    SPL_TOKEN_PROGRAM_ID = None  # type: ignore
+    SPL_TOKEN_2022_PROGRAM_ID = None  # type: ignore
+
+import feature_builder_15m_buy as fb_buy
+import feature_builder_15m_sell as fb_sell
+from predictive_features import PredictiveFeatureGenerator
+from evaluation_core import Bundle, build_model, ensure_device, load_bundle, run_inference
+from test_model_performance_both import (  # type: ignore[import]
+    Predictions as EvalPredictions,
+    align_buy_sell as eval_align_buy_sell,
+    _prepare_prediction_frame as eval_prepare_prediction_frame,
+    _simulate_trades as eval_simulate_trades,
+    grid_search as eval_grid_search,
+    summarize_trades as eval_summarize_trades,
+)
+
+LOGGER = logging.getLogger("trading")
+
+# --------------------------------------------------------------------------------------
+# ANSI colour helpers
+# --------------------------------------------------------------------------------------
+
+RESET = "\033[0m"
+BOLD = "\033[1m"
+DIM = "\033[2m"
+BLUE = "\033[34m"
+CYAN = "\033[36m"
+GREEN = "\033[32m"
+YELLOW = "\033[33m"
+RED = "\033[31m"
+MAGENTA = "\033[35m"
+GRAY = "\033[90m"
+
+LAMPORTS_PER_SOL = 1_000_000_000
+USDC_DECIMALS = 1_000_000
+SOL_MINT = "So11111111111111111111111111111111111111112"
+USDC_MINT = "TOKEN_MINT_HERE"
+USDC_PUBKEY = SoldersPubkey.from_string(USDC_MINT) if SoldersPubkey is not None else None
+
+TOKEN_PROGRAM_IDS: List[SoldersPubkey] = []
+TOKEN_PROGRAM_STRINGS: List[str] = []
+for program in (SPL_TOKEN_PROGRAM_ID, SPL_TOKEN_2022_PROGRAM_ID):
+    if program is None or SoldersPubkey is None:
+        continue
+    try:
+        program_key = SoldersPubkey.from_string(str(program))
+        TOKEN_PROGRAM_IDS.append(program_key)
+        TOKEN_PROGRAM_STRINGS.append(str(program))
+    except Exception:
+        continue
+
+if isinstance(Processed, str):
+    COMMITMENT_PROCESSED = Processed
+else:
+    COMMITMENT_PROCESSED = getattr(Processed, "value", "processed")
+
+
+def colour(text: str, code: str) -> str:
+    return f"{code}{text}{RESET}"
+
+COINBASE_PRODUCT_DEFAULT = "SOL-USD"
+COINBASE_GRANULARITY = 900  # 15 minutes
+COINBASE_MAX_POINTS = 300
+COINBASE_TIMEOUT = 10
+DEFAULT_HISTORY_MULTIPLIER = 4  # fetch 4× the context length for robust normalisation
+FEE_PERCENT_PER_SIDE = 0.10  # percent, matches evaluation script
+COINBASE_POST_CLOSE_DELAY = 60  # seconds after candle boundary before data appears
+COINBASE_POST_CLOSE_GRACE = 5   # additional seconds before polling
+
+DEFAULT_THRESHOLD_VARIANT_COUNT = 100
+DEFAULT_THRESHOLD_VARIANT_DELTA = 0.05
+
+ADAPTIVE_DEFAULT_LOOKBACK = 1200  # candles (~12.5 days)
+ADAPTIVE_DEFAULT_REFRESH = 240    # candles (~2.5 days)
+ADAPTIVE_MIN_TRADES = 25
+ADAPTIVE_BUY_OFFSETS = (-0.02, -0.01, -0.005, 0.0, 0.005, 0.01)
+ADAPTIVE_SELL_OFFSETS = (-0.05, -0.03, -0.02, -0.01, 0.0, 0.01, 0.02, 0.03)
+ADAPTIVE_DRAWDOWN_PENALTY = 0.5
+ADAPTIVE_APPLY_TOLERANCE = 5e-4
+
+_PREDICTIVE_DATASET = Path(__file__).resolve().parent / "SOLUSDT_15m_Aug-Sep_2025.csv"
+if _PREDICTIVE_DATASET.exists():
+    _PREDICTIVE_GENERATOR = PredictiveFeatureGenerator(
+        min_days=3,
+        min_samples=5,
+        cache_size=8,
+        dataset_path=str(_PREDICTIVE_DATASET),
+        product_id="SOL-USD",
+    )
+else:
+    _PREDICTIVE_GENERATOR = PredictiveFeatureGenerator(min_days=3, min_samples=5, cache_size=8)
+
+np.seterr(divide="ignore", invalid="ignore")
+warnings.filterwarnings("ignore", message=".*invalid value encountered in log.*", category=RuntimeWarning)
+warnings.filterwarnings("ignore", message=".*divide by zero encountered in log.*", category=RuntimeWarning)
+
+
+# --------------------------------------------------------------------------------------
+# Precision helpers
+# --------------------------------------------------------------------------------------
+
+
+def load_bundle_fp32(mode: str, variant: str = "base") -> Bundle:
+    """Load an evaluation bundle and ensure tensors are float32 for inference."""
+    bundle = load_bundle(mode, variant=variant)
+    bundle.X = bundle.X.astype(np.float32, copy=False)
+    bundle.A = bundle.A.astype(np.float32, copy=False)
+    return bundle
+
+
+# --------------------------------------------------------------------------------------
+# Terminal dashboard using Rich
+# --------------------------------------------------------------------------------------
+
+
+console = Console()
+
+
+class TerminalDashboard:
+    def __init__(self) -> None:
+        self._live: Optional[Live] = None
+        self._info: Dict[str, Any] = {}
+        self._prev_winch: Optional[Any] = None
+        self._resize_handler: Optional[Callable[[int, Any], None]] = None
+        self._refreshing: bool = False
+
+    def __enter__(self) -> "TerminalDashboard":
+        self._live = Live(Panel("Starting…", border_style="blue"), console=console, refresh_per_second=8)
+        self._live.__enter__()
+        self._prev_winch = signal.getsignal(signal.SIGWINCH)
+
+        def _handle_resize(signum: int, frame: Any) -> None:  # noqa: ARG001
+            self.refresh()
+
+        self._resize_handler = _handle_resize
+        signal.signal(signal.SIGWINCH, self._resize_handler)
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if self._live is not None:
+            self._live.__exit__(exc_type, exc, tb)
+            self._live = None
+        if self._prev_winch is not None:
+            signal.signal(signal.SIGWINCH, self._prev_winch)
+        self._resize_handler = None
+
+    def update(self, info: Dict[str, Any]) -> None:
+        self._info = info
+        self._refresh(info)
+
+    def refresh(self) -> None:
+        self._refresh(self._info)
+
+    def _refresh(self, info: Dict[str, Any]) -> None:
+        if self._live is None or self._refreshing:
+            return
+        self._refreshing = True
+        try:
+            self._live.update(self._render(info), refresh=True)
+        finally:
+            self._refreshing = False
+
+    def _render(self, info: Dict[str, Any]) -> Panel:
+        header = f"[bold blue]LIVE UPDATE[/] [grey]{info.get('now','--')}[/]"
+        context_line = info.get("context", "")
+        candle_line = info.get("candle", "")
+        signals_line = info.get("signals", "")
+        chart_lines = info.get("chart_lines")
+
+        events = info.get("events", []) or ["[dim]No trade actions in this period.[/dim]"]
+        event_table = Table.grid(padding=(0, 1))
+        event_table.add_column(justify="left")
+        for event in events:
+            event_table.add_row(event)
+
+        trade_lines = info.get("trade_summary", [])
+        trade_table = Table.grid(padding=(0, 1))
+        trade_table.add_column(justify="left")
+        for line in trade_lines:
+            trade_table.add_row(line)
+
+        meta_lines = info.get("meta", [])
+        meta_table = Table.grid(padding=(0, 1))
+        meta_table.add_column(justify="left")
+        for line in meta_lines:
+            meta_table.add_row(line)
+
+        testflight_lines = info.get("testflight", [])
+
+        info_table = Table.grid(padding=(0, 1))
+        info_table.add_column(justify="left", overflow="fold")
+        for line in (context_line, candle_line, signals_line):
+            info_table.add_row(line)
+
+        panels: List[Any] = [
+            Panel(info_table, title="Snapshot", border_style="cyan"),
+        ]
+
+        if chart_lines:
+            chart_table = Table.grid(padding=(0, 0), expand=True)
+            chart_table.add_column(justify="left", overflow="fold")
+            for line in chart_lines:
+                chart_table.add_row(line)
+            panels.append(Panel(chart_table, title="Price Window", border_style="blue"))
+
+        panels.extend(
+            [
+                Panel(event_table, title="Trades", border_style="green"),
+                Panel(trade_table, title="Status", border_style="cyan"),
+                Panel(meta_table, title="Timing", border_style="magenta"),
+            ]
+        )
+        if testflight_lines:
+            tf_table = Table.grid(padding=(0, 1))
+            tf_table.add_column(justify="left")
+            for line in testflight_lines:
+                tf_table.add_row(line)
+            panels.append(Panel(tf_table, title="Testflight", border_style="yellow"))
+
+        exp_lines = info.get("experiments", [])
+        if exp_lines:
+            exp_table = Table.grid(padding=(0, 1))
+            exp_table.add_column(justify="left")
+            for line in exp_lines:
+                exp_table.add_row(line)
+            panels.append(Panel(exp_table, title="Multi‑pass Experiments", border_style="yellow"))
+
+        threshold_lines = info.get("thresholds", [])
+        if threshold_lines:
+            thr_table = Table.grid(padding=(0, 1))
+            thr_table.add_column(justify="left")
+            for line in threshold_lines:
+                thr_table.add_row(line)
+            panels.append(Panel(thr_table, title="Threshold Leaders", border_style="cyan"))
+
+        adaptive_lines = info.get("adaptive", [])
+        if adaptive_lines:
+            adaptive_table = Table.grid(padding=(0, 1))
+            adaptive_table.add_column(justify="left")
+            for line in adaptive_lines:
+                adaptive_table.add_row(line)
+            panels.append(Panel(adaptive_table, title="Adaptive Thresholds", border_style="magenta"))
+
+        body = Group(*panels)
+        return Panel(body, title=header, border_style="blue")
+
+# --------------------------------------------------------------------------------------
+# Dataclasses
+# --------------------------------------------------------------------------------------
+
+
+@dataclass
+class SignalSnapshot:
+    timestamp: datetime
+    open_price: float
+    high_price: float
+    low_price: float
+    close_price: float
+    volume: float
+    buy_confidence: float
+    buy_expected_roi: float
+    sell_confidence: float
+    sell_expected_roi: float
+    risk_logit: float
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LiveTrade:
+    index: int
+    profile_id: str
+    profile_label: str
+    entry_time: datetime
+    entry_price: float
+    entry_confidence: float
+    entry_expected_roi: float
+    exit_time: Optional[datetime] = None
+    exit_price: Optional[float] = None
+    exit_confidence: Optional[float] = None
+    exit_expected_roi: Optional[float] = None
+    net_return_pct: Optional[float] = None
+    holding_minutes: Optional[float] = None
+    status: str = "open"  # "open" | "closed"
+    notes: List[str] = field(default_factory=list)
+    entry_fill_price: Optional[float] = None
+    exit_fill_price: Optional[float] = None
+    entry_tx_id: Optional[str] = None
+    exit_tx_id: Optional[str] = None
+    entry_size_sol: Optional[float] = None
+    exit_size_sol: Optional[float] = None
+    realized_pnl_pct: Optional[float] = None
+    realized_pnl_sol: Optional[float] = None
+    simulated_real_diff_pct: Optional[float] = None
+    stop_loss_triggered: bool = False
+    entry_slippage_pct: Optional[float] = None
+    exit_slippage_pct: Optional[float] = None
+    entry_fee_pct: Optional[float] = None
+    exit_fee_pct: Optional[float] = None
+    entry_live_filled: bool = False
+    entry_snapshot: Optional[SignalSnapshot] = None
+    next_entry_retry_ts: Optional[float] = None
+    exit_pending: bool = False
+    exit_snapshot: Optional[SignalSnapshot] = None
+    next_exit_retry_ts: Optional[float] = None
+    entry_retry_count: int = 0
+    exit_retry_count: int = 0
+    entry_slippage_bps: float = 0.0
+    exit_slippage_bps: float = 0.0
+
+    def to_summary(self) -> Dict[str, Any]:
+        return {
+            "trade_index": self.index,
+            "profile_id": self.profile_id,
+            "profile_label": self.profile_label,
+            "entry_time": self.entry_time.isoformat(),
+            "exit_time": self.exit_time.isoformat() if self.exit_time else None,
+            "entry_price": self.entry_price,
+            "exit_price": self.exit_price,
+            "entry_confidence": self.entry_confidence,
+            "exit_confidence": self.exit_confidence,
+            "entry_expected_roi": self.entry_expected_roi,
+            "exit_expected_roi": self.exit_expected_roi,
+            "net_return_pct": self.net_return_pct,
+            "realized_pnl_pct": self.realized_pnl_pct,
+            "realized_pnl_sol": self.realized_pnl_sol,
+            "simulated_real_diff_pct": self.simulated_real_diff_pct,
+            "holding_minutes": self.holding_minutes,
+            "status": self.status,
+            "entry_fill_price": self.entry_fill_price,
+            "exit_fill_price": self.exit_fill_price,
+            "entry_tx_id": self.entry_tx_id,
+            "exit_tx_id": self.exit_tx_id,
+            "entry_size_sol": self.entry_size_sol,
+            "exit_size_sol": self.exit_size_sol,
+            "stop_loss_triggered": self.stop_loss_triggered,
+            "notes": self.notes.copy(),
+            "entry_slippage_pct": self.entry_slippage_pct,
+            "exit_slippage_pct": self.exit_slippage_pct,
+            "entry_fee_pct": self.entry_fee_pct,
+            "exit_fee_pct": self.exit_fee_pct,
+        }
+
+
+@dataclass
+class MarkerRecord:
+    trade_index: int
+    profile_id: str
+    profile_label: str
+    marker_type: str  # "buy" or "sell"
+    timestamp: datetime
+    price: float
+    expected_roi: float
+    confidence: float
+    net_return: Optional[float] = None
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "trade_index": self.trade_index,
+            "profile_id": self.profile_id,
+            "profile_label": self.profile_label,
+            "marker_type": self.marker_type,
+            "timestamp": self.timestamp,
+            "price": self.price,
+            "expected_roi": self.expected_roi,
+            "confidence": self.confidence,
+            "net_return": self.net_return,
+        }
+
+
+@dataclass
+class ThresholdConfig:
+    identifier: str
+    buy_threshold: float
+    sell_threshold: float
+    label: str
+    offset: float = 0.0
+    is_primary: bool = False
+    trade_size_sol: Optional[float] = None
+    slippage_bps: Optional[float] = None
+
+
+# --------------------------------------------------------------------------------------
+# Coinbase helpers
+# --------------------------------------------------------------------------------------
+
+
+def _fetch_coinbase_slice(
+    *,
+    product: str,
+    limit: int,
+    granularity: int,
+    timeout: int = COINBASE_TIMEOUT,
+) -> pd.DataFrame:
+    if limit <= 0:
+        raise ValueError("limit must be positive")
+
+    end_time = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+    earliest_time = end_time - timedelta(seconds=granularity * limit)
+    url = f"https://api.exchange.coinbase.com/products/{product}/candles"
+    record_map: Dict[int, Dict[str, Any]] = {}
+
+    current_end = end_time
+    while current_end > earliest_time and len(record_map) < limit + COINBASE_MAX_POINTS:
+        chunk_start = max(earliest_time, current_end - timedelta(seconds=granularity * COINBASE_MAX_POINTS))
+        params = {
+            "granularity": granularity,
+            "start": chunk_start.isoformat(),
+            "end": current_end.isoformat(),
+        }
+        response = requests.get(url, params=params, timeout=timeout)
+        if response.status_code != 200:
+            raise RuntimeError(
+                f"Coinbase API returned {response.status_code}: {response.text}"
+            )
+
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise RuntimeError(f"Unexpected payload from Coinbase API: {payload}")
+        if not payload:
+            break
+
+        payload.sort(key=lambda row: row[0])
+        for raw in payload:
+            if len(raw) < 6:
+                continue
+            epoch = int(raw[0])
+            if epoch < int(earliest_time.timestamp()):
+                continue
+            ts = datetime.fromtimestamp(epoch, tz=timezone.utc)
+            low, high, open_, close, volume = map(float, raw[1:6])
+            quote_volume = close * volume
+            record_map[epoch] = {
+                "open_time": ts,
+                "open": open_,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": volume,
+                "quote_asset_volume": quote_volume,
+                "number_of_trades": 0.0,
+                "taker_buy_base_asset_volume": 0.0,
+                "taker_buy_quote_asset_volume": 0.0,
+                "symbol": product,
+            }
+
+        if chunk_start == earliest_time:
+            break
+        current_end = chunk_start
+
+    if not record_map:
+        raise RuntimeError("Coinbase response contained no usable candles.")
+
+    epochs = sorted(record_map.keys())
+    if len(epochs) > limit:
+        epochs = epochs[-limit:]
+
+    df = pd.DataFrame([record_map[e] for e in epochs])
+    df.sort_values("open_time", inplace=True)
+    df.reset_index(drop=True, inplace=True)
+    return df
+
+
+def _prepare_offline_slice(
+    source: pd.DataFrame,
+    *,
+    target: int,
+    product: str,
+    granularity: int,
+) -> pd.DataFrame:
+    if source.empty:
+        raise RuntimeError("Offline candle source is empty.")
+    df = source.copy()
+    if "open_time" not in df.columns:
+        raise RuntimeError("Offline candle source must include an 'open_time' column.")
+    df["open_time"] = pd.to_datetime(df["open_time"], utc=True)
+    df.sort_values("open_time", inplace=True)
+    if target < len(df):
+        df = df.iloc[-target:]
+    df = df.copy()
+    df["symbol"] = product
+    required_cols = [
+        "open_time",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "quote_asset_volume",
+        "number_of_trades",
+        "taker_buy_base_asset_volume",
+        "taker_buy_quote_asset_volume",
+        "symbol",
+    ]
+    for col in required_cols:
+        if col not in df.columns:
+            if col == "symbol":
+                df[col] = product
+            elif col == "open_time":
+                continue
+            else:
+                df[col] = 0.0
+    df.reset_index(drop=True, inplace=True)
+    return df[required_cols]
+
+
+def download_recent_candles(
+    *,
+    product: str,
+    granularity: int,
+    min_count: int,
+    padding: int,
+    offline_source: Optional[pd.DataFrame] = None,
+    prefer_offline: bool = False,
+    logger: Optional[logging.Logger] = None,
+) -> pd.DataFrame:
+    target = max(min_count + padding, min_count + 10)
+    if prefer_offline and offline_source is not None:
+        if logger:
+            logger.debug(
+                "Using offline candle source (%s rows requested, product=%s, granularity=%ss).",
+                target,
+                product,
+                granularity,
+            )
+        return _prepare_offline_slice(
+            offline_source,
+            target=target,
+            product=product,
+            granularity=granularity,
+        )
+
+    try:
+        if logger:
+            logger.debug(
+                "Downloading %s candles (target=%s, product=%s, granularity=%ss)",
+                target,
+                target,
+                product,
+                granularity,
+            )
+        raw = _fetch_coinbase_slice(product=product, limit=target, granularity=granularity)
+        return raw
+    except Exception as exc:  # noqa: BLE001
+        if offline_source is None:
+            raise RuntimeError("Failed to reach Coinbase candles endpoint") from exc
+        if logger:
+            logger.warning("Coinbase fetch failed (%s); using offline fallback.", exc)
+        return _prepare_offline_slice(
+            offline_source,
+            target=target,
+            product=product,
+            granularity=granularity,
+        )
+
+
+# --------------------------------------------------------------------------------------
+# Feature preparation
+# --------------------------------------------------------------------------------------
+
+
+def normalise_candles(raw_df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    if raw_df.empty:
+        raise ValueError("No candles provided for normalisation.")
+    buy_prepared = fb_buy.prepare_new_kline_dataframe(
+        raw_df.copy(),
+        enable_predictive=True,
+        predictive_generator=_PREDICTIVE_GENERATOR,
+    )
+    sell_prepared = fb_sell.prepare_new_kline_dataframe(
+        raw_df.copy(),
+        enable_predictive=True,
+        predictive_generator=_PREDICTIVE_GENERATOR,
+    )
+    buy_norm = fb_buy.normalize_new_kline_features(buy_prepared)
+    sell_norm = fb_sell.normalize_new_kline_features(sell_prepared)
+    return buy_norm, sell_norm
+
+
+def compute_indicator_frame(price_window: pd.DataFrame) -> pd.DataFrame:
+    # Lazy import to avoid pulling pygame dependencies unless required later.
+    from analyze import engineer_features  # pylint: disable=import-outside-toplevel
+
+    df = price_window.copy()
+    df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+    feats = engineer_features(df)
+    feats.reset_index(drop=True, inplace=True)
+    return feats
+
+
+def load_offline_candles(path: Path) -> pd.DataFrame:
+    if not path.exists():
+        raise FileNotFoundError(f"Offline candle file not found: {path}")
+    suffix = path.suffix.lower()
+    if suffix in {".parquet", ".pq"}:
+        df = pd.read_parquet(path)
+    elif suffix in {".csv", ".txt"}:
+        df = pd.read_csv(path)
+    else:
+        raise ValueError(f"Unsupported offline candle format for {path}")
+    if df.empty:
+        raise RuntimeError(f"Offline candle file {path} contains no rows.")
+    return df
+
+
+# --------------------------------------------------------------------------------------
+# Trade management
+# --------------------------------------------------------------------------------------
+
+
+class TradeTracker:
+    def __init__(
+        self,
+        buy_threshold: float,
+        sell_threshold: float,
+        max_hold_minutes: Optional[int] = None,
+        *,
+        profile_id: str = "default",
+        label: Optional[str] = None,
+        trade_size_sol: Optional[float] = None,
+        slippage_bps: Optional[float] = None,
+    ) -> None:
+        self.buy_threshold = buy_threshold
+        self.sell_threshold = sell_threshold
+        self.max_hold_minutes = max_hold_minutes
+        self.active: Optional[LiveTrade] = None
+        self.history: List[LiveTrade] = []
+        self.markers: List[MarkerRecord] = []
+        self._counter = 0
+        self.profile_id = profile_id
+        self.label = label or profile_id
+        self.trade_size_sol = trade_size_sol
+        if slippage_bps is None:
+            slippage_bps = getattr(fb_buy, "SLIPPAGE_BPS", 50.0)
+        self.base_slippage_bps = float(slippage_bps)
+
+    @property
+    def open_trade(self) -> Optional[LiveTrade]:
+        return self.active
+
+    def _fees_pct(self) -> float:
+        return FEE_PERCENT_PER_SIDE * 2.0
+
+    def _eligible_to_enter(self, signal: SignalSnapshot) -> Tuple[bool, str]:
+        score = signal.buy_confidence
+        if signal.sell_confidence >= self.sell_threshold:
+            return False, (
+                f"sell confidence {signal.sell_confidence:.4f} ≥ threshold {self.sell_threshold:.4f}; "
+                "suppressing entry"
+            )
+        if score >= self.buy_threshold:
+            return True, f"buy confidence {score:.4f} ≥ threshold {self.buy_threshold:.4f}"
+        return False, f"buy confidence {score:.4f} < threshold {self.buy_threshold:.4f}"
+
+    def _eligible_to_exit(self, signal: SignalSnapshot) -> Tuple[bool, str]:
+        score = signal.sell_confidence
+        if self.active and getattr(self.active, "exit_pending", False):
+            return False, "exit already pending"
+        if score >= self.sell_threshold:
+            return True, f"sell confidence {score:.4f} ≥ threshold {self.sell_threshold:.4f}"
+        if self.active and self.max_hold_minutes is not None:
+            delta = signal.timestamp - self.active.entry_time
+            minutes = delta.total_seconds() / 60.0
+            if minutes >= self.max_hold_minutes:
+                return True, f"max hold {self.max_hold_minutes}m reached"
+        return False, f"sell confidence {score:.4f} < threshold {self.sell_threshold:.4f}"
+
+    def on_signal(self, signal: SignalSnapshot) -> Optional[Dict[str, str]]:
+        if self.active is None:
+            eligible, reason = self._eligible_to_enter(signal)
+            if eligible:
+                return self._enter(signal, reason)
+        else:
+            eligible, reason = self._eligible_to_exit(signal)
+            if eligible:
+                return self._exit(signal, reason)
+        return None
+
+    def _enter(self, signal: SignalSnapshot, reason: str) -> Dict[str, str]:
+        self._counter += 1
+        entry_fill = signal.metadata.get("entry_price")
+        try:
+            entry_fill = float(entry_fill)
+        except (TypeError, ValueError):
+            entry_fill = float("nan")
+        if not np.isfinite(entry_fill):
+            entry_fill = signal.close_price
+        trade = LiveTrade(
+            index=self._counter,
+            profile_id=self.profile_id,
+            profile_label=self.label,
+            entry_time=signal.timestamp,
+            entry_price=entry_fill,
+            entry_confidence=signal.buy_confidence,
+            entry_expected_roi=signal.buy_expected_roi,
+            notes=[],
+            entry_snapshot=signal,
+        )
+        if self.trade_size_sol is not None:
+            trade.entry_size_sol = self.trade_size_sol
+        trade.entry_slippage_bps = self.base_slippage_bps
+        trade.exit_slippage_bps = self.base_slippage_bps
+        self.active = trade
+        self.history.append(trade)
+        self.markers.append(
+            MarkerRecord(
+                trade_index=trade.index,
+                profile_id=self.profile_id,
+                profile_label=self.label,
+                marker_type="buy",
+                timestamp=trade.entry_time,
+                price=trade.entry_price,
+                expected_roi=signal.buy_expected_roi,
+                confidence=signal.buy_confidence,
+            )
+        )
+        message = (
+            f"[{self.label}] Opened trade #{trade.index} @ {trade.entry_price:.4f} | "
+            f"conf {signal.buy_confidence:.3f}"
+        )
+        return {
+            "kind": "open",
+            "message": message,
+            "reason": reason,
+            "profile_id": self.profile_id,
+            "profile_label": self.label,
+            "trade": trade,
+        }
+
+    def _exit(self, signal: SignalSnapshot, reason: str) -> Dict[str, str]:
+        trade = self.active
+        assert trade is not None
+
+        exit_fill = signal.metadata.get("exit_price")
+        try:
+            exit_fill = float(exit_fill)
+        except (TypeError, ValueError):
+            exit_fill = float("nan")
+        if not np.isfinite(exit_fill):
+            exit_fill = signal.close_price
+        if not getattr(trade, "entry_live_filled", True):
+            self.rollback_entry(trade, "cancelled_before_fill")
+            LOGGER.info("[%s] Pending entry #%s cancelled before fill due to exit signal.", self.label, trade.index)
+            return None
+
+        trade.exit_time = signal.timestamp
+        trade.exit_price = exit_fill
+        trade.exit_confidence = signal.sell_confidence
+        trade.exit_expected_roi = signal.sell_expected_roi
+        trade.holding_minutes = (trade.exit_time - trade.entry_time).total_seconds() / 60.0
+
+        gross = (trade.exit_price - trade.entry_price) / trade.entry_price * 100.0
+        net = gross - self._fees_pct()
+        trade.net_return_pct = net
+        trade.status = "closed"
+
+        self.markers.append(
+            MarkerRecord(
+                trade_index=trade.index,
+                profile_id=self.profile_id,
+                profile_label=self.label,
+                marker_type="sell",
+                timestamp=trade.exit_time,
+                price=trade.exit_price,
+                expected_roi=signal.sell_expected_roi,
+                confidence=signal.sell_confidence,
+                net_return=net,
+            )
+        )
+        self.active = None
+        message = (
+            f"[{self.label}] Closed trade #{trade.index} @ {trade.exit_price:.4f} | "
+            f"net {net:.3f}% | hold {trade.holding_minutes:.1f} min"
+        )
+        return {
+            "kind": "close",
+            "message": message,
+            "reason": reason,
+            "profile_id": self.profile_id,
+            "profile_label": self.label,
+            "trade": trade,
+        }
+
+    def rollback_entry(self, trade: LiveTrade, reason: str) -> None:
+        if trade not in self.history:
+            return
+        if self.active is trade:
+            self.active = None
+        self.history = [t for t in self.history if t is not trade]
+        self.markers = [
+            marker
+            for marker in self.markers
+            if not (marker.trade_index == trade.index and marker.marker_type == "buy")
+        ]
+        trade.status = "cancelled"
+        trade.notes.append(f"entry_cancelled:{reason}")
+        trade.entry_snapshot = None
+        trade.next_entry_retry_ts = None
+
+    def reinstate_trade(self, trade: LiveTrade, reason: str) -> None:
+        if trade not in self.history:
+            self.history.append(trade)
+        self.markers = [
+            marker
+            for marker in self.markers
+            if not (marker.trade_index == trade.index and marker.marker_type == "sell")
+        ]
+        trade.exit_time = None
+        trade.exit_price = None
+        trade.exit_confidence = None
+        trade.exit_expected_roi = None
+        trade.exit_fill_price = None
+        trade.exit_tx_id = None
+        trade.exit_size_sol = None
+        trade.exit_slippage_pct = None
+        trade.exit_fee_pct = None
+        trade.holding_minutes = None
+        trade.net_return_pct = None
+        trade.realized_pnl_pct = None
+        trade.realized_pnl_sol = None
+        trade.simulated_real_diff_pct = None
+        trade.status = "open"
+        trade.notes.append(f"exit_retry:{reason}")
+        self.active = trade
+
+    def summary(self) -> Dict[str, Any]:
+        closed = [t for t in self.history if t.status == "closed" and t.net_return_pct is not None]
+        open_count = 1 if self.active else 0
+        sim_net = [t.net_return_pct for t in closed if t.net_return_pct is not None]
+        real_net = [t.realized_pnl_pct for t in closed if t.realized_pnl_pct is not None]
+        total_sim = float(np.sum(sim_net)) if sim_net else 0.0
+        total_real = float(np.sum(real_net)) if real_net else total_sim
+        avg_sim = float(total_sim / len(sim_net)) if sim_net else 0.0
+        avg_real = float(total_real / len(real_net)) if real_net else avg_sim
+        hold_minutes = [t.holding_minutes for t in closed if t.holding_minutes is not None]
+        avg_hold = float(np.mean(hold_minutes)) if hold_minutes else 0.0
+        wins = sum(
+            1
+            for t in closed
+            if (t.realized_pnl_pct if t.realized_pnl_pct is not None else t.net_return_pct or 0) > 0
+        )
+        losses = sum(
+            1
+            for t in closed
+            if (t.realized_pnl_pct if t.realized_pnl_pct is not None else t.net_return_pct or 0) <= 0
+        )
+        return {
+            "profile_id": self.profile_id,
+            "profile_label": self.label,
+            "trades_total": len(self.history),
+            "trades_closed": len(closed),
+            "trades_open": open_count,
+            "wins": wins,
+            "losses": losses,
+            "pnl_sum_pct": total_real,
+            "pnl_sum_pct_sim": total_sim,
+            "pnl_avg_pct": avg_real,
+            "pnl_avg_pct_sim": avg_sim,
+            "avg_hold_minutes": avg_hold,
+        }
+
+    def markers_dataframe(self) -> pd.DataFrame:
+        if not self.markers:
+            return pd.DataFrame(columns=["trade_index", "marker_type", "timestamp", "price"])
+        df = pd.DataFrame([m.to_dict() for m in self.markers])
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True)
+        return df.sort_values(["timestamp", "marker_type"]).reset_index(drop=True)
+
+
+class ThresholdManager:
+    def __init__(self, max_hold_minutes: Optional[int] = None) -> None:
+        self.max_hold_minutes = max_hold_minutes
+        self.trackers: Dict[str, TradeTracker] = {}
+        self.configs: Dict[str, ThresholdConfig] = {}
+        self.order: List[str] = []
+
+    def bootstrap(self, configs: Iterable[ThresholdConfig]) -> None:
+        self.set_thresholds(list(configs))
+
+    def set_thresholds(self, configs: Iterable[ThresholdConfig]) -> None:
+        new_order: List[str] = []
+        for cfg in configs:
+            new_order.append(cfg.identifier)
+            self.configs[cfg.identifier] = cfg
+            if cfg.identifier in self.trackers:
+                tracker = self.trackers[cfg.identifier]
+                tracker.buy_threshold = cfg.buy_threshold
+                tracker.sell_threshold = cfg.sell_threshold
+                tracker.label = cfg.label
+                tracker.trade_size_sol = cfg.trade_size_sol
+                tracker.base_slippage_bps = getattr(cfg, "slippage_bps", tracker.base_slippage_bps)
+            else:
+                tracker = TradeTracker(
+                    cfg.buy_threshold,
+                    cfg.sell_threshold,
+                    self.max_hold_minutes,
+                    profile_id=cfg.identifier,
+                    label=cfg.label,
+                    trade_size_sol=cfg.trade_size_sol,
+                    slippage_bps=getattr(cfg, "slippage_bps", None),
+                )
+                self.trackers[cfg.identifier] = tracker
+        obsolete = [tid for tid in self.trackers.keys() if tid not in new_order]
+        for tid in obsolete:
+            LOGGER.info("Removing threshold profile %s", tid)
+            self.trackers.pop(tid, None)
+            self.configs.pop(tid, None)
+        self.order = new_order
+
+    def profiles(self) -> List[ThresholdConfig]:
+        return [self.configs[tid] for tid in self.order if tid in self.configs]
+
+    def primary(self) -> Optional[ThresholdConfig]:
+        for tid in self.order:
+            cfg = self.configs.get(tid)
+            if cfg:
+                return cfg
+        return None
+
+    def on_signal(self, signal: SignalSnapshot) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        for tid in self.order:
+            tracker = self.trackers.get(tid)
+            if tracker is None:
+                continue
+            event = tracker.on_signal(signal)
+            if event:
+                event["buy_threshold"] = tracker.buy_threshold
+                event["sell_threshold"] = tracker.sell_threshold
+                events.append(event)
+        return events
+
+    def force_exit(self, profile_id: str, price: float, snapshot: SignalSnapshot, reason: str) -> Optional[Dict[str, Any]]:
+        tracker = self.trackers.get(profile_id)
+        if tracker is None or tracker.active is None:
+            return None
+        synthetic = replace(snapshot, close_price=price)
+        event = tracker._exit(synthetic, reason)
+        if event:
+            event["forced"] = True
+        return event
+
+    def cancel_trade_entry(self, profile_id: str, trade: LiveTrade, reason: str) -> None:
+        tracker = self.trackers.get(profile_id)
+        if tracker is None:
+            return
+        tracker.rollback_entry(trade, reason)
+
+    def reinstate_trade(self, profile_id: str, trade: LiveTrade, reason: str) -> None:
+        tracker = self.trackers.get(profile_id)
+        if tracker is None:
+            return
+        tracker.reinstate_trade(trade, reason)
+
+    def active_trades(self) -> List[LiveTrade]:
+        trades: List[LiveTrade] = []
+        for tid in self.order:
+            tracker = self.trackers.get(tid)
+            if tracker and tracker.active is not None:
+                trades.append(tracker.active)
+        return trades
+
+    def summary(self) -> Dict[str, Any]:
+        aggregate: Dict[str, Any] = {
+            "profiles": 0,
+            "trades_total": 0,
+            "trades_closed": 0,
+            "trades_open": 0,
+            "wins": 0,
+            "losses": 0,
+            "pnl_sum_pct": 0.0,
+            "pnl_sum_pct_sim": 0.0,
+            "pnl_avg_pct": 0.0,
+            "pnl_avg_pct_sim": 0.0,
+            "avg_hold_minutes": 0.0,
+        }
+        per_threshold: List[Dict[str, Any]] = []
+        closed_count = 0
+        hold_weight = 0.0
+        for tid in self.order:
+            tracker = self.trackers.get(tid)
+            cfg = self.configs.get(tid)
+            if tracker is None or cfg is None:
+                continue
+            stats = tracker.summary()
+            stats.update(
+                {
+                    "buy_threshold": cfg.buy_threshold,
+                    "sell_threshold": cfg.sell_threshold,
+                    "is_primary": cfg.is_primary,
+                }
+            )
+            per_threshold.append(stats)
+            aggregate["profiles"] += 1
+            aggregate["trades_total"] += stats["trades_total"]
+            aggregate["trades_closed"] += stats["trades_closed"]
+            aggregate["trades_open"] += stats["trades_open"]
+            aggregate["wins"] += stats["wins"]
+            aggregate["losses"] += stats["losses"]
+            aggregate["pnl_sum_pct"] += stats["pnl_sum_pct"]
+            aggregate["pnl_sum_pct_sim"] += stats.get("pnl_sum_pct_sim", stats["pnl_sum_pct"])
+            closed_count += stats["trades_closed"]
+            hold_weight += stats["avg_hold_minutes"] * stats["trades_closed"]
+        if closed_count:
+            aggregate["pnl_avg_pct"] = aggregate["pnl_sum_pct"] / closed_count
+            aggregate["pnl_avg_pct_sim"] = aggregate["pnl_sum_pct_sim"] / closed_count
+            aggregate["avg_hold_minutes"] = hold_weight / closed_count
+        return {"aggregate": aggregate, "per_threshold": per_threshold}
+
+    def markers_dataframe(self) -> pd.DataFrame:
+        frames: List[pd.DataFrame] = []
+        for tid in self.order:
+            tracker = self.trackers.get(tid)
+            if tracker is None:
+                continue
+            df = tracker.markers_dataframe()
+            if not df.empty:
+                frames.append(df)
+        if not frames:
+            return pd.DataFrame(
+                columns=[
+                    "trade_index",
+                    "profile_id",
+                    "profile_label",
+                    "marker_type",
+                    "timestamp",
+                    "price",
+                    "expected_roi",
+                    "confidence",
+                    "net_return",
+                ]
+            )
+        combined = pd.concat(frames, ignore_index=True)
+        combined.sort_values(["timestamp", "profile_id", "marker_type"], inplace=True)
+        combined.reset_index(drop=True, inplace=True)
+        return combined
+
+    def threshold_span(self) -> Tuple[float, float, float, float]:
+        buys = [cfg.buy_threshold for cfg in self.profiles()]
+        sells = [cfg.sell_threshold for cfg in self.profiles()]
+        if not buys or not sells:
+            return (0.0, 0.0, 0.0, 0.0)
+        return (min(buys), max(buys), min(sells), max(sells))
+
+    def count(self) -> int:
+        return len(self.order)
+
+
+class JupiterClient:
+    """
+    Thin wrapper around Jupiter's legacy swap API using versioned transactions.
+    """
+
+    PRIORITY_CONFIG = {
+        "priorityLevelWithMaxLamports": {"priorityLevel": "high", "maxLamports": 7_000_000},
+    }
+
+    def __init__(self, api_url: str, rpc_url: str, private_key: str, slippage_bps: float) -> None:
+        if (
+            SoldersKeypair is None
+            or SoldersVersionedTx is None
+            or SoldersSignature is None
+            or SolanaRPCClient is None
+            or TxOpts is None
+        ):
+            raise RuntimeError("Solana runtime dependencies are unavailable; install 'solders' and 'solana'.")
+        self.rpc_url = rpc_url
+        self.slippage_bps = float(slippage_bps)
+        base = api_url.rstrip("/")
+        if base.endswith("/quote") or base.endswith("/swap"):
+            base = base.rsplit("/", 1)[0]
+        self.base_url = base
+        self.quote_url = f"{self.base_url}/quote"
+        self.swap_url = f"{self.base_url}/swap"
+        self.http = requests.Session()
+        key_input = private_key.strip()
+        try:
+            self.keypair = SoldersKeypair.from_base58_string(key_input)
+        except Exception as exc:  # noqa: BLE001
+            if base58 is None:
+                raise RuntimeError("base58 package missing; cannot decode private key.") from exc
+            try:
+                secret_bytes = base58.b58decode(key_input)
+            except Exception as inner_exc:  # noqa: BLE001
+                raise ValueError("Failed to decode provided Solana private key.") from inner_exc
+            length = len(secret_bytes)
+            if length == 64:
+                self.keypair = SoldersKeypair.from_bytes(secret_bytes)
+            elif length == 32 and hasattr(SoldersKeypair, "from_seed"):
+                self.keypair = SoldersKeypair.from_seed(secret_bytes)
+            else:
+                raise ValueError(
+                    f"Unexpected Solana private key length ({length} bytes); expected 32-byte seed or 64-byte keypair."
+                ) from exc
+        self.public_key: SoldersPubkey = self.keypair.pubkey()
+        self.public_key_str = str(self.public_key)
+        self.rpc = SolanaRPCClient(self.rpc_url)
+        self._public_key_py: Optional[SolanaPublicKey] = None
+        self._solana_keypair: Optional[SolanaKeypair] = None
+        if SolanaPublicKey is not None:
+            try:
+                self._public_key_py = SolanaPublicKey(self.public_key_str)
+            except Exception:
+                self._public_key_py = None
+        if SolanaKeypair is not None:
+            try:
+                secret_bytes = bytes(self.keypair.to_bytes())
+                self._solana_keypair = SolanaKeypair.from_secret_key(secret_bytes)
+            except Exception:
+                self._solana_keypair = None
+        self._ata_ready: Set[str] = set()
+        if TOKEN_PROGRAM_IDS:
+            self.token_program_ids = TOKEN_PROGRAM_IDS
+        else:
+            fallback_program = SoldersPubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
+            self.token_program_ids = [fallback_program]
+
+    def get_balance_sol(self) -> float:
+        resp = self.rpc.get_balance(self.public_key)
+        lamports: Optional[int]
+        if hasattr(resp, "value"):
+            lamports = getattr(resp, "value", 0)
+        elif isinstance(resp, dict):
+            lamports = resp.get("result", {}).get("value", 0)  # type: ignore[arg-type]
+        else:
+            lamports = int(resp) if resp is not None else 0
+        lamports = lamports or 0
+        return float(lamports) / LAMPORTS_PER_SOL
+
+    def get_token_balance(self, mint: str) -> float:
+        if TokenAccountOpts is None or SolanaPublicKey is None:
+            LOGGER.warning("TokenAccountOpts unavailable; cannot fetch SPL balance for %s.", mint)
+            return 0.0
+        try:
+            owner_pk = self._public_key_py or SolanaPublicKey(self.public_key_str)
+        except Exception:
+            owner_pk = SolanaPublicKey(self.public_key_str)
+        try:
+            mint_pk = SolanaPublicKey(mint)
+        except Exception:
+            mint_pk = SolanaPublicKey(mint)
+        opts = TokenAccountOpts(mint=mint_pk, encoding="jsonParsed")
+        try:
+            resp = self.rpc.get_token_accounts_by_owner(owner_pk, opts, commitment=COMMITMENT_PROCESSED)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("Token balance query failed for mint %s: %s", mint, exc)
+            return 0.0
+        entries: Any = []
+        if isinstance(resp, dict):
+            result_block = resp.get("result", {})
+            if isinstance(result_block, dict):
+                entries = result_block.get("value", [])
+        totals_by_account: Dict[str, float] = {}
+        for entry in entries or []:
+            data = None
+            account_pubkey = None
+            if hasattr(entry, "account"):
+                account_pubkey = getattr(entry, "pubkey", None)
+                try:
+                    data = entry.account.data.parsed  # type: ignore[attr-defined]
+                except Exception:
+                    pass
+            if data is None and isinstance(entry, dict):
+                account_pubkey = entry.get("pubkey")
+                account = entry.get("account", {})
+                parsed = account.get("data", {}).get("parsed") if isinstance(account.get("data"), dict) else None
+                data = parsed
+            if not data:
+                continue
+            info = data.get("info", {})
+            token_amount = info.get("tokenAmount", {})
+            ui_amount = token_amount.get("uiAmount")
+            if ui_amount is None:
+                ui_amount_str = token_amount.get("uiAmountString")
+                if ui_amount_str is not None:
+                    try:
+                        ui_amount = float(ui_amount_str)
+                    except Exception:
+                        ui_amount = None
+            if ui_amount is None:
+                amount_raw = token_amount.get("amount")
+                decimals = token_amount.get("decimals")
+                try:
+                    amount_int = int(amount_raw)
+                    decimals_int = int(decimals or 0)
+                    ui_amount = amount_int / (10 ** decimals_int) if decimals_int >= 0 else float(amount_int)
+                except Exception:
+                    ui_amount = 0.0
+            try:
+                amount_value = float(ui_amount or 0.0)
+            except Exception:
+                continue
+            if account_pubkey is None:
+                totals_by_account[f"anon-{len(totals_by_account)}"] = amount_value
+            else:
+                totals_by_account[str(account_pubkey)] = amount_value
+        return float(sum(totals_by_account.values()))
+
+    def ensure_token_account(self, mint: str) -> Optional[str]:
+        if mint in self._ata_ready:
+            return None
+        if self._public_key_py is None or self._solana_keypair is None or Transaction is None:
+            return None
+        mint_key = SolanaPublicKey(mint)
+        ata = get_associated_token_address(self._public_key_py, mint_key)
+        try:
+            info = self.rpc.get_account_info(ata)
+            value = info.get("result", {}).get("value") if isinstance(info, dict) else getattr(info, "value", None)
+            if value is not None:
+                self._ata_ready.add(mint)
+                return str(ata)
+        except Exception:  # noqa: BLE001
+            pass
+        tx = Transaction()
+        tx.add(
+            create_associated_token_account(
+                payer=self._public_key_py,
+                owner=self._public_key_py,
+                mint=mint_key,
+            )
+        )
+        LOGGER.info("Creating associated token account for %s.", mint)
+        opts = TxOpts(skip_preflight=False, max_retries=3)
+        resp = self.rpc.send_transaction(tx, self._solana_keypair, opts=opts)
+        signature = resp.get("result") if isinstance(resp, dict) else resp
+        try:
+            self.rpc.confirm_transaction(signature, commitment="confirmed")
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("ATA confirmation pending (%s): %s", mint, exc)
+        self._ata_ready.add(mint)
+        LOGGER.info("Associated token account ready for %s (tx %s).", mint, signature)
+        return str(ata)
+
+    def ensure_wallet_ready(self) -> None:
+        resp = self.rpc.get_account_info(self.public_key)
+        account_info: Optional[Dict[str, Any]] = None
+        if isinstance(resp, dict):
+            account_info = resp.get("result", {}).get("value")  # type: ignore[arg-type]
+        elif hasattr(resp, "value"):
+            account_info = getattr(resp, "value")
+        if account_info is None:
+            raise RuntimeError(
+                f"Wallet {self.public_key_str} does not exist on-chain yet. "
+                "Fund it with SOL (for fees) and ensure associated token accounts are created before live trading."
+            )
+        lamports = 0
+        if isinstance(account_info, dict):
+            lamports = int(account_info.get("lamports", 0) or 0)
+        elif hasattr(account_info, "lamports"):
+            lamports = int(getattr(account_info, "lamports") or 0)
+        if lamports <= 0:
+            LOGGER.warning(
+                "Wallet %s reports %.6f SOL; at least 0.01 SOL is recommended to cover rent/fees.",
+                self.public_key_str,
+                float(lamports) / LAMPORTS_PER_SOL,
+            )
+
+    def execute_swap(
+        self,
+        *,
+        input_mint: str,
+        output_mint: str,
+        amount: int,
+        swap_mode: str,
+    ) -> Dict[str, Any]:
+        quote = self._fetch_quote(
+            input_mint=input_mint,
+            output_mint=output_mint,
+            amount=amount,
+            swap_mode=swap_mode,
+        )
+        swap_resp = self._build_swap(quote)
+        signature = self._sign_and_send(swap_resp)
+        return {
+            "signature": signature,
+            "in_amount": self._extract_amount(quote, ("inAmount", "inputAmount")),
+            "out_amount": self._extract_amount(quote, ("outAmount", "outputAmount")),
+            "input_mint": input_mint,
+            "output_mint": output_mint,
+            "swap_mode": swap_mode,
+            "last_valid_block_height": swap_resp.get("lastValidBlockHeight"),
+        }
+
+    def _fetch_quote(
+        self,
+        *,
+        input_mint: str,
+        output_mint: str,
+        amount: int,
+        swap_mode: str,
+    ) -> Dict[str, Any]:
+        params = {
+            "inputMint": input_mint,
+            "outputMint": output_mint,
+            "amount": str(int(amount)),
+            "slippageBps": str(int(self.slippage_bps)),
+            "swapMode": swap_mode,
+        }
+        response = self.http.get(self.quote_url, params=params, timeout=15)
+        response.raise_for_status()
+        quote_json = response.json()
+        if not isinstance(quote_json, dict):
+            raise RuntimeError(f"Unexpected Jupiter quote payload: {quote_json}")
+        return quote_json
+
+    def _build_swap(self, quote_json: Dict[str, Any]) -> Dict[str, Any]:
+        payload = {
+            "userPublicKey": self.public_key_str,
+            "quoteResponse": quote_json,
+            "wrapAndUnwrapSol": True,
+            "dynamicComputeUnitLimit": True,
+            "prioritizationFeeLamports": self.PRIORITY_CONFIG,
+        }
+        response = self.http.post(self.swap_url, json=payload, timeout=20)
+        response.raise_for_status()
+        swap_json = response.json()
+        if not isinstance(swap_json, dict):
+            raise RuntimeError(f"Unexpected Jupiter swap payload: {swap_json}")
+        if not swap_json.get("swapTransaction"):
+            raise RuntimeError(f"Jupiter swap response missing transaction payload: {swap_json}")
+        return swap_json
+
+    def _sign_and_send(self, swap_json: Dict[str, Any]) -> str:
+        tx_b64 = swap_json.get("swapTransaction")
+        if not tx_b64:
+            raise RuntimeError("Swap response missing base64 transaction.")
+        raw_tx = base64.b64decode(tx_b64)
+        unsigned = SoldersVersionedTx.from_bytes(raw_tx)
+        message_attr = getattr(unsigned, "message")
+        message = message_attr() if callable(message_attr) else message_attr
+        last_valid = swap_json.get("lastValidBlockHeight")
+        recent_blockhash = swap_json.get("recentBlockhash") or swap_json.get("recentBlockhashes", [None])[0]
+        if recent_blockhash is None:
+            try:
+                bh_resp = self.rpc.get_latest_blockhash()
+                if isinstance(bh_resp, dict):
+                    value = bh_resp.get("result", {}).get("value", {})
+                    recent_blockhash = value.get("blockhash")
+            except Exception:  # noqa: BLE001
+                recent_blockhash = None
+        if recent_blockhash and hasattr(message, "recent_blockhash"):
+            try:
+                message.recent_blockhash = recent_blockhash
+            except Exception:
+                pass
+        sign_method = getattr(unsigned, "sign", None)
+        if callable(sign_method):
+            signed = sign_method([self.keypair])
+        else:
+            signed = SoldersVersionedTx(message, [self.keypair])
+        raw_signed = bytes(signed)
+        opts = TxOpts(
+            skip_preflight=False,
+            max_retries=10,
+            last_valid_block_height=last_valid,
+        )
+        send_resp = self.rpc.send_raw_transaction(raw_signed, opts=opts)
+        signature_obj = self._extract_signature(send_resp)
+        try:
+            self.rpc.confirm_transaction(signature_obj, last_valid_block_height=last_valid)
+        except Exception:  # noqa: BLE001
+            LOGGER.warning("Awaiting confirmation for transaction %s", signature_obj)
+        return str(signature_obj)
+
+    def _extract_signature(self, resp: Any) -> SoldersSignature:
+        candidate: Any = None
+        if hasattr(resp, "value"):
+            candidate = resp.value
+        elif isinstance(resp, dict):
+            candidate = resp.get("result") or resp.get("value")
+        else:
+            candidate = resp
+        if isinstance(candidate, SoldersSignature):
+            return candidate
+        if isinstance(candidate, str):
+            return SoldersSignature.from_string(candidate)
+        raise RuntimeError(f"Unable to parse transaction signature from response: {resp}")
+
+    @staticmethod
+    def _extract_amount(data: Dict[str, Any], keys: Tuple[str, ...]) -> int:
+        for key in keys:
+            value = data.get(key)
+            if value is None:
+                continue
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+
+class ExecutionManager:
+    def __init__(
+        self,
+        *,
+        session: "LiveTradingSession",
+        stop_loss_percent: Optional[float],
+        trade_size_sol: float,
+        slippage_bps: float,
+        private_key: Optional[str],
+        jupiter_url: str,
+        rpc_url: str,
+        swap_retry_seconds: float,
+    ) -> None:
+        self.session = session
+        self.stop_loss_percent = stop_loss_percent
+        self.trade_size_sol = float(trade_size_sol)
+        if self.trade_size_sol <= 0:
+            LOGGER.warning("trade_size_sol <= 0 provided; defaulting to 1 SOL.")
+            self.trade_size_sol = 1.0
+        trade_size_usdc = getattr(session.args, "trade_size_usdc", None)
+        self.trade_size_usdc = float(trade_size_usdc) if trade_size_usdc is not None else None
+        if self.trade_size_usdc is not None and self.trade_size_usdc <= 0:
+            LOGGER.warning("trade_size_usdc <= 0 provided; disabling USDC budget override.")
+            self.trade_size_usdc = None
+        self.slippage_bps = float(slippage_bps)
+        self.base_slippage_bps = self.slippage_bps
+        self.slippage_step_bps = max(self.base_slippage_bps * 0.5, 25.0)
+        self.max_slippage_bps = max(self.base_slippage_bps + 400.0, self.base_slippage_bps * 4.0)
+        self.private_key = private_key
+        self.jupiter_url = jupiter_url
+        self.rpc_url = rpc_url
+        self.real_trading_enabled = bool(private_key)
+        self.swap_retry_seconds = max(float(swap_retry_seconds), 0.0)
+        self.max_swap_attempts = 5
+        self.entry_retry_interval = 30.0
+        self.exit_retry_interval = 30.0
+        self.jupiter: Optional[JupiterClient] = None
+        if self.real_trading_enabled and private_key:
+            try:
+                self.jupiter = JupiterClient(jupiter_url, rpc_url, private_key, slippage_bps)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.error("Failed to initialise Jupiter client: %s", exc)
+                self.real_trading_enabled = False
+        self.ledger_path = self.session.session_root / "ledger.csv"
+        if not self.ledger_path.exists():
+            with self.ledger_path.open("w", encoding="utf-8") as handle:
+                handle.write(
+                    "timestamp,profile_id,trade_index,side,entry_price,exit_price,"
+                    "entry_fill,exit_fill,real_pnl_pct,sim_pnl_pct,tx_entry,tx_exit,notes\n"
+                )
+        self.trade_series_path = self.session.session_root / "trade_series.log"
+        if not self.trade_series_path.exists():
+            with self.trade_series_path.open("w", encoding="utf-8") as handle:
+                handle.write("timestamp | action profile#index | fill | size | tx | meta\n")
+        self.wallet_cache_ttl = 60.0
+        self._wallet_cache: Optional[Dict[str, Any]] = None
+        self._wallet_cache_ts: float = 0.0
+
+    def initialise(self) -> None:
+        if self.real_trading_enabled and self.jupiter:
+            try:
+                self.jupiter.ensure_wallet_ready()
+                balance = self.jupiter.get_balance_sol()
+                LOGGER.info("Wallet public key %s balance: %.6f SOL", self.jupiter.public_key, balance)
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(
+                    f"Unable to validate Solana wallet {self.jupiter.public_key_str}: {exc}"
+                ) from exc
+            try:
+                self.jupiter.ensure_token_account(USDC_MINT)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Unable to pre-create USDC token account: %s", exc)
+
+    def handle_events(self, events: List[Dict[str, Any]], snapshot: SignalSnapshot) -> None:
+        for event in events:
+            trade: Optional[LiveTrade] = event.get("trade")
+            if trade is None:
+                continue
+            if event.get("kind") == "open":
+                trade.entry_snapshot = snapshot
+                success, note = self._handle_entry(trade, snapshot)
+                if note:
+                    base_msg = event.get("message", "")
+                    event["message"] = f"{base_msg} | {note}" if base_msg else note
+                if not success:
+                    event["failed"] = True
+                    fail_reason = note or "live entry failed"
+                    failure_msg = f"[{trade.profile_label}] Entry for trade #{trade.index} failed — {fail_reason}"
+                    LOGGER.warning(failure_msg)
+                    event["message"] = failure_msg
+                    event["kind"] = "open_retry"
+            elif event.get("kind") == "close":
+                success, note = self._handle_exit(trade, snapshot)
+                if success:
+                    message_parts: List[str] = []
+                    message_parts.append(
+                        f"[{trade.profile_label}] Closed trade #{trade.index} @ {(trade.exit_price or 0.0):.4f}"
+                    )
+                    if trade.holding_minutes is not None:
+                        message_parts.append(f"hold {trade.holding_minutes:.1f} min")
+                    real_pct = trade.realized_pnl_pct
+                    sim_pct = trade.net_return_pct
+                    if real_pct is not None:
+                        message_parts.append(f"real {real_pct:+.3f}%")
+                    if sim_pct is not None and (real_pct is None or abs(sim_pct - real_pct) > 1e-9):
+                        message_parts.append(f"sim {sim_pct:+.3f}%")
+                    base_msg = " | ".join(message_parts)
+                    detail_msg = note or event.get("message")
+                    event["message"] = f"{base_msg} | {detail_msg}" if detail_msg else base_msg
+                else:
+                    event["failed"] = True
+                    fail_reason = note or "live exit failed"
+                    self.session.thresholds.reinstate_trade(event["profile_id"], trade, fail_reason)
+                    failure_msg = f"[{trade.profile_label}] Exit for trade #{trade.index} failed — {fail_reason}; position still open"
+                    LOGGER.warning(failure_msg)
+                    event["message"] = failure_msg
+                    event["kind"] = "close_retry"
+
+    @staticmethod
+    def _is_fatal_swap_error(exc: Exception) -> bool:
+        text = str(exc)
+        fatal_indicators = (
+            "AccountNotFound",
+            "no record of a prior credit",
+            "Token account not found",
+            "custom program error",
+        )
+        return any(token in text for token in fatal_indicators)
+
+    @staticmethod
+    def _is_slippage_error(exc: Optional[Exception]) -> bool:
+        if exc is None:
+            return False
+        text = str(exc).lower()
+        tokens = (
+            "slippage",
+            "price impact",
+            "would result in trading more than allowed",
+            "exceeds slippage tolerance",
+            "does not satisfy slippage constraint",
+        )
+        return any(token in text for token in tokens)
+
+    def _execute_swap_with_retry(
+        self,
+        *,
+        direction: str,
+        builder: Callable[[], Dict[str, Any]],
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[Exception]]:
+        deadline = time.time() + self.swap_retry_seconds if self.swap_retry_seconds > 0 else None
+        attempt = 0
+        last_error: Optional[Exception] = None
+        while True:
+            attempt += 1
+            try:
+                return builder(), None
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                LOGGER.error("Live %s swap attempt %s failed: %s", direction, attempt, exc)
+                if self._is_fatal_swap_error(exc):
+                    LOGGER.error("Fatal %s swap error detected; aborting retries and falling back to simulation.", direction)
+                    break
+                if deadline is not None and time.time() >= deadline:
+                    break
+                if deadline is None and attempt >= self.max_swap_attempts:
+                    break
+                time.sleep(min(5.0, 1.0 + attempt))
+        if last_error:
+            LOGGER.error(
+                "Live %s swap exhausted retry window (%.0fs); falling back to simulated fill.",
+                direction,
+                self.swap_retry_seconds,
+            )
+        return None, last_error
+
+    def evaluate_stop_losses(self, snapshot: SignalSnapshot) -> List[Dict[str, Any]]:
+        if not self.stop_loss_percent or self.stop_loss_percent <= 0:
+            return []
+        events: List[Dict[str, Any]] = []
+        current_price = snapshot.close_price
+        for trade in self.session.thresholds.active_trades():
+            if trade.stop_loss_triggered:
+                continue
+            entry_price = trade.entry_fill_price or trade.entry_price
+            if entry_price is None:
+                continue
+            stop_price = entry_price * (1.0 - float(self.stop_loss_percent) / 100.0)
+            if current_price <= stop_price:
+                reason = f"stop-loss {self.stop_loss_percent:.2f}% breached at {current_price:.4f}"
+                forced = self.session.thresholds.force_exit(trade.profile_id, current_price, snapshot, reason)
+                if forced:
+                    trade.stop_loss_triggered = True
+                    forced["reason"] = reason
+                    events.append(forced)
+        return events
+
+    def _handle_entry(self, trade: LiveTrade, snapshot: SignalSnapshot) -> Tuple[bool, str]:
+        trade.entry_size_sol = trade.entry_size_sol or self.trade_size_sol or 0.0
+        fill_price = trade.entry_price
+        txid = None
+        response: Optional[Dict[str, Any]] = None
+        error: Optional[str] = None
+        success = True
+        trade.entry_retry_count += 1
+        if trade.entry_slippage_bps <= 0:
+            trade.entry_slippage_bps = self.base_slippage_bps
+        if self.real_trading_enabled and self.jupiter and trade.entry_size_sol > 0:
+            success = False
+            usdc_budget = self._determine_entry_usdc_budget(trade, snapshot)
+            if usdc_budget <= 0:
+                LOGGER.warning("Unable to determine USDC budget for live entry; falling back to simulated fill.")
+            else:
+                slip_bps = trade.entry_slippage_bps
+                response, error = self._execute_swap_with_retry(
+                    direction="entry",
+                    builder=lambda: self._with_temp_slippage(
+                        slip_bps,
+                        lambda: self.jupiter.execute_swap(
+                            input_mint=USDC_MINT,
+                            output_mint=SOL_MINT,
+                            amount=max(1, int(usdc_budget * USDC_DECIMALS)),
+                            swap_mode="ExactIn",
+                        ),
+                    ),
+                )
+        else:
+            response, error = (None, None)
+
+        if response:
+            txid = response.get("signature")
+            in_amount = response.get("in_amount", 0) / USDC_DECIMALS
+            out_amount = response.get("out_amount", 0) / LAMPORTS_PER_SOL
+            if out_amount:
+                trade.entry_size_sol = out_amount
+            if in_amount and trade.entry_size_sol:
+                fill_price = in_amount / trade.entry_size_sol
+            trade.notes.append(f"entry_usdc_spent={in_amount:.2f}")
+            trade.entry_slippage_bps = self.base_slippage_bps
+            success = True
+        else:
+            is_slip = self._is_slippage_error(error)
+            if is_slip:
+                trade.entry_slippage_bps = min(
+                    self.max_slippage_bps,
+                    trade.entry_slippage_bps + self.slippage_step_bps,
+                )
+            if error:
+                trade.notes.append(error)
+            elif self.real_trading_enabled:
+                trade.notes.append("entry execution fallback: retry window expired")
+        trade.entry_tx_id = txid
+        if not success and self.real_trading_enabled:
+            trade.entry_live_filled = False
+            trade.entry_snapshot = snapshot
+            trade.next_entry_retry_ts = time.time() + self.entry_retry_interval
+            details = [
+                f"live entry execution failed (attempt {trade.entry_retry_count}); retry in {self.entry_retry_interval:.0f}s",
+                f"slippage {trade.entry_slippage_bps:.0f}bps" if trade.entry_slippage_bps != self.base_slippage_bps else "",
+            ]
+            details = [part for part in details if part]
+            return False, " | ".join(details)
+        trade.entry_fill_price = fill_price
+        entry_reference = trade.entry_price or snapshot.close_price or 0.0
+        if entry_reference > 0:
+            trade.entry_slippage_pct = ((fill_price - entry_reference) / entry_reference) * 100.0
+        trade.entry_fee_pct = self._estimate_fee_pct(trade.entry_price, fill_price, side="buy")
+        trade.entry_live_filled = True
+        trade.entry_snapshot = snapshot
+        trade.next_entry_retry_ts = None
+        trade.entry_retry_count = 0
+        self._write_legal_doc(trade, side="buy", snapshot=snapshot)
+        with self.trade_series_path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                f"{snapshot.timestamp.isoformat()} | ENTRY {trade.profile_label} #{trade.index} | "
+                f"fill={fill_price:.6f} | size={trade.entry_size_sol:.6f} | tx={txid or 'sim'}\n"
+            )
+        details: List[str] = [f"fill {fill_price:.4f} ({'live' if txid else 'sim'})", f"size {trade.entry_size_sol:.3f}"]
+        if self.real_trading_enabled:
+            fee_est = trade.entry_fee_pct
+            if fee_est is not None:
+                details.append(f"fee≈{fee_est:+.3f}%")
+            else:
+                slip = trade.entry_slippage_pct
+                details.append(f"slip {slip:+.3f}%" if slip is not None else "slip 0.000%")
+        else:
+            slip = trade.entry_slippage_pct
+            details.append(f"slip {slip:+.3f}%" if slip is not None else "slip 0.000%")
+            fee_side = f"{FEE_PERCENT_PER_SIDE:.2f}%"
+            fee_round = f"{FEE_PERCENT_PER_SIDE * 2:.2f}%"
+            details.append(f"fees {fee_side}/side ({fee_round} rt)")
+        return True, " | ".join(details)
+
+    def _determine_entry_usdc_budget(self, trade: LiveTrade, snapshot: SignalSnapshot) -> float:
+        if self.trade_size_usdc is not None:
+            return self.trade_size_usdc
+        est_price = trade.entry_price or snapshot.close_price or 0.0
+        if est_price <= 0:
+            return 0.0
+        return max(est_price * (trade.entry_size_sol or self.trade_size_sol or 0.0), 0.0)
+
+    def _handle_exit(self, trade: LiveTrade, snapshot: SignalSnapshot) -> Tuple[bool, str]:
+        fill_price = trade.exit_price or snapshot.close_price
+        txid = None
+        trade.exit_retry_count += 1
+        if trade.exit_slippage_bps <= 0:
+            trade.exit_slippage_bps = self.base_slippage_bps
+        trade.exit_size_sol = trade.exit_size_sol or trade.entry_size_sol or self.trade_size_sol
+        response: Optional[Dict[str, Any]] = None
+        success = True
+        error: Optional[Exception] = None
+        if self.real_trading_enabled and self.jupiter and trade.exit_size_sol:
+            success = False
+            try:
+                self.jupiter.ensure_token_account(USDC_MINT)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Unable to ensure USDC token account before exit: %s", exc)
+            slip_bps = trade.exit_slippage_bps
+            response, error = self._execute_swap_with_retry(
+                direction="exit",
+                builder=lambda: self._with_temp_slippage(
+                    slip_bps,
+                    lambda: self.jupiter.execute_swap(
+                        input_mint=SOL_MINT,
+                        output_mint=USDC_MINT,
+                        amount=max(1, int(round(trade.exit_size_sol * LAMPORTS_PER_SOL))),
+                        swap_mode="ExactIn",
+                    ),
+                ),
+            )
+            if response:
+                txid = response.get("signature")
+                out_amount = response.get("out_amount", 0) / USDC_DECIMALS
+                in_amount = response.get("in_amount", 0) / LAMPORTS_PER_SOL
+                if in_amount:
+                    trade.exit_size_sol = in_amount
+                if in_amount:
+                    fill_price = out_amount / in_amount if in_amount else fill_price
+                trade.exit_slippage_bps = self.base_slippage_bps
+                success = True
+            else:
+                if self._is_slippage_error(error):
+                    trade.exit_slippage_bps = min(
+                        self.max_slippage_bps,
+                        trade.exit_slippage_bps + self.slippage_step_bps,
+                    )
+                trade.notes.append("exit execution fallback: retry window expired")
+        else:
+            response, error = (None, None)
+        trade.exit_tx_id = txid
+        if not success and self.real_trading_enabled:
+            trade.exit_pending = True
+            trade.exit_snapshot = snapshot
+            trade.next_exit_retry_ts = time.time() + self.exit_retry_interval
+            details = [
+                f"live exit execution failed (attempt {trade.exit_retry_count}); retry in {self.exit_retry_interval:.0f}s",
+                f"slippage {trade.exit_slippage_bps:.0f}bps" if trade.exit_slippage_bps != self.base_slippage_bps else "",
+            ]
+            details = [part for part in details if part]
+            return False, " | ".join(details)
+        trade.exit_pending = False
+        trade.exit_snapshot = None
+        trade.next_exit_retry_ts = None
+        trade.exit_retry_count = 0
+        trade.exit_slippage_bps = self.base_slippage_bps
+        trade.exit_fill_price = fill_price
+        exit_reference = trade.exit_price or snapshot.close_price or 0.0
+        if exit_reference > 0:
+            trade.exit_slippage_pct = ((fill_price - exit_reference) / exit_reference) * 100.0
+        trade.exit_fee_pct = self._estimate_fee_pct(trade.exit_price or snapshot.close_price, fill_price, side="sell")
+        trade.realized_pnl_sol, trade.realized_pnl_pct = self._compute_realized(trade)
+        if trade.realized_pnl_pct is not None:
+            previous_sim = trade.net_return_pct if trade.net_return_pct is not None else 0.0
+            trade.simulated_real_diff_pct = trade.realized_pnl_pct - previous_sim
+        diff_component = ""
+        if trade.simulated_real_diff_pct is not None:
+            diff_component = f" | Δ {trade.simulated_real_diff_pct:+.3f}pp"
+        self._write_legal_doc(trade, side="sell", snapshot=snapshot)
+        self._append_ledger_row(trade, snapshot)
+        real_pct_value = trade.realized_pnl_pct if trade.realized_pnl_pct is not None else 0.0
+        exit_size = trade.exit_size_sol or 0.0
+        with self.trade_series_path.open("a", encoding="utf-8") as handle:
+            handle.write(
+                f"{snapshot.timestamp.isoformat()} | EXIT {trade.profile_label} #{trade.index} | "
+                f"fill={fill_price:.6f} | size={exit_size:.6f} | tx={txid or 'sim'} | "
+                f"real_pct={real_pct_value:.6f}\n"
+            )
+        details = [f"fill {fill_price:.4f} ({'live' if txid else 'sim'}){diff_component}"]
+        if self.real_trading_enabled:
+            fee_est = trade.exit_fee_pct
+            if fee_est is not None:
+                details.append(f"fee≈{fee_est:+.3f}%")
+            else:
+                slip = trade.exit_slippage_pct
+                details.append(f"slip {slip:+.3f}%" if slip is not None else "slip 0.000%")
+        else:
+            slip = trade.exit_slippage_pct
+            details.append(f"slip {slip:+.3f}%" if slip is not None else "slip 0.000%")
+            fee_side = f"{FEE_PERCENT_PER_SIDE:.2f}%"
+            fee_round = f"{FEE_PERCENT_PER_SIDE * 2:.2f}%"
+            details.append(f"fees {fee_side}/side ({fee_round} rt)")
+        return True, " | ".join(details)
+
+    @staticmethod
+    def _estimate_fee_pct(model_price: Optional[float], fill_price: Optional[float], *, side: str) -> Optional[float]:
+        if model_price is None or fill_price is None or model_price <= 0 or fill_price <= 0:
+            return None
+        if side == "buy":
+            diff = fill_price - model_price
+        else:
+            diff = model_price - fill_price
+        if diff <= 0:
+            return 0.0
+        return (diff / model_price) * 100.0
+
+    def _compute_realized(self, trade: LiveTrade) -> Tuple[float, float]:
+        entry_price = trade.entry_fill_price or trade.entry_price or 0.0
+        exit_price = trade.exit_fill_price or trade.exit_price or entry_price
+        size = trade.exit_size_sol or trade.entry_size_sol or self.trade_size_sol or 0.0
+        if entry_price <= 0 or exit_price <= 0 or size <= 0:
+            return 0.0, 0.0
+        profit_usd = (exit_price - entry_price) * size
+        profit_sol = profit_usd / exit_price
+        pct = (profit_usd / (entry_price * size)) * 100.0 if entry_price * size else 0.0
+        trade.realized_pnl_sol = profit_sol
+        return profit_sol, pct
+
+    def _write_legal_doc(self, trade: LiveTrade, *, side: str, snapshot: SignalSnapshot) -> None:
+        day_dir = self.session._ensure_day_directory(snapshot.timestamp)
+        filename = f"{trade.profile_id}_{trade.index:04d}_{side}_{snapshot.timestamp:%Y%m%d_%H%M%S}.txt"
+        path = day_dir / filename
+        est_zone = self.session.est_zone or timezone(timedelta(hours=-5))
+        est_time = snapshot.timestamp.astimezone(est_zone)
+        sim_pct = trade.net_return_pct if trade.net_return_pct is not None else 0.0
+        real_pct = trade.realized_pnl_pct if trade.realized_pnl_pct is not None else 0.0
+        real_sol = trade.realized_pnl_sol if trade.realized_pnl_sol is not None else 0.0
+        lines = [
+            "Trade Compliance Record",
+            "=======================",
+            f"Profile: {trade.profile_label} ({trade.profile_id})",
+            f"Trade Index: {trade.index}",
+            f"Side: {side.upper()}",
+            f"UTC Timestamp: {snapshot.timestamp:%Y-%m-%d %H:%M:%S %Z}",
+            f"EST Timestamp: {est_time:%Y-%m-%d %H:%M:%S %Z}",
+            f"Model Confidence (buy/sell): {trade.entry_confidence:.4f}/{trade.exit_confidence:.4f}"
+            if trade.exit_confidence is not None
+            else f"Model Confidence (entry): {trade.entry_confidence:.4f}",
+            f"Primary Thresholds: buy≥{self.session.buy_threshold:.4f} | sell≥{self.session.sell_threshold:.4f}",
+            f"Entry Price (model): {trade.entry_price:.6f}",
+            f"Entry Fill Price: {(trade.entry_fill_price or trade.entry_price):.6f}",
+            f"Exit Price (model): {(trade.exit_price or 0.0):.6f}",
+            f"Exit Fill Price: {(trade.exit_fill_price or trade.exit_price or 0.0):.6f}",
+            f"Live Tx Entry: {trade.entry_tx_id or 'N/A'}",
+            f"Live Tx Exit: {trade.exit_tx_id or 'N/A'}",
+            f"Stop Loss Triggered: {trade.stop_loss_triggered}",
+            f"Simulated Net PnL %: {sim_pct:.4f}",
+            f"Realised Net PnL %: {real_pct:.4f}",
+            f"Realised Net PnL (SOL): {real_sol:.6f}",
+        ]
+        if trade.simulated_real_diff_pct is not None:
+            lines.append(f"Sim vs Real Difference (pct): {trade.simulated_real_diff_pct:.4f}")
+        if trade.notes:
+            lines.append(f"Notes: {'; '.join(trade.notes)}")
+        with path.open("w", encoding="utf-8") as handle:
+            for line in lines:
+                handle.write(f"{line}\n")
+
+    def wallet_status(self, price_usd: Optional[float] = None, *, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
+        if not self.real_trading_enabled or self.jupiter is None:
+            return None
+        now = time.time()
+        cached = None
+        if (
+            not force_refresh
+            and self._wallet_cache is not None
+            and now - self._wallet_cache_ts < self.wallet_cache_ttl
+        ):
+            cached = self._wallet_cache
+        if cached is None:
+            try:
+                sol_balance = float(self.jupiter.get_balance_sol())
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Unable to fetch SOL wallet balance: %s", exc)
+                sol_balance = 0.0
+            try:
+                usdc_balance = float(self.jupiter.get_token_balance(USDC_MINT))
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Unable to fetch USDC wallet balance: %s", exc)
+                usdc_balance = 0.0
+            cached = {
+                "sol_balance": sol_balance,
+                "usdc_balance": usdc_balance,
+            }
+            self._wallet_cache = cached
+            self._wallet_cache_ts = now
+        info = dict(cached)
+        if price_usd is not None:
+            info["sol_value_usd"] = info["sol_balance"] * price_usd
+            info["usdc_value_usd"] = info["usdc_balance"]  # USDC pegged
+            info["total_value_usd"] = info["sol_value_usd"] + info["usdc_value_usd"]
+        info["fees_per_side_pct"] = FEE_PERCENT_PER_SIDE
+        info["round_trip_fee_pct"] = FEE_PERCENT_PER_SIDE * 2.0
+        return info
+
+    def _compute_slippage_bps(self, retry_count: int) -> float:
+        return min(self.base_slippage_bps + retry_count * self.slippage_step_bps, self.max_slippage_bps)
+
+    def _with_temp_slippage(self, slippage_bps: float, fn: Callable[[], Dict[str, Any]]) -> Dict[str, Any]:
+        if self.jupiter is None:
+            return fn()
+        previous = self.jupiter.slippage_bps
+        self.jupiter.slippage_bps = slippage_bps
+        try:
+            return fn()
+        finally:
+            self.jupiter.slippage_bps = previous
+
+    def retry_pending_orders(self) -> None:
+        if not self.real_trading_enabled or self.jupiter is None:
+            return
+        now = time.time()
+        for trade in list(self.session.thresholds.active_trades()):
+            if not trade.entry_live_filled:
+                if trade.next_entry_retry_ts and now >= trade.next_entry_retry_ts:
+                    snapshot = trade.entry_snapshot or self.session.last_snapshot
+                    if snapshot is None:
+                        continue
+                    LOGGER.info(
+                        "Retrying live entry for %s #%s (attempt %s).",
+                        trade.profile_label,
+                        trade.index,
+                        trade.entry_retry_count + 1,
+                    )
+                    success, note = self._handle_entry(trade, snapshot)
+                    if success:
+                        trade.entry_live_filled = True
+                        trade.next_entry_retry_ts = None
+                        LOGGER.info("Entry retry for %s #%s succeeded.", trade.profile_label, trade.index)
+                    else:
+                        trade.next_entry_retry_ts = time.time() + self.entry_retry_interval
+                        LOGGER.warning(
+                            "Entry retry for %s #%s failed (%s); next attempt in %.0fs.",
+                            trade.profile_label,
+                            trade.index,
+                            note,
+                            self.entry_retry_interval,
+                        )
+            elif trade.exit_pending:
+                if trade.next_exit_retry_ts and now >= trade.next_exit_retry_ts:
+                    snapshot = trade.exit_snapshot or self.session.last_snapshot
+                    if snapshot is None:
+                        continue
+                    LOGGER.info(
+                        "Retrying live exit for %s #%s (attempt %s).",
+                        trade.profile_label,
+                        trade.index,
+                        trade.exit_retry_count + 1,
+                    )
+                    success, note = self._handle_exit(trade, snapshot)
+                    if success:
+                        trade.exit_pending = False
+                        trade.next_exit_retry_ts = None
+                        trade.exit_snapshot = None
+                        LOGGER.info("Exit retry for %s #%s succeeded.", trade.profile_label, trade.index)
+                    else:
+                        trade.exit_pending = True
+                        trade.exit_snapshot = snapshot
+                        trade.next_exit_retry_ts = time.time() + self.exit_retry_interval
+                        LOGGER.warning(
+                            "Exit retry for %s #%s failed (%s); next attempt in %.0fs.",
+                            trade.profile_label,
+                            trade.index,
+                            note,
+                            self.exit_retry_interval,
+                        )
+
+    def emergency_liquidate(self, *, reserve_usd: float = 1.0, price_hint: Optional[float] = None) -> None:
+        if not self.real_trading_enabled or self.jupiter is None:
+            LOGGER.warning("Emergency liquidation requested, but live trading is disabled.")
+            return
+        target_usd = max(reserve_usd, 0.0)
+        LOGGER.warning(
+            "Emergency liquidation triggered — selling SOL down to roughly $%.2f remaining exposure.",
+            target_usd,
+        )
+        attempt = 0
+        while True:
+            latest_snapshot_price = (
+                self.session.last_snapshot.close_price if self.session.last_snapshot else None
+            )
+            price_ref = price_hint or latest_snapshot_price
+            wallet = self.wallet_status(price_usd=price_ref, force_refresh=True)
+            if wallet is None:
+                LOGGER.error("Unable to read wallet balances during emergency liquidation; retrying in 5 seconds.")
+                time.sleep(5.0)
+                continue
+            sol_balance = float(wallet.get("sol_balance", 0.0) or 0.0)
+            usd_value = wallet.get("sol_value_usd")
+            if (not price_ref or price_ref <= 0) and sol_balance > 0 and usd_value:
+                price_ref = usd_value / sol_balance
+            if not price_ref or price_ref <= 0:
+                price_ref = latest_snapshot_price or 0.0
+            reserve_sol = (target_usd / price_ref) if price_ref > 0 else 0.0
+            sell_amount = sol_balance - reserve_sol
+            if sell_amount <= 0.0005:
+                LOGGER.warning(
+                    "Emergency liquidation complete — %.4f SOL remaining (target reserve %.4f SOL).",
+                    sol_balance,
+                    reserve_sol,
+                )
+                break
+            lamports = int(max(sell_amount, 0.0) * LAMPORTS_PER_SOL)
+            if lamports <= 0:
+                LOGGER.warning(
+                    "Emergency liquidation rounding threshold reached with %.4f SOL; stopping.",
+                    sol_balance,
+                )
+                break
+            attempt += 1
+            LOGGER.warning(
+                "Emergency liquidation attempt %d — selling %.4f SOL (balance %.4f | reserve %.4f) @ ~$%.2f.",
+                attempt,
+                lamports / LAMPORTS_PER_SOL,
+                sol_balance,
+                reserve_sol,
+                price_ref or 0.0,
+            )
+            try:
+                self.jupiter.ensure_token_account(USDC_MINT)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Unable to ensure USDC token account before emergency exit: %s", exc)
+
+            def _builder(amount: int = lamports) -> Dict[str, Any]:
+                return self.jupiter.execute_swap(
+                    input_mint=SOL_MINT,
+                    output_mint=USDC_MINT,
+                    amount=amount,
+                    swap_mode="ExactIn",
+                )
+
+            response, _ = self._execute_swap_with_retry(direction="emergency_exit", builder=_builder)
+            if response:
+                sig = response.get("signature")
+                LOGGER.warning(
+                    "Emergency liquidation broadcasted transaction %s; rechecking wallet after short delay.",
+                    sig,
+                )
+                time.sleep(2.0)
+            else:
+                LOGGER.error("Emergency liquidation attempt failed; retrying in 5 seconds.")
+                time.sleep(5.0)
+
+    def _append_ledger_row(self, trade: LiveTrade, snapshot: SignalSnapshot) -> None:
+        entry_price = trade.entry_price or 0.0
+        exit_price = trade.exit_price or snapshot.close_price
+        entry_fill = trade.entry_fill_price or entry_price
+        exit_fill = trade.exit_fill_price or exit_price
+        real_pct = trade.realized_pnl_pct if trade.realized_pnl_pct is not None else 0.0
+        sim_pct = trade.net_return_pct if trade.net_return_pct is not None else 0.0
+        row = [
+            snapshot.timestamp.isoformat(),
+            trade.profile_id,
+            str(trade.index),
+            "stop" if trade.stop_loss_triggered else "close",
+            f"{entry_price:.6f}",
+            f"{exit_price:.6f}",
+            f"{entry_fill:.6f}",
+            f"{exit_fill:.6f}",
+            f"{real_pct:.6f}",
+            f"{sim_pct:.6f}",
+            trade.entry_tx_id or "",
+            trade.exit_tx_id or "",
+            ";".join(trade.notes),
+        ]
+        with self.ledger_path.open("a", encoding="utf-8") as handle:
+            handle.write(",".join(row) + "\n")
+        with self.trade_series_path.open("a", encoding="utf-8") as handle:
+            handle.write(f"{snapshot.timestamp.isoformat()} | {trade.profile_label} #{trade.index} | stop={trade.stop_loss_triggered}\n")
+
+    def active_trades(self) -> List[LiveTrade]:
+        trades: List[LiveTrade] = []
+        for tid in self.order:
+            tracker = self.trackers.get(tid)
+            if tracker and tracker.active is not None:
+                trades.append(tracker.active)
+        return trades
+
+    def summary(self) -> Dict[str, Any]:
+        aggregate: Dict[str, Any] = {
+            "profiles": 0,
+            "trades_total": 0,
+            "trades_closed": 0,
+            "trades_open": 0,
+            "wins": 0,
+            "losses": 0,
+            "pnl_sum_pct": 0.0,
+            "pnl_sum_pct_sim": 0.0,
+            "pnl_avg_pct": 0.0,
+            "pnl_avg_pct_sim": 0.0,
+            "avg_hold_minutes": 0.0,
+        }
+        per_threshold: List[Dict[str, Any]] = []
+        closed_count = 0
+        hold_weight = 0.0
+        for tid in self.order:
+            tracker = self.trackers.get(tid)
+            cfg = self.configs.get(tid)
+            if tracker is None or cfg is None:
+                continue
+            stats = tracker.summary()
+            stats.update(
+                {
+                    "buy_threshold": cfg.buy_threshold,
+                    "sell_threshold": cfg.sell_threshold,
+                    "is_primary": cfg.is_primary,
+                }
+            )
+            per_threshold.append(stats)
+            aggregate["profiles"] += 1
+            aggregate["trades_total"] += stats["trades_total"]
+            aggregate["trades_closed"] += stats["trades_closed"]
+            aggregate["trades_open"] += stats["trades_open"]
+            aggregate["wins"] += stats["wins"]
+            aggregate["losses"] += stats["losses"]
+            aggregate["pnl_sum_pct"] += stats["pnl_sum_pct"]
+            aggregate["pnl_sum_pct_sim"] += stats.get("pnl_sum_pct_sim", stats["pnl_sum_pct"])
+            closed_count += stats["trades_closed"]
+            hold_weight += stats["avg_hold_minutes"] * stats["trades_closed"]
+        if closed_count:
+            aggregate["pnl_avg_pct"] = aggregate["pnl_sum_pct"] / closed_count
+            aggregate["pnl_avg_pct_sim"] = aggregate["pnl_sum_pct_sim"] / closed_count
+            aggregate["avg_hold_minutes"] = hold_weight / closed_count
+        return {"aggregate": aggregate, "per_threshold": per_threshold}
+
+    def markers_dataframe(self) -> pd.DataFrame:
+        frames: List[pd.DataFrame] = []
+        for tid in self.order:
+            tracker = self.trackers.get(tid)
+            if tracker is None:
+                continue
+            df = tracker.markers_dataframe()
+            if not df.empty:
+                frames.append(df)
+        if not frames:
+            return pd.DataFrame(
+                columns=[
+                    "trade_index",
+                    "profile_id",
+                    "profile_label",
+                    "marker_type",
+                    "timestamp",
+                    "price",
+                    "expected_roi",
+                    "confidence",
+                    "net_return",
+                ]
+            )
+        combined = pd.concat(frames, ignore_index=True)
+        combined.sort_values(["timestamp", "profile_id", "marker_type"], inplace=True)
+        combined.reset_index(drop=True, inplace=True)
+        return combined
+
+    def threshold_span(self) -> Tuple[float, float, float, float]:
+        buys = [cfg.buy_threshold for cfg in self.profiles()]
+        sells = [cfg.sell_threshold for cfg in self.profiles()]
+        if not buys or not sells:
+            return (0.0, 0.0, 0.0, 0.0)
+        return (min(buys), max(buys), min(sells), max(sells))
+
+    def count(self) -> int:
+        return len(self.order)
+
+    def dashboard_lines(self, limit: int = 10) -> List[str]:
+        records = self.summary()["per_threshold"]
+        if not records:
+            return []
+        sorted_records = sorted(records, key=lambda r: r.get("pnl_sum_pct", 0.0), reverse=True)
+        lines: List[str] = []
+        for idx, rec in enumerate(sorted_records[:limit], start=1):
+            marker = "*" if rec.get("is_primary") else "-"
+            label = rec.get("profile_label", rec.get("profile_id"))
+            pnl = rec.get("pnl_sum_pct", 0.0)
+            trades = rec.get("trades_closed", 0)
+            lines.append(
+                f"{idx:02d} {marker} {label}: buy≥{rec.get('buy_threshold', 0.0):.4f} | "
+                f"sell≥{rec.get('sell_threshold', 0.0):.4f} | "
+                f"closed {trades} | PnL {pnl:.3f}%"
+            )
+        return lines
+
+
+# --------------------------------------------------------------------------------------
+# Trading session
+# --------------------------------------------------------------------------------------
+
+
+class LiveTradingSession:
+    def __init__(self, args: argparse.Namespace) -> None:
+        self.args = args
+        self.device = ensure_device(args.device)
+        LOGGER.info("Using device %s", self.device)
+
+        self.private_key = getattr(args, "private_key", None)
+        self.live_mode_requires_testflight = bool(self.private_key)
+        self.allow_multi_profile_live = bool(getattr(args, "allow_multi_profile_live", False))
+        self.slippage_bps = float(getattr(args, "slippage_bps", 50.0))
+        self.stop_loss_percent = getattr(args, "stop_loss_percent", None)
+        self.skip_stoploss_confirm = bool(getattr(args, "manual_stoploss_confirm", False))
+        self.test_unloaded = bool(getattr(args, "test_unloaded", False))
+        self.dynamic_threshold_mode = bool(getattr(args, "dynamic_thresholds", False))
+        variant_count_arg = getattr(args, "threshold_variant_count", None)
+        variant_delta_arg = getattr(args, "threshold_variant_delta", None)
+        raw_variant_count = variant_count_arg if variant_count_arg is not None else DEFAULT_THRESHOLD_VARIANT_COUNT
+        raw_variant_delta = variant_delta_arg if variant_delta_arg is not None else DEFAULT_THRESHOLD_VARIANT_DELTA
+        self.threshold_variant_count = max(1, int(raw_variant_count))
+        self.threshold_variant_delta = max(0.0, float(raw_variant_delta))
+        self.threshold_pairs_source = getattr(args, "threshold_pairs", None)
+        if self.threshold_pairs_source:
+            LOGGER.info("Explicit threshold pairs provided; skipping startup testflight.")
+            self.skip_testflight = True
+        if self.threshold_pairs_source:
+            LOGGER.info("Threshold pair overrides detected; skipping startup testflight.")
+            self.skip_testflight = True
+        adaptive_window_arg = getattr(args, "adaptive_lookback", ADAPTIVE_DEFAULT_LOOKBACK)
+        self.adaptive_threshold_lookback = adaptive_window_arg
+        self.adaptive_enabled = bool(getattr(args, "adaptive_thresholds", False))
+        adaptive_window = adaptive_window_arg if adaptive_window_arg and adaptive_window_arg > 0 else ADAPTIVE_DEFAULT_LOOKBACK
+        self.adaptive_lookback = max(int(adaptive_window), 1)
+        refresh_arg = getattr(args, "adaptive_refresh", ADAPTIVE_DEFAULT_REFRESH)
+        self.adaptive_refresh = max(int(refresh_arg or ADAPTIVE_DEFAULT_REFRESH), 1)
+        min_trades_arg = getattr(args, "adaptive_min_trades", ADAPTIVE_MIN_TRADES)
+        self.adaptive_min_trades = max(int(min_trades_arg or ADAPTIVE_MIN_TRADES), 1)
+        self.catchup_mode = bool(getattr(args, "catchup", False))
+        self.jupiter_url = getattr(args, "jupiter_url", "https://quote-api.jup.ag/v6")
+        self.trade_size_sol = float(getattr(args, "trade_size_sol", 1.0))
+        raw_profile_sizes = getattr(args, "profile_sizes_sol", None)
+        self.profile_trade_sizes = self._parse_profile_sizes(raw_profile_sizes)
+        self.dual_profile_live = bool(self.private_key) and len(self.profile_trade_sizes) >= 2
+        self.single_profile_live = bool(self.private_key) and not (
+            self.allow_multi_profile_live or self.dual_profile_live
+        )
+        if self.single_profile_live:
+            if self.threshold_variant_count != 1:
+                LOGGER.info(
+                    "Live trading mode detected; restricting threshold variants to a single profile for safety."
+                )
+            self.threshold_variant_count = 1
+            self.threshold_variant_delta = 0.0
+            if self.threshold_pairs_source:
+                LOGGER.warning(
+                    "Live trading mode ignores extra threshold pairs; only the first entry will be used for execution."
+                )
+        self.dynamic_last_row_id: Optional[int] = None
+        self.dynamic_last_refresh: Optional[datetime] = None
+        self.dynamic_eval_data: Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]] = None
+        self.real_mode_threshold_note: Optional[str] = None
+        self.real_mode_threshold_table: List[str] = []
+        self.random_perturb = float(getattr(args, "random_perturb", 0.15))
+        self.swap_retry_seconds = max(float(getattr(args, "swap_retry_seconds", 300.0)), 0.0)
+        self.adaptive_status_lines: List[str] = []
+        self._adaptive_records: deque[Dict[str, Any]] = deque(
+            maxlen=max(self.adaptive_lookback * 2, self.adaptive_lookback + 1)
+        )
+        self._adaptive_total_samples = 0
+        self._adaptive_last_refresh_samples = 0
+        self.startup_guard_timestamp: Optional[datetime] = None
+        self._startup_guard_notice = False
+        self._startup_guard_active = True
+
+        self.est_zone = self._resolve_est_zone()
+        self.session_root, self.active_day_root = self._prepare_log_directories(getattr(args, "log_root", None))
+        self.current_est_day = self._day_token(datetime.now(timezone.utc))
+        LOGGER.info("Session logs → %s", self.session_root)
+
+        self.offline_source: Optional[pd.DataFrame] = None
+        self.prefer_offline = False
+        self.skip_testflight = bool(getattr(args, "skip_testflight", False))
+        multi_pass_requested = bool(getattr(args, "multi_pass", False))
+        # If multi-pass is requested, do not run startup TestFlight
+        if multi_pass_requested:
+            LOGGER.info("Multi-pass enabled; skipping startup testflight.")
+            self.skip_testflight = True
+        self.manual_threshold_override = args.buy_threshold is not None or args.sell_threshold is not None
+        if self.manual_threshold_override:
+            if not self.skip_testflight:
+                LOGGER.info("Manual thresholds provided; skipping startup testflight.")
+            self.skip_testflight = True
+        if getattr(args, "offline_candles", None):
+            try:
+                self.offline_source = load_offline_candles(Path(args.offline_candles))
+            except Exception as exc:  # noqa: BLE001
+                raise RuntimeError(f"Failed to load offline candles from {args.offline_candles}: {exc}") from exc
+            self.offline_source = self.offline_source.copy()
+            self.offline_source["open_time"] = pd.to_datetime(self.offline_source["open_time"], utc=True)
+            if "timestamp" in self.offline_source.columns:
+                self.offline_source["timestamp"] = pd.to_datetime(self.offline_source["timestamp"], utc=True)
+            else:
+                self.offline_source["timestamp"] = self.offline_source["open_time"]
+            LOGGER.info(
+                "Loaded %s offline candles from %s.",
+                len(self.offline_source),
+                args.offline_candles,
+            )
+            self.prefer_offline = True
+            if not self.skip_testflight and not self.live_mode_requires_testflight:
+                LOGGER.info("Offline candles supplied; skipping startup testflight.")
+                self.skip_testflight = True
+            self._patch_feature_builder_history()
+        if self.live_mode_requires_testflight and self.skip_testflight and not self.manual_threshold_override:
+            LOGGER.warning(
+                "Live trading mode enforces startup testflight; overriding skip/test overrides."
+            )
+            self.skip_testflight = False
+
+        self.buy_bundle: Bundle = load_bundle_fp32("buy")
+        self.sell_bundle: Bundle = load_bundle_fp32("sell")
+        self.context_len = int(self.buy_bundle.X.shape[1])
+        self.feature_dim = int(self.buy_bundle.X.shape[-1])
+
+        LOGGER.info("Context length: %s | Feature dim: %s", self.context_len, self.feature_dim)
+
+        self.buy_model = build_model(self.buy_bundle, self.device)
+        self.sell_model = build_model(self.sell_bundle, self.device)
+
+        buy_thresh, sell_thresh = resolve_thresholds(
+            args.buy_threshold,
+            args.sell_threshold,
+            args.thresholds_path,
+        )
+        LOGGER.info(
+            "Thresholds → buy>=%.4f | sell>=%.4f",
+            buy_thresh,
+            sell_thresh,
+        )
+
+        initial_configs = self._build_initial_threshold_configs(buy_thresh, sell_thresh)
+        self.thresholds = ThresholdManager(max_hold_minutes=args.max_hold_minutes)
+        self.thresholds.bootstrap(initial_configs)
+        self.current_threshold_configs = initial_configs
+        self.latest_threshold_lines = self._render_threshold_lines()
+        primary_cfg = self.thresholds.primary()
+        self.buy_threshold = primary_cfg.buy_threshold if primary_cfg else buy_thresh
+        self.sell_threshold = primary_cfg.sell_threshold if primary_cfg else sell_thresh
+        LOGGER.info(
+            "Threshold profiles initialised (%s variants) → primary buy>=%.4f | sell>=%.4f",
+            self.thresholds.count(),
+            self.buy_threshold,
+            self.sell_threshold,
+        )
+        if self.dynamic_threshold_mode:
+            self.dynamic_eval_data = self._prepare_dynamic_eval_data()
+        self.batch_size = int(getattr(args, "batch_size", 256))
+        self.post_close_buffer = max(float(getattr(args, "post_close_buffer", 60.0)), 0.0)
+        self.post_close_poll = max(float(getattr(args, "post_close_poll", 1.0)), 0.1)
+        history_multiplier = args.history_multiplier or DEFAULT_HISTORY_MULTIPLIER
+        self.history_length = max(self.context_len * history_multiplier, self.context_len + 60)
+        if args.min_candles and args.min_candles > self.history_length:
+            self.history_length = args.min_candles
+        self.padding = max(self.context_len, 60)
+        self.next_boundary: Optional[datetime] = None
+        self.next_poll_ready: Optional[datetime] = None
+        self._validate_configuration()
+        self.execution_manager = ExecutionManager(
+            session=self,
+            stop_loss_percent=self.stop_loss_percent,
+            trade_size_sol=float(getattr(args, "trade_size_sol", 1.0)),
+            slippage_bps=self.slippage_bps,
+            private_key=self.private_key,
+            jupiter_url=self.jupiter_url,
+            rpc_url=getattr(args, "solana_rpc", "https://api.mainnet-beta.solana.com"),
+            swap_retry_seconds=self.swap_retry_seconds,
+        )
+        self.execution_manager.initialise()
+        if self.execution_manager.real_trading_enabled and self._startup_guard_active:
+            LOGGER.info(
+                "Live trading enabled; disabling startup guard so the latest closed candle can be traded immediately."
+            )
+            self._startup_guard_active = False
+            self.startup_guard_timestamp = None
+        if self.execution_manager.real_trading_enabled:
+            if self.manual_threshold_override:
+                LOGGER.info(
+                    "Manual thresholds honoured for live trading → buy≥%.4f | sell≥%.4f",
+                    self.buy_threshold,
+                    self.sell_threshold,
+                )
+            elif self.skip_testflight:
+                self._configure_real_trading_thresholds()
+            else:
+                LOGGER.info("Live trading thresholds will be sourced from startup testflight.")
+        if self.private_key and self.stop_loss_percent is None:
+            if not self.skip_stoploss_confirm and sys.stdin.isatty():
+                try:
+                    response = input("Enter stop-loss percent for live trading (e.g., 20 for 20%): ").strip()
+                    self.stop_loss_percent = float(response)
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError("Unable to parse stop-loss percent; supply --stop-loss-percent.") from exc
+                self.execution_manager.stop_loss_percent = self.stop_loss_percent
+            else:
+                raise ValueError(
+                    "Live trading requires --stop-loss-percent to be specified when running in non-interactive mode."
+                )
+        else:
+            self.execution_manager.stop_loss_percent = self.stop_loss_percent
+
+        self.last_timestamp: Optional[datetime] = None
+        self.stop_requested = False
+        self.idle_cycles = 0
+        self.last_display_info: Dict[str, Any] = {}
+        self.last_spacing_status: str = colour("no samples", YELLOW)
+        self.last_snapshot: Optional[SignalSnapshot] = None
+        self.testflight_lines: List[str] = []
+        self.testflight_report: Optional[Dict[str, Any]] = None
+        self.multi_pass = bool(getattr(args, "multi_pass", False))
+        self.server_port = int(getattr(args, "server_port", 8765))
+        self.target_util = float(getattr(args, "target_utilization", 0.8))
+        self.max_passes = int(getattr(args, "max_passes", 9))
+        self.concurrency_override = getattr(args, "concurrency", None)
+        self._experiments_state: Dict[str, Any] = {
+            "status": "idle",
+            "updated": datetime.now(timezone.utc).isoformat(),
+            "device": str(self.device),
+            "best": None,
+            "experiments": [],
+        }
+        self._experiments_lock = threading.Lock()
+        self._server_thread: Optional[threading.Thread] = None
+        self.latest_experiments_lines: List[str] = []
+        self.latest_price_window: Optional[pd.DataFrame] = None
+        self.latest_feature_window: Optional[pd.DataFrame] = None
+        if not self.real_mode_threshold_table:
+            self.latest_threshold_lines = self._render_threshold_lines()
+        self._threshold_prediction_cache: Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]] = None
+        self._threshold_prediction_cache_ts: float = 0.0
+
+    def request_stop(self) -> None:
+        self.stop_requested = True
+
+    def emergency_liquidate(self, reserve_usd: float = 1.0) -> None:
+        try:
+            self.execution_manager.emergency_liquidate(
+                reserve_usd=reserve_usd,
+                price_hint=self.last_snapshot.close_price if self.last_snapshot else None,
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.exception("Emergency liquidation encountered an error: %s", exc)
+
+    def _resolve_est_zone(self) -> timezone:
+        if ZoneInfo is not None:
+            try:
+                return ZoneInfo("America/New_York")
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("ZoneInfo failed for America/New_York: %s", exc)
+        # Fallback to fixed offset (EST without DST adjustment)
+        return timezone(timedelta(hours=-5))
+
+    def _prepare_log_directories(self, override: Optional[Path]) -> Tuple[Path, Path]:
+        base_dir = (Path(override) if override else Path(__file__).resolve().parent).expanduser().resolve()
+        base_dir.mkdir(parents=True, exist_ok=True)
+
+        session_stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        candidate = base_dir / f"trading_logs_{session_stamp}"
+        suffix = 1
+        while candidate.exists():
+            candidate = base_dir / f"trading_logs_{session_stamp}_{suffix:02d}"
+            suffix += 1
+        candidate.mkdir(parents=True, exist_ok=False)
+
+        day_root = self._ensure_day_directory(datetime.now(timezone.utc), candidate)
+        return candidate, day_root
+
+    def _ensure_day_directory(self, ts: datetime, root: Optional[Path] = None) -> Path:
+        target_root = root if root is not None else self.session_root
+        est_ts = ts.astimezone(self.est_zone) if hasattr(self, "est_zone") and self.est_zone else ts
+        folder_name = f"{est_ts:%Y-%m-%d}_EST"
+        path = target_root / folder_name
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def _day_token(self, ts: datetime) -> str:
+        est_ts = ts.astimezone(self.est_zone) if self.est_zone else ts
+        return est_ts.strftime("%Y-%m-%d")
+
+    def _maybe_roll_day_directory(self, ts: datetime) -> None:
+        day_token = self._day_token(ts)
+        if day_token != self.current_est_day:
+            self.active_day_root = self._ensure_day_directory(ts)
+            self.current_est_day = day_token
+
+    def _validate_configuration(self) -> None:
+        if self.threshold_variant_count < 1:
+            raise ValueError("--threshold-variant-count must be ≥ 1.")
+        if self.threshold_variant_delta < 0:
+            raise ValueError("--threshold-variant-delta must be non-negative.")
+        if self.stop_loss_percent is not None and self.stop_loss_percent <= 0:
+            raise ValueError("--stop-loss-percent must be greater than zero when provided.")
+        if self.post_close_poll <= 0:
+            raise ValueError("--post-close-poll must be positive.")
+
+    def _build_initial_threshold_configs(self, base_buy: float, base_sell: float) -> List[ThresholdConfig]:
+        pairs: List[Tuple[float, float]] = []
+        offsets: List[float] = []
+        if self.threshold_pairs_source:
+            pairs = self._parse_threshold_pairs_source(self.threshold_pairs_source)
+            offsets = [0.0 for _ in pairs]
+        if not pairs:
+            pairs, offsets = self._generate_variant_pairs(base_buy, base_sell)
+        limit_override: Optional[int] = None
+        if self.single_profile_live and pairs:
+            limit_override = 1
+        elif self.dual_profile_live and self.profile_trade_sizes:
+            limit_override = min(len(self.profile_trade_sizes), len(pairs))
+        if limit_override is not None and limit_override >= 0:
+            pairs = pairs[:limit_override]
+            if offsets:
+                offsets = offsets[:limit_override]
+            else:
+                offsets = [0.0 for _ in range(len(pairs))]
+        configs: List[ThresholdConfig] = []
+        for idx, (buy, sell) in enumerate(pairs):
+            identifier = f"T{idx+1:02d}"
+            offset = offsets[idx] if idx < len(offsets) else 0.0
+            label_core = "baseline" if abs(offset) < 1e-9 else f"Δ{offset:+.2f}"
+            label = f"{identifier} {label_core}"
+            trade_size = self.profile_trade_sizes[idx] if idx < len(self.profile_trade_sizes) else None
+            configs.append(
+                ThresholdConfig(
+                    identifier=identifier,
+                    buy_threshold=self._clamp_threshold(buy),
+                    sell_threshold=self._clamp_threshold(sell),
+                    label=label,
+                    offset=offset,
+                    is_primary=(idx == 0),
+                    trade_size_sol=trade_size,
+                    slippage_bps=self.slippage_bps,
+                )
+            )
+        return configs
+
+    def _reseed_thresholds(self, base_buy: float, base_sell: float) -> None:
+        configs = self._build_initial_threshold_configs(base_buy, base_sell)
+        self.current_threshold_configs = configs
+        self.thresholds.set_thresholds(configs)
+        self.latest_threshold_lines = self._render_threshold_lines()
+        primary_cfg = self.thresholds.primary()
+        if primary_cfg:
+            self.buy_threshold = primary_cfg.buy_threshold
+            self.sell_threshold = primary_cfg.sell_threshold
+        if self.test_unloaded:
+            LOGGER.debug("Reloading models after threshold reseed (--test-unloaded enabled).")
+            self._reload_models()
+
+    def _reload_models(self) -> None:
+        try:
+            del self.buy_model
+            del self.sell_model
+        except AttributeError:
+            pass
+        try:
+            if isinstance(self.device, torch.device) and self.device.type == "cuda":
+                torch.cuda.empty_cache()
+        except Exception:
+            pass
+        self.buy_model = build_model(self.buy_bundle, self.device)
+        self.sell_model = build_model(self.sell_bundle, self.device)
+
+    def _render_threshold_lines(self) -> List[str]:
+        try:
+            renderer = getattr(self.thresholds, "dashboard_lines")
+        except AttributeError:
+            renderer = None
+        if callable(renderer):
+            try:
+                return list(renderer())  # type: ignore[misc,call-arg]
+            except TypeError:
+                try:
+                    return list(renderer(self.thresholds))  # type: ignore[arg-type]
+                except Exception:
+                    pass
+        summary_bundle = self.thresholds.summary()
+        records = summary_bundle.get("per_threshold", [])
+        if not records:
+            return []
+        lines: List[str] = []
+        for idx, rec in enumerate(sorted(records, key=lambda r: r.get("pnl_sum_pct", 0.0), reverse=True)[:10], start=1):
+            marker = "*" if rec.get("is_primary") else "-"
+            label = rec.get("profile_label", rec.get("profile_id"))
+            pnl = rec.get("pnl_sum_pct", 0.0)
+            trades = rec.get("trades_closed", 0)
+            lines.append(
+                f"{idx:02d} {marker} {label}: buy≥{rec.get('buy_threshold', 0.0):.4f} | "
+                f"sell≥{rec.get('sell_threshold', 0.0):.4f} | "
+                f"closed {trades} | PnL {pnl:.3f}%"
+            )
+        return lines
+
+    def _prepare_dynamic_eval_data(self) -> Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]]:
+        return self._get_threshold_prediction_cache(refresh=True)
+
+    def _subset_predictions(self, preds: EvalPredictions, row_ids: Iterable[int]) -> EvalPredictions:
+        indices: List[int] = []
+        for rid in row_ids:
+            idx = preds.row_lookup.get(int(rid))
+            if idx is not None:
+                indices.append(idx)
+        if not indices:
+            return preds
+        idx_array = np.array(indices, dtype=np.int64)
+        metadata = preds.metadata.iloc[idx_array].reset_index(drop=True)
+        expected_roi = preds.expected_roi[idx_array]
+        confidence = preds.confidence[idx_array]
+        extras = {key: value[idx_array] for key, value in preds.extras.items()}
+        row_ids_np = metadata["base_row_id"].to_numpy(dtype=np.int64, copy=True) if "base_row_id" in metadata.columns else np.array([], dtype=np.int64)
+        row_lookup = {int(rid): pos for pos, rid in enumerate(row_ids_np)}
+        return EvalPredictions(
+            metadata=metadata,
+            expected_roi=expected_roi,
+            confidence=confidence,
+            bundle=preds.bundle,
+            extras=extras,
+            row_lookup=row_lookup,
+            row_ids=row_ids_np,
+        )
+
+    def _maybe_refresh_dynamic_thresholds(self, snapshot: SignalSnapshot) -> None:
+        if not self.dynamic_threshold_mode:
+            return
+        cache = self._get_threshold_prediction_cache(refresh=True)
+        if cache is None:
+            return
+        self.dynamic_eval_data = cache
+        base_row_id = snapshot.metadata.get("base_row_id")
+        if base_row_id is not None and base_row_id == self.dynamic_last_row_id:
+            return
+        buy_preds, sell_preds, combined = cache
+        data_frame = combined
+        buy_local = buy_preds
+        sell_local = sell_preds
+        if self.adaptive_threshold_lookback:
+            data_frame = combined.tail(int(self.adaptive_threshold_lookback)).copy()
+            if data_frame.empty:
+                return
+            row_ids = data_frame.get("base_row_id")
+            if row_ids is not None:
+                row_vals = row_ids.to_numpy(dtype=np.int64, copy=False)
+                buy_local = self._subset_predictions(buy_preds, row_vals)
+                sell_local = self._subset_predictions(sell_preds, row_vals)
+        try:
+            best_record, _ = eval_grid_search(buy_local, sell_local, data_frame)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Dynamic threshold grid search failed: %s", exc)
+            return
+        new_buy = best_record.get("buy_threshold")
+        new_sell = best_record.get("sell_threshold")
+        if new_buy is None or new_sell is None:
+            return
+        if math.isclose(float(new_buy), self.buy_threshold, rel_tol=1e-4, abs_tol=1e-4) and math.isclose(
+            float(new_sell), self.sell_threshold, rel_tol=1e-4, abs_tol=1e-4
+        ):
+            self.dynamic_last_row_id = base_row_id
+            return
+        self._reseed_thresholds(float(new_buy), float(new_sell))
+        self.latest_threshold_lines = self._render_threshold_lines()
+        self.dynamic_last_refresh = datetime.now(timezone.utc)
+        self.dynamic_last_row_id = base_row_id
+        LOGGER.info(
+            "Dynamic thresholds refreshed → buy>=%.4f | sell>=%.4f (profiles=%s)",
+            self.buy_threshold,
+            self.sell_threshold,
+            self.thresholds.count(),
+        )
+
+    def _record_adaptive_sample(self, snapshot: SignalSnapshot) -> None:
+        if not self.adaptive_enabled:
+            return
+        meta = snapshot.metadata or {}
+        base_row_id = int(meta.get("base_row_id", self._adaptive_total_samples))
+        record = {
+            "timestamp": pd.to_datetime(snapshot.timestamp, utc=True),
+            "entry_price": float(snapshot.close_price),
+            "entry_price_source": "entry_price",
+            "exit_price": float(snapshot.close_price),
+            "exit_price_source": "sell_entry_price",
+            "buy_expected_roi": float(snapshot.buy_expected_roi),
+            "sell_expected_roi": float(snapshot.sell_expected_roi),
+            "buy_confidence": float(snapshot.buy_confidence),
+            "sell_confidence": float(snapshot.sell_confidence),
+            "base_row_id": base_row_id,
+            "exit_base_row_id": base_row_id,
+            "mint": meta.get("mint", "SOL-USD"),
+        }
+        self._adaptive_records.append(record)
+        self._adaptive_total_samples += 1
+
+    def _maybe_refresh_adaptive_thresholds(self) -> None:
+        if not self.adaptive_enabled:
+            return
+        if len(self._adaptive_records) < self.adaptive_lookback:
+            remaining = self.adaptive_lookback - len(self._adaptive_records)
+            self.adaptive_status_lines = [
+                f"[yellow]Adaptive warm-up[/] need {remaining} more candles (lookback {self.adaptive_lookback})."
+            ]
+            return
+        if (self._adaptive_total_samples - self._adaptive_last_refresh_samples) < self.adaptive_refresh:
+            return
+        window_records = list(self._adaptive_records)[-self.adaptive_lookback :]
+        df = pd.DataFrame(window_records)
+        if df.empty:
+            return
+        df.sort_values("timestamp", inplace=True)
+        df.reset_index(drop=True, inplace=True)
+        best = self._select_adaptive_thresholds(df)
+        self._adaptive_last_refresh_samples = self._adaptive_total_samples
+        if best is None:
+            self.adaptive_status_lines = [
+                "[yellow]Adaptive[/] insufficient trades in window; retaining current thresholds."
+            ]
+            return
+
+        best_buy = best["buy"]
+        best_sell = best["sell"]
+        stats = best["stats"]
+        changed = (
+            abs(best_buy - self.buy_threshold) > ADAPTIVE_APPLY_TOLERANCE
+            or abs(best_sell - self.sell_threshold) > ADAPTIVE_APPLY_TOLERANCE
+        )
+        if changed:
+            prev_buy, prev_sell = self.buy_threshold, self.sell_threshold
+            self._reseed_thresholds(float(best_buy), float(best_sell))
+            self.latest_threshold_lines = self._render_threshold_lines()
+            LOGGER.info(
+                "Adaptive thresholds updated %.4f→%.4f (buy) %.4f→%.4f (sell) | mean %.3f%% | win %.1f%% | trades %d",
+                prev_buy,
+                self.buy_threshold,
+                prev_sell,
+                self.sell_threshold,
+                stats["mean_roi"],
+                stats["win_rate"] * 100.0,
+                stats["trades"],
+            )
+
+        start_ts = pd.to_datetime(df["timestamp"].iloc[0], utc=True)
+        end_ts = pd.to_datetime(df["timestamp"].iloc[-1], utc=True)
+        window_line = (
+            f"Window {self.adaptive_lookback} bars ({start_ts:%Y-%m-%d %H:%M} → {end_ts:%Y-%m-%d %H:%M})"
+        )
+        summary_line = (
+            f"[cyan]Adaptive[/] buy≥{best_buy:.4f} | sell≥{best_sell:.4f} | mean {stats['mean_roi']:.3f}% | "
+            f"win {stats['win_rate'] * 100.0:.1f}% | trades {stats['trades']}"
+        )
+        dd_line = (
+            f"PF {stats['profit_factor']:.2f} | max DD {stats['max_drawdown']:.2f}% | score {stats['score']:.3f}"
+        )
+        self.adaptive_status_lines = [window_line, summary_line, dd_line]
+
+    def _select_adaptive_thresholds(self, df: pd.DataFrame) -> Optional[Dict[str, Any]]:
+        center_buy = float(self.buy_threshold)
+        center_sell = float(self.sell_threshold)
+        buy_candidates = sorted({self._clamp_threshold(center_buy + delta) for delta in ADAPTIVE_BUY_OFFSETS})
+        sell_candidates = sorted({self._clamp_threshold(center_sell + delta) for delta in ADAPTIVE_SELL_OFFSETS})
+        best: Optional[Dict[str, Any]] = None
+        best_score = -float("inf")
+        for buy_thr in buy_candidates:
+            for sell_thr in sell_candidates:
+                trades, _ = eval_simulate_trades(df, float(buy_thr), float(sell_thr))
+                stats = self._adaptive_trade_stats(trades)
+                if stats["trades"] < self.adaptive_min_trades:
+                    continue
+                score = stats["mean_roi"] - ADAPTIVE_DRAWDOWN_PENALTY * max(0.0, -stats["max_drawdown"])
+                stats["score"] = score
+                if score > best_score:
+                    best_score = score
+                    best = {"buy": float(buy_thr), "sell": float(sell_thr), "stats": stats}
+        return best
+
+    def _adaptive_trade_stats(self, trades: pd.DataFrame) -> Dict[str, float]:
+        if trades.empty or "net_return" not in trades:
+            return {"trades": 0, "mean_roi": 0.0, "win_rate": 0.0, "profit_factor": 0.0, "max_drawdown": 0.0, "score": 0.0}
+
+        net = trades["net_return"].to_numpy(dtype=np.float64)
+        wins = float((net > 0).sum())
+        losses = float((net <= 0).sum())
+        pos_sum = float(net[net > 0].sum()) if wins else 0.0
+        neg_sum = float(-net[net <= 0].sum()) if losses else 0.0
+        profit_factor = pos_sum / neg_sum if neg_sum > 0 else float("inf")
+        mean_roi = float(net.mean())
+        win_rate = float(wins / len(net)) if len(net) else 0.0
+        equity = np.cumprod(1.0 + net / 100.0)
+        peak = np.maximum.accumulate(equity)
+        if peak.size == 0:
+            max_dd = 0.0
+        else:
+            drawdowns = (equity / peak) - 1.0
+            max_dd = float(drawdowns.min() * 100.0)
+        return {
+            "trades": int(len(net)),
+            "mean_roi": mean_roi,
+            "win_rate": win_rate,
+            "profit_factor": profit_factor,
+            "max_drawdown": max_dd,
+            "score": 0.0,
+        }
+
+    def _clamp_threshold(self, value: float) -> float:
+        return float(min(1.0, max(0.0, value)))
+
+    def _generate_variant_pairs(self, base_buy: float, base_sell: float) -> Tuple[List[Tuple[float, float]], List[float]]:
+        count = max(1, self.threshold_variant_count)
+        delta = float(self.threshold_variant_delta)
+        offsets = self._variant_offsets(count)
+        pairs: List[Tuple[float, float]] = []
+        for offset in offsets:
+            factor = 1.0 + offset * delta
+            buy = self._clamp_threshold(base_buy * factor)
+            sell = self._clamp_threshold(base_sell * factor)
+            pairs.append((buy, sell))
+        return pairs, offsets
+
+    def _variant_offsets(self, count: int) -> List[float]:
+        offsets: List[float] = [0.0]
+        step = 1
+        while len(offsets) < count:
+            offsets.append(float(step))
+            if len(offsets) < count:
+                offsets.append(float(-step))
+            step += 1
+        return offsets[:count]
+
+    def _prepare_recent_live_predictions(
+        self,
+        candle_target: int,
+        *,
+        force_coinbase: bool = False,
+    ) -> Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame, str]]:
+        target = max(int(candle_target), 1)
+        hist_padding = max(fb_buy.NEW_HISTORY_CANDLES, fb_sell.NEW_HISTORY_CANDLES) + 5
+        prefer_offline = self.prefer_offline and not force_coinbase
+        try:
+            raw = download_recent_candles(
+                product=self.args.product,
+                granularity=self.args.granularity,
+                min_count=target + hist_padding,
+                padding=self.padding,
+                offline_source=self.offline_source,
+                prefer_offline=prefer_offline,
+                logger=LOGGER,
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Unable to fetch recent candles for live evaluation: %s", exc)
+            return None
+        if raw.empty:
+            LOGGER.warning("Recent candle request returned no rows.")
+            return None
+        try:
+            buy_prepared, sell_prepared = normalise_candles(raw)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Failed to normalise recent candles: %s", exc)
+            return None
+        if len(buy_prepared) > 1:
+            buy_prepared = buy_prepared.iloc[:-1].reset_index(drop=True)
+            sell_prepared = sell_prepared.iloc[:-1].reset_index(drop=True)
+        buy_prepared["timestamp"] = pd.to_datetime(buy_prepared["timestamp"], utc=True)
+        sell_prepared["timestamp"] = pd.to_datetime(sell_prepared["timestamp"], utc=True)
+        buy_prepared.sort_values("timestamp", inplace=True)
+        sell_prepared.sort_values("timestamp", inplace=True)
+
+        buy_bundle = self._build_bundle_from_candles(buy_prepared, fb_buy, self.buy_bundle.setup_info)
+        sell_bundle = self._build_bundle_from_candles(sell_prepared, fb_sell, self.sell_bundle.setup_info)
+        if buy_bundle is None or sell_bundle is None:
+            LOGGER.warning("Insufficient history to build live bundles (%s candles).", len(prepared))
+            return None
+        buy_bundle = self._tail_bundle(buy_bundle, target)
+        sell_bundle = self._tail_bundle(sell_bundle, target)
+        if len(buy_bundle.X) == 0 or len(sell_bundle.X) == 0:
+            LOGGER.warning("Bundles empty after trimming to %s candles.", target)
+            return None
+
+        preds_buy = self._predictions_from_bundle("buy", buy_bundle, self.buy_model)
+        preds_sell = self._predictions_from_bundle("sell", sell_bundle, self.sell_model)
+        preds_buy, preds_sell = eval_align_buy_sell(preds_buy, preds_sell)
+        combined = eval_prepare_prediction_frame(preds_buy, preds_sell)
+        if len(combined) > target:
+            keep = combined.tail(target).reset_index(drop=True)
+            row_ids = keep["base_row_id"].astype(np.int64).to_list() if "base_row_id" in keep.columns else []
+            preds_buy = self._slice_predictions(preds_buy, row_ids)
+            preds_sell = self._slice_predictions(preds_sell, row_ids)
+            combined = keep
+        source = "coinbase"
+        if prefer_offline and self.offline_source is not None:
+            source = "offline"
+        return preds_buy, preds_sell, combined, source
+
+    def _describe_prediction_window(self, preds: EvalPredictions) -> str:
+        if preds.metadata is None or preds.metadata.empty:
+            return "no window"
+        ts_series = preds.metadata.get("timestamp")
+        if ts_series is None:
+            return f"last {len(preds.metadata)} candles"
+        parsed = pd.to_datetime(ts_series, utc=True, errors="coerce").dropna()
+        if parsed.empty:
+            return f"last {len(preds.metadata)} candles"
+        return f"{parsed.iloc[0]:%Y-%m-%d %H:%M}→{parsed.iloc[-1]:%Y-%m-%d %H:%M}"
+
+    def _record_live_threshold_summary(
+        self,
+        *,
+        best_record: Dict[str, Any],
+        preds: EvalPredictions,
+        source: str,
+    ) -> None:
+        if not self.execution_manager.real_trading_enabled:
+            return
+        if not best_record:
+            return
+        trades = int(best_record.get("trades") or best_record.get("trades_total") or 0)
+        pnl_val = (
+            best_record.get("total_roi")
+            if "total_roi" in best_record
+            else best_record.get("pnl", 0.0)
+        )
+        pnl = float(pnl_val or 0.0)
+        window_desc = self._describe_prediction_window(preds)
+        self.real_mode_threshold_note = (
+            f"Live thresholds ({source}) from {window_desc} → trades {trades} | PnL {pnl:.3f}%"
+        )
+        self.real_mode_threshold_table = [
+            f"[red]★[/] buy≥{self.buy_threshold:.4f} | sell≥{self.sell_threshold:.4f} | "
+            f"trades {trades} | PnL {pnl:.3f}%"
+        ]
+        self.latest_threshold_lines = self.real_mode_threshold_table or self._render_threshold_lines()
+
+    def _configure_real_trading_thresholds(self) -> None:
+        if self.real_mode_threshold_note is not None:
+            return
+        if not self.execution_manager.real_trading_enabled:
+            return
+        eval_candles = max(300, self.context_len + 120)
+        LOGGER.info(
+            "Real trading mode: locking thresholds via fresh %s-candle Coinbase backtest.",
+            eval_candles,
+        )
+        recent = self._prepare_recent_live_predictions(eval_candles, force_coinbase=True)
+        if recent is None:
+            LOGGER.warning("Unable to prepare recent predictions for live threshold lock.")
+            return
+        preds_buy, preds_sell, combined, source = recent
+        if combined.empty:
+            LOGGER.warning("Aligned prediction frame empty; cannot lock live thresholds.")
+            return
+
+        candidates = self._build_threshold_candidates(max(5, self.threshold_variant_count))
+        scored = self._score_threshold_candidates(preds_buy, preds_sell, candidates)
+        if not scored:
+            LOGGER.warning("Live threshold evaluation produced no scored candidates.")
+            return
+
+        best = scored[0]
+        cfg = ThresholdConfig(
+            identifier="LIVE",
+            buy_threshold=self._clamp_threshold(best["buy"]),
+            sell_threshold=self._clamp_threshold(best["sell"]),
+            label="live-lock",
+            offset=0.0,
+            is_primary=True,
+        )
+        self.thresholds.set_thresholds([cfg])
+        self.current_threshold_configs = [cfg]
+        self.buy_threshold = cfg.buy_threshold
+        self.sell_threshold = cfg.sell_threshold
+        window_desc = self._describe_prediction_window(preds_buy)
+        self.real_mode_threshold_note = (
+            f"Live thresholds ({source}) from {window_desc} → trades {best['trades']} | "
+            f"PnL {best['pnl']:.3f}% | wins {best['wins']}/{best['trades']}"
+        )
+        lines: List[str] = []
+        for idx, rec in enumerate(scored[:10], start=1):
+            leader = "[red]★[/]" if idx == 1 else "[grey]#[/]"
+            lines.append(
+                f"{leader} buy≥{rec['buy']:.4f} | sell≥{rec['sell']:.4f} | "
+                f"trades {rec['trades']} | PnL {rec['pnl']:.3f}%"
+            )
+        self.real_mode_threshold_table = lines
+        self.latest_threshold_lines = lines
+        LOGGER.info(
+            "Live trading thresholds locked → buy>=%.4f | sell>=%.4f (PnL %.3f%% across %s trades).",
+            self.buy_threshold,
+            self.sell_threshold,
+            best["pnl"],
+            best["trades"],
+        )
+
+    def _score_threshold_candidates(
+        self,
+        preds_buy: EvalPredictions,
+        preds_sell: EvalPredictions,
+        pairs: Iterable[Tuple[float, float]],
+    ) -> List[Dict[str, Any]]:
+        results: List[Dict[str, Any]] = []
+        for buy_thr, sell_thr in pairs:
+            trades_df = self._assemble_trade_dataframe(
+                preds_buy,
+                preds_sell,
+                buy_threshold=buy_thr,
+                sell_threshold=sell_thr,
+            )
+            if trades_df.empty:
+                pnl = 0.0
+                trades = 0
+                wins = 0
+                losses = 0
+            else:
+                pnl = float(trades_df["net_return"].fillna(0.0).sum())
+                trades = int(len(trades_df))
+                wins = int((trades_df["net_return"] > 0).sum())
+                losses = trades - wins
+            results.append(
+                {
+                    "buy": float(buy_thr),
+                    "sell": float(sell_thr),
+                    "pnl": pnl,
+                    "trades": trades,
+                    "wins": wins,
+                    "losses": losses,
+                }
+            )
+        results.sort(key=lambda entry: (entry["pnl"], entry["trades"]), reverse=True)
+        return results
+
+    def _parse_threshold_pairs_source(self, source: str) -> List[Tuple[float, float]]:
+        try:
+            path_candidate = Path(source)
+        except TypeError:
+            path_candidate = None
+        if path_candidate and path_candidate.exists():
+            suffix = path_candidate.suffix.lower()
+            try:
+                if suffix in {".json", ".js"}:
+                    with path_candidate.open("r", encoding="utf-8") as handle:
+                        data = json.load(handle)
+                    return self._normalise_threshold_records(data)
+                if suffix in {".csv", ".txt"}:
+                    df = pd.read_csv(path_candidate)
+                    cols = {col.lower(): col for col in df.columns}
+                    required = {"buy", "sell"}
+                    if not required.issubset(cols):
+                        raise ValueError(f"CSV file {source} must include buy/sell columns.")
+                    buy_col = cols["buy"]
+                    sell_col = cols["sell"]
+                    return [
+                        (float(row[buy_col]), float(row[sell_col]))
+                        for _, row in df.iterrows()
+                        if pd.notna(row[buy_col]) and pd.notna(row[sell_col])
+                    ]
+                # Fallback: treat as plain text inline format
+                with path_candidate.open("r", encoding="utf-8") as handle:
+                    content = handle.read()
+                return self._parse_threshold_inline(content)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Failed parsing threshold pairs from %s: %s", source, exc)
+                return []
+        return self._parse_threshold_inline(str(source))
+
+    def _parse_profile_sizes(self, raw: Optional[str]) -> List[float]:
+        sizes: List[float] = []
+        if not raw:
+            return sizes
+        tokens = str(raw).split(",")
+        for token in tokens:
+            value = token.strip()
+            if not value:
+                continue
+            try:
+                size = float(value)
+            except ValueError:
+                LOGGER.warning("Invalid profile size '%s'; skipping.", value)
+                continue
+            if size <= 0:
+                LOGGER.warning("Profile size %.4f must be positive; skipping.", size)
+                continue
+            sizes.append(size)
+        return sizes
+
+    def _normalise_threshold_records(self, data: Any) -> List[Tuple[float, float]]:
+        results: List[Tuple[float, float]] = []
+        if data is None:
+            return results
+        if isinstance(data, str):
+            return self._parse_threshold_inline(data)
+        if isinstance(data, dict):
+            if "buy" in data and "sell" in data:
+                return [(float(data["buy"]), float(data["sell"]))]
+            for value in data.values():
+                results.extend(self._normalise_threshold_records(value))
+            return results
+        if isinstance(data, (list, tuple, set)):
+            items = list(data)
+            if len(items) == 2 and all(isinstance(x, (int, float, str)) for x in items):
+                try:
+                    return [(float(items[0]), float(items[1]))]
+                except Exception:
+                    return []
+            for item in items:
+                results.extend(self._normalise_threshold_records(item))
+            return results
+        return results
+
+    def _parse_threshold_inline(self, expr: str) -> List[Tuple[float, float]]:
+        pairs: List[Tuple[float, float]] = []
+        if not expr:
+            return pairs
+        tokens = [token.strip() for token in expr.replace("\n", ",").split(",")]
+        for token in tokens:
+            if not token:
+                continue
+            if ":" in token:
+                buy_str, sell_str = token.split(":", 1)
+            elif "/" in token:
+                buy_str, sell_str = token.split("/", 1)
+            else:
+                parts = token.split()
+                if len(parts) != 2:
+                    continue
+                buy_str, sell_str = parts
+            try:
+                pairs.append((float(buy_str), float(sell_str)))
+            except ValueError:
+                LOGGER.debug("Skipping malformed threshold token '%s'", token)
+        return pairs
+    def _start_status_server(self) -> None:
+        if self._server_thread is not None:
+            return
+        session_ref = self
+        class _Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args) -> None:  # noqa: A003
+                return
+            def do_GET(self) -> None:  # type: ignore[override]
+                if self.path not in {"/", "/status"}:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                with session_ref._experiments_lock:
+                    payload = json.dumps(session_ref._experiments_state, default=str).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+        def _serve() -> None:
+            try:
+                with socketserver.TCPServer(("127.0.0.1", session_ref.server_port), _Handler) as httpd:
+                    httpd.allow_reuse_address = True
+                    httpd.serve_forever()
+            except PermissionError as exc:
+                LOGGER.warning("Status server disabled (permission error binding port %s): %s", session_ref.server_port, exc)
+            except OSError as exc:
+                LOGGER.warning("Status server disabled (OS error binding port %s): %s", session_ref.server_port, exc)
+        try:
+            self._server_thread = threading.Thread(target=_serve, name="multipass-status", daemon=True)
+            self._server_thread.start()
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Failed to launch status server thread: %s", exc)
+
+    def _estimate_concurrency(self) -> int:
+        if not self.test_unloaded:
+            return 1
+        if self.concurrency_override is not None:
+            return max(1, int(self.concurrency_override))
+        if isinstance(self.device, torch.device) and self.device.type == "cuda":
+            try:
+                torch.cuda.synchronize(self.device)
+            except Exception:
+                pass
+            free_b, total_b = torch.cuda.mem_get_info(self.device.index or 0)
+            target_bytes = int(total_b * self.target_util)
+            torch.cuda.empty_cache()
+            before = torch.cuda.memory_reserved(self.device)
+            _tmp_buy = build_model(self.buy_bundle, self.device)
+            _tmp_sell = build_model(self.sell_bundle, self.device)
+            try:
+                run_inference("buy", _tmp_buy, self.buy_bundle.X[:1], self.buy_bundle.A[:1], self.device, batch_size=1)
+                run_inference("sell", _tmp_sell, self.sell_bundle.X[:1], self.sell_bundle.A[:1], self.device, batch_size=1)
+            except Exception:
+                pass
+            after = torch.cuda.memory_reserved(self.device)
+            per_pair = max(int(after - before), 1)
+            del _tmp_buy, _tmp_sell
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+            base_reserved = torch.cuda.memory_reserved(self.device)
+            budget = max(target_bytes - base_reserved, 1)
+            n = max(1, min(self.max_passes, int(budget // per_pair)))
+            return n
+        if psutil is not None:
+            proc = psutil.Process(os.getpid())
+            vm = psutil.virtual_memory()
+            target_bytes = int(vm.total * self.target_util)
+            before = proc.memory_info().rss
+            _tmp_buy = build_model(self.buy_bundle, self.device)
+            _tmp_sell = build_model(self.sell_bundle, self.device)
+            try:
+                run_inference("buy", _tmp_buy, self.buy_bundle.X[:1], self.buy_bundle.A[:1], self.device, batch_size=1)
+                run_inference("sell", _tmp_sell, self.sell_bundle.X[:1], self.sell_bundle.A[:1], self.device, batch_size=1)
+            except Exception:
+                pass
+            after = proc.memory_info().rss
+            per_pair = max(int(after - before), 50_000_000)
+            del _tmp_buy, _tmp_sell
+            budget = max(target_bytes - after, 1)
+            n = max(1, min(self.max_passes, int(budget // per_pair)))
+            return n
+        return max(1, self.max_passes // 3)
+
+    def _build_threshold_candidates(self, count: int) -> List[Tuple[float, float]]:
+        base_b = float(self.buy_threshold)
+        base_s = float(self.sell_threshold)
+        cands = [
+            (max(0.0, base_b * 0.95), max(0.0, base_s * 0.95)),
+            (base_b, base_s),
+            (min(1.0, base_b * 1.05), min(1.0, base_s * 1.05)),
+        ]
+        rng = random.Random()
+        rng.seed(int(datetime.now(timezone.utc).timestamp()))
+        while len(cands) < max(1, count):
+            f = 1.0 + rng.uniform(-self.random_perturb, self.random_perturb)
+            cands.append((float(min(1.0, max(0.0, base_b * f))), float(min(1.0, max(0.0, base_s * f)))))
+        return cands[:count]
+
+    def _evaluate_pair_once(
+        self,
+        buy_thr: float,
+        sell_thr: float,
+        *,
+        cached: Optional[Tuple[EvalPredictions, EvalPredictions]] = None,
+    ) -> Dict[str, Any]:
+        owns_models = cached is None
+        preds_b: EvalPredictions
+        preds_s: EvalPredictions
+        if cached is None:
+            model_b = build_model(self.buy_bundle, self.device)
+            model_s = build_model(self.sell_bundle, self.device)
+            try:
+                preds_b = self._predictions_from_bundle("buy", self.buy_bundle, model_b)
+                preds_s = self._predictions_from_bundle("sell", self.sell_bundle, model_s)
+                preds_b, preds_s = eval_align_buy_sell(preds_b, preds_s)
+            finally:
+                if owns_models:
+                    del model_b
+                    del model_s
+                    try:
+                        if isinstance(self.device, torch.device) and self.device.type == "cuda":
+                            torch.cuda.empty_cache()
+                    except Exception:
+                        pass
+        else:
+            preds_b, preds_s = cached
+
+        trades_df = self._assemble_trade_dataframe(
+            preds_b,
+            preds_s,
+            buy_threshold=buy_thr,
+            sell_threshold=sell_thr,
+        )
+        if trades_df.empty:
+            metrics = {"trades": 0, "wins": 0, "losses": 0, "total_profit": 0.0}
+        else:
+            if trades_df.empty:
+                metrics = {"trades": 0, "wins": 0, "losses": 0, "total_profit": 0.0}
+            else:
+                try:
+                    summary = eval_summarize_trades(trades_df)
+                    metrics = {
+                        "trades": int(summary.get("trades", len(trades_df))),
+                        "wins": int(summary.get("wins", 0)),
+                        "losses": int(summary.get("losses", 0)),
+                        "total_profit": float(
+                            summary.get(
+                                "total_profit",
+                                float(trades_df["net_return"].fillna(0.0).sum()),
+                            )
+                        ),
+                    }
+                except Exception:
+                    metrics = {
+                        "trades": int(len(trades_df)),
+                        "wins": int((trades_df["net_return"] > 0).sum()) if "net_return" in trades_df else 0,  # type: ignore[attr-defined]
+                        "losses": int(len(trades_df)) - int((trades_df["net_return"] > 0).sum()) if "net_return" in trades_df else 0,  # type: ignore[attr-defined]
+                        "total_profit": float(trades_df["net_return"].fillna(0.0).sum()) if "net_return" in trades_df else 0.0,
+                    }
+        return {
+            "buy_threshold": float(buy_thr),
+            "sell_threshold": float(sell_thr),
+            "metrics": metrics,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
+
+    def _coingecko_id_for_product(self, product: str) -> str:
+        mapping = {
+            "SOL-USD": "solana",
+            "SOL/USD": "solana",
+            "SOLUSD": "solana",
+        }
+        return mapping.get(product.upper(), "solana")
+
+    def _fetch_coingecko_history(self, count: int, granularity: int) -> pd.DataFrame:
+        asset_id = self._coingecko_id_for_product(self.args.product)
+        now = int(time.time())
+        padding = max(int(count * 0.2), 64)
+        start = now - granularity * (count + padding)
+        url = f"https://api.coingecko.com/api/v3/coins/{asset_id}/market_chart/range"
+        params = {"vs_currency": "usd", "from": start, "to": now}
+        response = requests.get(url, params=params, timeout=30)
+        response.raise_for_status()
+        data = response.json()
+        prices = data.get("prices") or []
+        if not prices:
+            raise RuntimeError("Coingecko response did not include price data.")
+        price_df = pd.DataFrame(prices, columns=["timestamp_ms", "price"])
+        price_df["timestamp"] = pd.to_datetime(price_df["timestamp_ms"], unit="ms", utc=True)
+        price_df.set_index("timestamp", inplace=True)
+        freq_minutes = max(int(granularity // 60), 1)
+        freq = f"{freq_minutes}T"
+        ohlc = price_df["price"].resample(freq).ohlc().dropna()
+
+        vol_data = data.get("total_volumes") or []
+        if vol_data:
+            vol_df = pd.DataFrame(vol_data, columns=["timestamp_ms", "volume"])
+            vol_df["timestamp"] = pd.to_datetime(vol_df["timestamp_ms"], unit="ms", utc=True)
+            vol_df.set_index("timestamp", inplace=True)
+            resampled_volume = vol_df["volume"].resample(freq).last().fillna(method="ffill")
+            volume_series = resampled_volume.diff().clip(lower=0.0).reindex(ohlc.index).fillna(0.0)
+        else:
+            volume_series = pd.Series(0.0, index=ohlc.index)
+
+        candles = ohlc.copy()
+        candles["volume"] = volume_series
+        candles.reset_index(inplace=True)
+        candles.rename(columns={"timestamp": "open_time"}, inplace=True)
+        candles["symbol"] = self.args.product
+        candles["quote_asset_volume"] = candles["close"] * candles["volume"]
+        candles["number_of_trades"] = 0.0
+        candles["taker_buy_base_asset_volume"] = 0.0
+        candles["taker_buy_quote_asset_volume"] = 0.0
+        cleaned = self._select_longest_segment(candles, granularity)
+        if cleaned.empty:
+            raise RuntimeError("Coingecko history empty after gap removal.")
+        trimmed = cleaned.tail(count).reset_index(drop=True)
+        return trimmed
+
+    def _select_longest_segment(self, candles: pd.DataFrame, granularity: int) -> pd.DataFrame:
+        if candles.empty:
+            return candles
+        df = candles.sort_values("open_time").reset_index(drop=True)
+        timestamps = pd.to_datetime(df["open_time"], utc=True)
+        diffs = timestamps.diff().dt.total_seconds().fillna(granularity)
+        segments: List[pd.DataFrame] = []
+        start = 0
+        tolerance = 1.0
+        for idx in range(1, len(df)):
+            if abs(diffs.iloc[idx] - granularity) > tolerance:
+                segments.append(df.iloc[start:idx].copy())
+                start = idx
+        segments.append(df.iloc[start:].copy())
+        if not segments:
+            return df
+        longest = max(segments, key=len)
+        return longest.reset_index(drop=True)
+
+    def _build_bundle_from_candles(
+        self,
+        candles: pd.DataFrame,
+        module,
+        setup_info: Dict[str, Any],
+    ) -> Optional[Bundle]:
+        sequences: List[np.ndarray] = []
+        attn_weights: List[np.ndarray] = []
+        metadata_rows: List[pd.Series] = []
+        for idx in range(len(candles)):
+            entry = self._build_mode_sequence(module, candles, idx)
+            if entry is None:
+                continue
+            X, A, meta = entry
+            sequences.append(X)
+            attn_weights.append(A)
+            metadata_rows.append(meta)
+        if not sequences:
+            return None
+        X = np.concatenate(sequences, axis=0)
+        A = np.concatenate(attn_weights, axis=0)
+        metadata = pd.DataFrame(metadata_rows)
+        bundle_mode = "buy" if module is fb_buy else "sell"
+        setup_copy = dict(setup_info)
+        return Bundle(mode=bundle_mode, X=X, A=A, metadata=metadata, setup_info=setup_copy)
+
+    def _tail_bundle(self, bundle: Bundle, count: int) -> Bundle:
+        total = len(bundle.X)
+        if count <= 0 or total <= count:
+            return bundle
+        start = total - count
+        bundle.X = bundle.X[start:]
+        bundle.A = bundle.A[start:]
+        bundle.metadata = bundle.metadata.iloc[start:].reset_index(drop=True)
+        return bundle
+
+    def _slice_predictions(self, preds: EvalPredictions, row_ids: Iterable[int]) -> EvalPredictions:
+        row_list = [int(rid) for rid in row_ids]
+        if not row_list:
+            return preds
+        indices: List[int] = []
+        for rid in row_list:
+            idx = preds.row_lookup.get(int(rid))
+            if idx is not None:
+                indices.append(idx)
+        if not indices:
+            return preds
+        idx_array = np.array(indices, dtype=np.int64)
+        metadata = preds.metadata.iloc[idx_array].reset_index(drop=True)
+        expected_roi = preds.expected_roi[idx_array]
+        confidence = preds.confidence[idx_array]
+        extras = {key: value[idx_array] for key, value in preds.extras.items()}
+        new_row_ids = (
+            metadata["base_row_id"].to_numpy(dtype=np.int64, copy=True)
+            if "base_row_id" in metadata.columns
+            else np.array([], dtype=np.int64)
+        )
+        row_lookup = {int(rid): pos for pos, rid in enumerate(new_row_ids)}
+        return EvalPredictions(
+            metadata=metadata,
+            expected_roi=expected_roi,
+            confidence=confidence,
+            bundle=preds.bundle,
+            extras=extras,
+            row_lookup=row_lookup,
+            row_ids=new_row_ids,
+        )
+
+    def _prepare_threshold_prediction_cache(self) -> Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]]:
+        preds_b: Optional[EvalPredictions] = None
+        preds_s: Optional[EvalPredictions] = None
+        combined: Optional[pd.DataFrame] = None
+
+        try:
+            raw = self._fetch_coingecko_history(count=1000, granularity=self.args.granularity)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Failed to fetch extended Coingecko history: %s", exc)
+            raw = None
+
+        source = "fallback"
+        if raw is not None and not raw.empty:
+            try:
+                buy_prepared, sell_prepared = normalise_candles(raw)
+                if len(buy_prepared) > 1:
+                    buy_prepared = buy_prepared.iloc[:-1].reset_index(drop=True)
+                    sell_prepared = sell_prepared.iloc[:-1].reset_index(drop=True)
+                buy_prepared["timestamp"] = pd.to_datetime(buy_prepared["timestamp"], utc=True)
+                sell_prepared["timestamp"] = pd.to_datetime(sell_prepared["timestamp"], utc=True)
+                buy_prepared.sort_values("timestamp", inplace=True)
+                sell_prepared.sort_values("timestamp", inplace=True)
+                buy_bundle = self._build_bundle_from_candles(buy_prepared, fb_buy, self.buy_bundle.setup_info)
+                sell_bundle = self._build_bundle_from_candles(sell_prepared, fb_sell, self.sell_bundle.setup_info)
+                if buy_bundle is not None and sell_bundle is not None:
+                    preds_b = self._predictions_from_bundle("buy", buy_bundle, self.buy_model)
+                    preds_s = self._predictions_from_bundle("sell", sell_bundle, self.sell_model)
+                    preds_b, preds_s = eval_align_buy_sell(preds_b, preds_s)
+                    combined = eval_prepare_prediction_frame(preds_b, preds_s)
+                    source = "coingecko"
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Failed to build Coingecko-derived bundles: %s", exc)
+                preds_b = None
+                preds_s = None
+                combined = None
+
+        if preds_b is None or preds_s is None or combined is None:
+            LOGGER.info("Falling back to stored training bundles for threshold evaluation.")
+            try:
+                fallback_buy = load_bundle_fp32("buy", variant="base")
+                fallback_sell = load_bundle_fp32("sell", variant="base")
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.warning("Unable to load fallback bundles for threshold cache: %s", exc)
+                return None
+            preds_b = self._predictions_from_bundle("buy", fallback_buy, self.buy_model)
+            preds_s = self._predictions_from_bundle("sell", fallback_sell, self.sell_model)
+            preds_b, preds_s = eval_align_buy_sell(preds_b, preds_s)
+            combined = eval_prepare_prediction_frame(preds_b, preds_s)
+
+        if len(combined) > 300:
+            keep = combined.tail(300).reset_index(drop=True)
+            row_ids = keep["base_row_id"].astype(np.int64).to_list() if "base_row_id" in keep.columns else []
+            preds_b = self._slice_predictions(preds_b, row_ids)
+            preds_s = self._slice_predictions(preds_s, row_ids)
+            combined = keep
+
+        self._threshold_prediction_cache = (preds_b, preds_s, combined)
+        self._threshold_prediction_cache_ts = time.time()
+        LOGGER.info(
+            "Threshold cache prepared using %s candles (source=%s).",
+            len(combined),
+            source,
+        )
+        return self._threshold_prediction_cache
+
+    def _get_threshold_prediction_cache(
+        self,
+        refresh: bool = False,
+    ) -> Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]]:
+        max_age = max(int(self.args.granularity), 60)
+        if (
+            refresh
+            or self._threshold_prediction_cache is None
+            or (time.time() - self._threshold_prediction_cache_ts) > max_age
+        ):
+            return self._prepare_threshold_prediction_cache()
+        return self._threshold_prediction_cache
+
+    def run_multipass(self) -> None:
+        self._start_status_server()
+        with self._experiments_lock:
+            self._experiments_state["status"] = "running"
+            self._experiments_state["updated"] = datetime.now(timezone.utc).isoformat()
+        concurrency = self._estimate_concurrency()
+        candidate_count = max(1, self.threshold_variant_count)
+        if self.test_unloaded:
+            candidate_count = min(candidate_count, concurrency)
+        candidate_count = max(1, min(self.max_passes, candidate_count))
+        cands = self._build_threshold_candidates(candidate_count)
+        results: List[Dict[str, Any]] = []
+        cache_entry: Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]] = None
+        if not self.test_unloaded:
+            cache_entry = self._get_threshold_prediction_cache(refresh=True)
+        for buy_thr, sell_thr in cands:
+            rec = self._evaluate_pair_once(
+                buy_thr,
+                sell_thr,
+                cached=cache_entry[:2] if cache_entry else None,
+            )
+            results.append(rec)
+        def _score(r: Dict[str, Any]) -> Tuple[float, int]:
+            m = r.get("metrics", {})
+            return float(m.get("total_profit", 0.0)), int(m.get("trades", 0))
+        results.sort(key=_score, reverse=True)
+        best = results[0] if results else None
+        top_lines: List[str] = []
+        for idx, r in enumerate(results[: min(3, len(results))], start=1):
+            m = r["metrics"]
+            top_lines.append(
+                f"[white]{idx}.[/white] buy≥{r['buy_threshold']:.4f} | sell≥{r['sell_threshold']:.4f} — trades {m.get('trades',0)} | PnL {m.get('total_profit',0.0):.3f}%"
+            )
+        with self._experiments_lock:
+            self._experiments_state["status"] = "done"
+            self._experiments_state["updated"] = datetime.now(timezone.utc).isoformat()
+            self._experiments_state["best"] = best
+            self._experiments_state["experiments"] = results
+        self.latest_experiments_lines = top_lines
+
+        signal.signal(signal.SIGINT, self._handle_stop)
+        signal.signal(signal.SIGTERM, self._handle_stop)
+
+        self.latest_price_window: Optional[pd.DataFrame] = None
+        self.latest_feature_window: Optional[pd.DataFrame] = None
+
+    def _append_setup_features_live(self, X: np.ndarray, setup_info: Dict[str, Any], meta: pd.Series) -> np.ndarray:
+        cont_cols = setup_info.get("cont_columns")
+        if not cont_cols:
+            return X
+
+        mean_arr = np.asarray(setup_info.get("cont_mean", np.zeros(len(cont_cols))), dtype=np.float32)
+        std_arr = np.asarray(setup_info.get("cont_std", np.ones(len(cont_cols))), dtype=np.float32)
+        std_arr = np.where(np.abs(std_arr) < 1e-6, 1.0, std_arr)
+
+        values = np.array([meta.get(col, 0.0) for col in cont_cols], dtype=np.float32)
+        normalized = np.clip((values - mean_arr) / std_arr, -10.0, 10.0)
+
+        setup_feat = normalized[np.newaxis, np.newaxis, np.newaxis, :]
+        setup_feat = np.repeat(setup_feat, X.shape[1], axis=1)
+        setup_feat = np.repeat(setup_feat, X.shape[2], axis=2)
+        return np.concatenate([X, setup_feat.astype(X.dtype)], axis=-1)
+
+    def _handle_stop(self, signum, frame):  # noqa: D401,N803 (signal handler signature)
+        _ = frame
+        LOGGER.warning("Received signal %s: stopping after current iteration.", signum)
+        self.stop_requested = True
+
+    def _patch_feature_builder_history(self) -> None:
+        if self.offline_source is None:
+            return
+
+        def _dispatch(product: str, start_ts: Any, end_ts: Any, granularity: int = 900, timeout: int = 10) -> pd.DataFrame:  # noqa: ARG001
+            return self._offline_fetch_history(product, start_ts, end_ts, granularity)
+
+        fb_buy.fetch_coinbase_history = _dispatch  # type: ignore[attr-defined]
+        fb_sell.fetch_coinbase_history = _dispatch  # type: ignore[attr-defined]
+
+    def _offline_fetch_history(self, product: str, start_ts: Any, end_ts: Any, granularity: int = 900) -> pd.DataFrame:
+        if self.offline_source is None:
+            raise RuntimeError("Offline history requested without offline data.")
+        start = pd.to_datetime(start_ts, utc=True)
+        end = pd.to_datetime(end_ts, utc=True)
+        if start >= end:
+            raise ValueError("start_ts must be earlier than end_ts for offline history.")
+        df = self.offline_source
+        mask = (df["timestamp"] >= start) & (df["timestamp"] <= end)
+        subset = df.loc[mask, ["timestamp", "open", "high", "low", "close", "volume"]].copy()
+        if subset.empty:
+            raise RuntimeError(
+                f"Offline candles contain no data for {product} during {start.isoformat()}→{end.isoformat()}"
+            )
+        subset["mint"] = product
+        subset.sort_values("timestamp", inplace=True)
+        subset.reset_index(drop=True, inplace=True)
+        return subset
+
+    def run(self, dashboard: TerminalDashboard) -> None:
+        if self.args.pygame and not self.args.oneshot:
+            LOGGER.warning("--pygame implies --oneshot; forcing oneshot mode.")
+            self.args.oneshot = True
+
+        while not self.stop_requested:
+            info = self._process_iteration()
+            dashboard.update(info)
+
+            if self.args.oneshot:
+                break
+
+            wait_seconds = self._compute_sleep_seconds(info.get("processed", False))
+            self._sleep_with_updates(wait_seconds, dashboard)
+
+        if self.args.pygame and self.latest_price_window is not None:
+            self.launch_viewer()
+
+    def _compute_sleep_seconds(self, processed: bool) -> float:
+        now = datetime.now(timezone.utc)
+
+        if self.last_timestamp is None and not processed:
+            return max(5.0, self.post_close_poll)
+
+        if processed or self.next_poll_ready is None:
+            reference = self.last_timestamp or now
+            if self.last_timestamp is not None:
+                boundary = reference + timedelta(seconds=self.args.granularity)
+            else:
+                boundary = self._next_boundary_after(reference)
+            while boundary + timedelta(seconds=self.post_close_buffer) <= now:
+                boundary += timedelta(seconds=self.args.granularity)
+            self.next_boundary = boundary
+            self.next_poll_ready = boundary + timedelta(seconds=self.post_close_buffer)
+
+        target = self.next_poll_ready or now
+        wait = (target - now).total_seconds()
+        if wait > 0:
+            return wait
+        return max(self.post_close_poll, 0.5)
+
+    def _next_boundary_after(self, reference: datetime) -> datetime:
+        granularity = max(int(self.args.granularity), 1)
+        epoch = int(reference.timestamp())
+        next_epoch = ((epoch // granularity) + 1) * granularity
+        return datetime.fromtimestamp(next_epoch, tz=timezone.utc)
+
+    def _process_iteration(self) -> Dict[str, Any]:
+        raw = download_recent_candles(
+            product=self.args.product,
+            granularity=self.args.granularity,
+            min_count=self.history_length,
+            padding=self.padding,
+            offline_source=self.offline_source,
+            prefer_offline=self.prefer_offline,
+            logger=LOGGER,
+        )
+        candles_buy, candles_sell = normalise_candles(raw)
+        if len(candles_buy) > 1:
+            candles_buy = candles_buy.iloc[:-1].reset_index(drop=True)
+            candles_sell = candles_sell.iloc[:-1].reset_index(drop=True)
+        candles_primary = candles_buy.copy()
+        candles_primary["timestamp"] = pd.to_datetime(candles_primary["timestamp"], utc=True)
+
+        if candles_primary.empty:
+            return self._build_wait_info("[red]No data returned from Coinbase after trimming in-progress candle.[/red]")
+
+        spacing_status = self._analyse_spacing(candles_primary)
+        self.last_spacing_status = spacing_status
+
+        timestamps = candles_primary["timestamp"].tolist()
+        if not timestamps:
+            return self._build_wait_info("[red]No data returned from Coinbase.[/red]")
+
+        latest_ts = timestamps[-1].to_pydatetime()
+        if self.last_timestamp and latest_ts <= self.last_timestamp:
+            return self._build_wait_info("[yellow]Waiting for next closed candle…[/yellow]")
+
+        snapshots: List[SignalSnapshot] = []
+        events: List[Dict[str, Any]] = []
+
+        if self.last_timestamp is None:
+            new_indices = [len(candles_primary) - 1]
+        else:
+            new_indices = [idx for idx, ts in enumerate(timestamps) if ts.to_pydatetime() > self.last_timestamp]
+            if not new_indices:
+                return self._build_wait_info("[yellow]No index exceeded last timestamp; retrying…[/yellow]")
+
+        required_hist = max(fb_buy.NEW_HISTORY_CANDLES, fb_sell.NEW_HISTORY_CANDLES)
+        for idx in new_indices:
+            if idx < required_hist - 1:
+                continue
+            buy_entry = self._build_mode_sequence(fb_buy, candles_buy, idx)
+            sell_entry = self._build_mode_sequence(fb_sell, candles_sell, idx)
+            if buy_entry is None or sell_entry is None:
+                continue
+
+            ts_val = pd.to_datetime(buy_entry[2]["timestamp"], utc=True).to_pydatetime()
+            raw_window = self._build_price_window(candles_primary, idx, required_hist)
+            signal_snapshot = self._score_sequences(
+                (buy_entry[0], buy_entry[1]),
+                (sell_entry[0], sell_entry[1]),
+                buy_entry[2],
+                sell_entry[2],
+                raw_window,
+                ts_val,
+            )
+            allow_trading = True
+            if self._startup_guard_active:
+                if self.startup_guard_timestamp is None:
+                    self.startup_guard_timestamp = signal_snapshot.timestamp
+                    allow_trading = False
+                elif signal_snapshot.timestamp <= self.startup_guard_timestamp:
+                    allow_trading = False
+                else:
+                    self._startup_guard_active = False
+                    self.startup_guard_timestamp = None
+            if allow_trading:
+                event_list = self.thresholds.on_signal(signal_snapshot)
+                if event_list:
+                    self.execution_manager.handle_events(event_list, signal_snapshot)
+            else:
+                event_list = []
+                if not self._startup_guard_notice:
+                    LOGGER.info(
+                        "Startup guard active — waiting for the first new closed candle before executing trades."
+                    )
+                    self._startup_guard_notice = True
+
+            self.last_timestamp = ts_val
+            self.latest_price_window = raw_window
+            self.latest_feature_window = compute_indicator_frame(raw_window)
+            self.latest_threshold_lines = self._render_threshold_lines()
+
+            snapshots.append(signal_snapshot)
+            for event in event_list:
+                events.append({"timestamp": signal_snapshot.timestamp, **event})
+
+        if snapshots:
+            stop_events = self.execution_manager.evaluate_stop_losses(snapshots[-1])
+            if stop_events:
+                self.execution_manager.handle_events(stop_events, snapshots[-1])
+                for event in stop_events:
+                    events.append({"timestamp": snapshots[-1].timestamp, **event})
+
+        if snapshots:
+            for signal in snapshots:
+                self._record_adaptive_sample(signal)
+            self._maybe_refresh_adaptive_thresholds()
+
+        if snapshots and self.dynamic_threshold_mode:
+            self._maybe_refresh_dynamic_thresholds(snapshots[-1])
+
+        self.execution_manager.retry_pending_orders()
+
+        if snapshots:
+            self.idle_cycles = 0
+            self.last_snapshot = snapshots[-1]
+            info = self._build_display_info(snapshots, events, spacing_status)
+            self.last_display_info = info
+            return info
+
+        self.idle_cycles += 1
+        return self._build_wait_info("[yellow]Context insufficient for new candle yet.[/yellow]")
+
+    def run_testflight(self, sample_candles: int = 0) -> Dict[str, Any]:
+        start_time = time.time()
+
+        target_candles = max(int(sample_candles or 0), 300)
+        force_coinbase = self.execution_manager.real_trading_enabled or self.live_mode_requires_testflight
+        recent = self._prepare_recent_live_predictions(target_candles, force_coinbase=force_coinbase)
+        prediction_source = "coinbase" if recent is not None else "training"
+        if recent is not None:
+            buy_predictions, sell_predictions, _, prediction_source = recent
+        else:
+            if force_coinbase:
+                raise RuntimeError("Live trading requires a recent Coinbase window for testflight.")
+            buy_bundle = load_bundle_fp32("buy", variant="base")
+            sell_bundle = load_bundle_fp32("sell", variant="base")
+            buy_predictions = self._predictions_from_bundle("buy", buy_bundle, self.buy_model)
+            sell_predictions = self._predictions_from_bundle("sell", sell_bundle, self.sell_model)
+
+        buy_predictions, sell_predictions = eval_align_buy_sell(buy_predictions, sell_predictions)
+        combined = eval_prepare_prediction_frame(buy_predictions, sell_predictions)
+        if len(combined) > target_candles:
+            keep = combined.tail(target_candles).reset_index(drop=True)
+            row_ids = keep["base_row_id"].astype(np.int64).to_list() if "base_row_id" in keep.columns else []
+            buy_predictions = self._slice_predictions(buy_predictions, row_ids)
+            sell_predictions = self._slice_predictions(sell_predictions, row_ids)
+            combined = keep
+
+        best_record: Dict[str, Any] = {}
+        try:
+            best_record, _ = eval_grid_search(buy_predictions, sell_predictions, combined)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Grid search failed during testflight: %s", exc)
+            best_record = {}
+
+        candidate_buy_threshold = best_record.get("buy_threshold")
+        candidate_sell_threshold = best_record.get("sell_threshold")
+
+        summary_stats: Dict[str, Any] = {}
+        buy_thresh = candidate_buy_threshold if candidate_buy_threshold is not None else self.buy_threshold
+        sell_thresh = candidate_sell_threshold if candidate_sell_threshold is not None else self.sell_threshold
+
+        trades_df, _ = eval_simulate_trades(combined, buy_thresh, sell_thresh)
+        has_exit_cols = {"sell_stability_exit_minutes", "sell_fallback_exit_minutes"}.issubset(trades_df.columns)
+        exit_data_available = has_exit_cols and trades_df[[
+            "sell_stability_exit_minutes",
+            "sell_fallback_exit_minutes",
+        ]].notna().any().any()
+
+        if trades_df.empty:
+            summary = {
+                "trades_total": 0,
+                "trades_closed": 0,
+                "trades_open": 0,
+                "wins": 0,
+                "losses": 0,
+                "pnl_sum_pct": 0.0,
+            }
+            trade_events: List[Dict[str, Any]] = []
+        elif exit_data_available:
+            summary_stats = eval_summarize_trades(trades_df)
+            summary = {
+                "trades_total": summary_stats["trades"],
+                "trades_closed": summary_stats["trades"],
+                "trades_open": 0,
+                "wins": summary_stats.get("wins", 0),
+                "losses": summary_stats.get("losses", 0),
+                "pnl_sum_pct": summary_stats.get("total_profit", 0.0),
+            }
+            trade_events = self._build_testflight_events(trades_df, summary_stats)
+        else:
+            LOGGER.warning("Testflight: sell exit metadata missing; skipping ROI summary.")
+            summary = {
+                "trades_total": int(len(trades_df)),
+                "trades_closed": 0,
+                "trades_open": 0,
+                "wins": 0,
+                "losses": 0,
+                "pnl_sum_pct": 0.0,
+            }
+            trade_events = self._build_testflight_events(trades_df, summary_stats)
+
+        duration = time.time() - start_time
+        if "timestamp" in buy_predictions.metadata.columns:
+            ts_series = pd.to_datetime(buy_predictions.metadata["timestamp"], utc=True, errors="coerce").dropna()
+        else:
+            ts_series = pd.Series(dtype="datetime64[ns, UTC]")
+        if not ts_series.empty:
+            start_ts = ts_series.min().to_pydatetime()
+            end_ts = ts_series.max().to_pydatetime()
+        else:
+            start_ts = None
+            end_ts = None
+
+        candles_count = int(len(combined))
+
+        updated_thresholds = {
+            "buy": candidate_buy_threshold if candidate_buy_threshold is not None else self.buy_threshold,
+            "sell": candidate_sell_threshold if candidate_sell_threshold is not None else self.sell_threshold,
+        }
+        if candidate_buy_threshold is not None and candidate_sell_threshold is not None:
+            self._reseed_thresholds(float(candidate_buy_threshold), float(candidate_sell_threshold))
+            LOGGER.info(
+                "Applied dynamic thresholds from testflight → buy>=%.4f | sell>=%.4f",
+                self.buy_threshold,
+                self.sell_threshold,
+            )
+        if self.execution_manager.real_trading_enabled:
+            self._record_live_threshold_summary(
+                best_record=best_record,
+                preds=buy_predictions,
+                source=prediction_source,
+            )
+
+        return {
+            "candles": candles_count,
+            "snapshots": int(len(buy_predictions.metadata)),
+            "events": trade_events,
+            "summary": summary,
+            "trades": trades_df.tail(50).to_dict("records") if not trades_df.empty else [],
+            "open_trade": None,
+            "start": start_ts,
+            "end": end_ts,
+            "duration_seconds": duration,
+            "sample_candles": candles_count,
+            "thresholds": updated_thresholds,
+            "metrics": summary_stats if not trades_df.empty else {},
+            "best_record": best_record,
+        }
+
+    def _score_sequences(
+        self,
+        buy_seq: Tuple[np.ndarray, np.ndarray],
+        sell_seq: Tuple[np.ndarray, np.ndarray],
+        meta_buy: pd.Series,
+        meta_sell: pd.Series,
+        price_window: pd.DataFrame,
+        ts_final: datetime,
+    ) -> SignalSnapshot:
+        X_buy, A_buy = buy_seq
+        X_sell, A_sell = sell_seq
+        buy_preds = run_inference("buy", self.buy_model, X_buy, A_buy, self.device, batch_size=1)
+        sell_preds = run_inference("sell", self.sell_model, X_sell, A_sell, self.device, batch_size=1)
+
+        buy_conf = float(torch.sigmoid(torch.from_numpy(buy_preds["logits"])).cpu().numpy().squeeze())
+        sell_conf = float(torch.sigmoid(torch.from_numpy(sell_preds["logits"])).cpu().numpy().squeeze())
+
+        buy_fill = float(meta_buy.get("entry_price", float("nan")))
+        if not np.isfinite(buy_fill):
+            buy_fill = float(meta_buy.get("close_price", price_window["close"].iloc[-1]))
+        sell_fill = float(meta_sell.get("entry_price", float("nan")))
+        if not np.isfinite(sell_fill):
+            sell_fill = float(meta_sell.get("close_price", price_window["close"].iloc[-1]))
+
+        snapshot = SignalSnapshot(
+            timestamp=ts_final,
+            open_price=float(price_window["open"].iloc[-1]),
+            high_price=float(price_window["high"].iloc[-1]),
+            low_price=float(price_window["low"].iloc[-1]),
+            close_price=float(price_window["close"].iloc[-1]),
+            volume=float(price_window["volume"].iloc[-1]),
+            buy_confidence=buy_conf,
+            buy_expected_roi=float(buy_preds["expected_roi"].squeeze()),
+            sell_confidence=sell_conf,
+            sell_expected_roi=float(sell_preds["expected_roi"].squeeze()),
+            risk_logit=float(buy_preds.get("risk_logit", np.array([0.0])).squeeze()),
+            metadata={
+                "base_row_id": int(meta_buy["base_row_id"]),
+                "mint": meta_buy["mint"],
+                "sell_mint": meta_sell.get("mint"),
+                "entry_price": buy_fill,
+                "entry_price_source": meta_buy.get("entry_price_source", "close"),
+                "exit_price": sell_fill,
+                "exit_price_source": meta_sell.get("entry_price_source", "close"),
+            },
+        )
+        buy_dump = meta_buy.get("_feature_dump") if hasattr(meta_buy, "get") else None
+        sell_dump = meta_sell.get("_feature_dump") if hasattr(meta_sell, "get") else None
+        if isinstance(buy_dump, dict):
+            snapshot.metadata["buy_feature_dump"] = buy_dump
+        if isinstance(sell_dump, dict):
+            snapshot.metadata["sell_feature_dump"] = sell_dump
+        return snapshot
+
+    def _build_mode_sequence(
+        self,
+        module,
+        candles: pd.DataFrame,
+        idx: int,
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, pd.Series]]:
+        hist = module.NEW_HISTORY_CANDLES
+        if idx < hist - 1:
+            return None
+        window = candles.iloc[idx - hist + 1 : idx + 1].copy()
+        features = window[module.NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
+        entry_indicator = np.zeros((hist, 1), dtype=np.float32)
+        entry_indicator[-1, 0] = 1.0
+        seq = np.concatenate([features, entry_indicator], axis=1)
+        X = seq[np.newaxis, :, np.newaxis, :]
+
+        attn = np.full(hist, module.ATTN_BASE_WEIGHT, dtype=np.float32)
+        recent = getattr(module, "RECENT_ATTENTION_CANDLES", 0)
+        if recent:
+            attn[-recent:] = module.ATTN_RECENT_WEIGHT
+        A = attn[np.newaxis, :, np.newaxis]
+
+        ts = window["timestamp"].iloc[-1]
+        next_idx = idx + 1
+        open_col = "open_raw" if "open_raw" in candles.columns else "open"
+        next_open = float("nan")
+        if next_idx < len(candles):
+            try:
+                next_open = float(candles[open_col].iloc[next_idx])
+            except Exception:
+                next_open = float("nan")
+        meta_dict: Dict[str, Any] = {
+            "timestamp": ts,
+            "mint": window["mint"].iloc[-1],
+            "open_price": float(window.get("open_raw", window["open"]).iloc[-1]),
+            "high_price": float(window.get("high_raw", window["high"]).iloc[-1]),
+            "low_price": float(window.get("low_raw", window["low"]).iloc[-1]),
+            "close_price": float(window.get("close_raw", window["close"]).iloc[-1]),
+            "volume_raw": float(window.get("quote_asset_volume_raw", window["quote_asset_volume"]).iloc[-1]),
+            "base_row_id": self._timestamp_to_base_row_id(ts),
+            "entry_price": next_open,
+            "entry_price_source": "next_open" if np.isfinite(next_open) else "close",
+        }
+
+        if hasattr(module, "compute_setup_vectors"):
+            try:
+                setup_bin_df, setup_cont_df = module.compute_setup_vectors(window)
+                if not setup_cont_df.empty:
+                    cont_last = setup_cont_df.iloc[-1]
+                    for col in module.SETUP_CONT_BASE_COLS:
+                        meta_dict[f"setup_cont_{col}"] = float(cont_last[col])
+                if not setup_bin_df.empty:
+                    bin_last = setup_bin_df.iloc[-1]
+                    for col in module.SETUP_BIN_BASE_COLS:
+                        meta_dict[f"setup_bin_{col}"] = float(bin_last[col])
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Failed to compute setup vectors for live window: %s", exc, exc_info=True)
+
+        setup_info = self.buy_bundle.setup_info if module is fb_buy else self.sell_bundle.setup_info
+        record_features = bool(getattr(self.args, "oneshot", False))
+        cont_cols: List[str] = []
+        if setup_info:
+            cont_cols = list(setup_info.get("cont_columns", []) or [])
+        feature_names: Optional[List[str]] = None
+        raw_dump: Optional[OrderedDict[str, float]] = None
+        if record_features:
+            feature_names = list(module.NEW_KLINE_NUMERIC_COLUMNS)
+            feature_names.append("entry_indicator")
+            if cont_cols:
+                feature_names.extend(cont_cols)
+            raw_dump = self._build_raw_feature_dump(
+                module=module,
+                window=window,
+                cont_cols=cont_cols,
+                meta=meta_dict,
+            )
+
+        meta_series = pd.Series(meta_dict)
+        X = self._append_setup_features_live(X, setup_info, meta_series)
+
+        if record_features:
+            if not raw_dump:
+                if feature_names is None or len(feature_names) != X.shape[-1]:
+                    feature_names = [f"feature_{i}" for i in range(X.shape[-1])]
+                raw_dump = self._capture_feature_vector(X, feature_names)
+            meta_dict["_feature_dump"] = raw_dump
+            meta_series = pd.Series(meta_dict)
+
+        return X, A, meta_series
+
+    def _capture_feature_vector(self, tensor: np.ndarray, names: List[str]) -> OrderedDict[str, float]:
+        if tensor.ndim != 4:
+            flat = tensor.reshape(-1)
+            return OrderedDict((names[i], float(flat[i])) for i in range(min(len(names), flat.size)))
+        last_step = tensor[0, -1, 0]
+        feature_count = min(len(names), last_step.shape[-1])
+        return OrderedDict((names[i], float(last_step[i])) for i in range(feature_count))
+
+    def _build_raw_feature_dump(
+        self,
+        *,
+        module,
+        window: pd.DataFrame,
+        cont_cols: List[str],
+        meta: Dict[str, Any],
+    ) -> OrderedDict[str, float]:
+        dump: OrderedDict[str, float] = OrderedDict()
+        for col in module.NEW_KLINE_NUMERIC_COLUMNS:
+            dump[col] = self._safe_number(self._extract_raw_feature_value(window, meta, col))
+        dump["entry_indicator"] = 1.0
+        for col in cont_cols:
+            source_keys = [col]
+            if not col.startswith("setup_cont_"):
+                source_keys.append(f"setup_cont_{col}")
+            value = None
+            for key in source_keys:
+                if key in meta:
+                    value = meta[key]
+                    break
+            dump[col] = self._safe_number(value)
+        return dump
+
+    def _extract_raw_feature_value(self, window: pd.DataFrame, meta: Dict[str, Any], column: str) -> Any:
+        raw_col = f"{column}_raw"
+        if raw_col in window.columns:
+            return window[raw_col].iloc[-1]
+        if column in window.columns:
+            return window[column].iloc[-1]
+        return meta.get(column)
+
+    def _safe_number(self, value: Any) -> float:
+        if value is None:
+            return float("nan")
+        if isinstance(value, (float, int, np.floating, np.integer)):
+            return float(value)
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return float("nan")
+
+    def _build_feature_table(self, label: str, features: Dict[str, float]) -> Table:
+        table = Table(title=label, padding=(0, 1))
+        table.add_column("#", justify="right")
+        table.add_column("Feature", justify="left", overflow="fold")
+        table.add_column("Value", justify="right")
+        for idx, (name, value) in enumerate(features.items(), start=1):
+            colourized, formatted = self._format_feature_value(name, value)
+            table.add_row(f"{idx:02d}", name, formatted if colourized is None else colourized)
+        return table
+
+    def _format_feature_value(self, name: str, value: float) -> Tuple[Optional[str], str]:
+        try:
+            numeric = float(value)
+        except (TypeError, ValueError):
+            return None, str(value)
+
+        def _colour_text(text: str, colour_code: str) -> str:
+            return f"[{colour_code}]{text}[/]"
+
+        def _format_money(val: float) -> str:
+            return f"${val:,.4f}"
+
+        def _format_large(val: float, suffix: str = "") -> str:
+            magnitude = abs(val)
+            for unit in ("", "K", "M", "B", "T"):
+                if magnitude < 1000.0:
+                    break
+                magnitude /= 1000.0
+                val /= 1000.0
+            return f"{val:.2f}{unit}{suffix}"
+
+        base_name = name
+        if base_name.startswith("setup_cont_"):
+            base_name = base_name[len("setup_cont_") :]
+
+        if name.endswith("regime_bias"):
+            regime_map = {
+                -1.0: ("Trend down", "red"),
+                -0.2: ("Range low", "yellow"),
+                0.0: ("Range mid", "cyan"),
+                0.2: ("Range high", "yellow"),
+                1.0: ("Trend up", "green"),
+            }
+            label, colour_code = regime_map.get(round(numeric, 1), (f"{numeric:.6f}", "magenta"))
+            return _colour_text(label, colour_code), label
+
+        if name.endswith("volatility_context"):
+            pct = numeric * 100.0
+            colour_code = "green" if pct <= 30 else "yellow" if pct <= 70 else "red"
+            label = f"{pct:.1f}% vol pct"
+            return _colour_text(label, colour_code), label
+
+        if name.endswith("confidence"):
+            pct = numeric * 100.0
+            colour_code = "green" if pct >= 70 else "yellow" if pct >= 40 else "red"
+            label = f"{pct:.1f}% prob"
+            return _colour_text(label, colour_code), label
+
+        if name.endswith("stability_delta"):
+            colour_code = "green" if numeric <= 1.0 else "yellow" if numeric <= 3.0 else "red"
+            label = f"{numeric:.3f} Δ%"
+            return _colour_text(label, colour_code), label
+
+        if name.endswith("inverse_time_to_low") or name.endswith("inverse_time_to_peak"):
+            colour_code = "green" if numeric >= 0.8 else "yellow" if numeric >= 0.5 else "red"
+            label = f"{numeric:.3f} imminence"
+            return _colour_text(label, colour_code), label
+
+        if name.endswith("low_band_z") or name.endswith("peak_band_z"):
+            polarity = "above" if numeric >= 0 else "below"
+            colour_code = "green" if numeric >= 1.0 else "yellow" if abs(numeric) < 1.0 else "red"
+            label = f"Z={numeric:.3f} ({polarity})"
+            return _colour_text(label, colour_code), label
+
+        volume_target = base_name
+        if volume_target.endswith("volume") or volume_target.endswith("asset_volume"):
+            unit = " USD" if "quote" in name else " SOL"
+            label = _format_large(numeric, unit)
+            return _colour_text(label, "cyan"), label
+
+        if "price" in base_name or base_name in {"open", "high", "low", "close"}:
+            label = _format_money(numeric)
+            return _colour_text(label, "cyan"), label
+
+        if "number_of_trades" in base_name:
+            label = f"{int(round(numeric)):,} trades"
+            return _colour_text(label, "cyan"), label
+
+        if name == "entry_indicator":
+            label = "target bar"
+            return _colour_text(label, "magenta"), label
+
+        if base_name == "recent_low_distance_pct":
+            colour_code = "green" if numeric >= 0 else "red"
+            label = f"{numeric:.2f}% vs recent low"
+            return _colour_text(label, colour_code), label
+
+        if base_name == "recent_low_age":
+            hours = numeric * (self.args.granularity / 3600.0)
+            label = f"{numeric:.1f} bars (~{hours:.1f}h)"
+            return _colour_text(label, "cyan"), label
+
+        if base_name == "linfit_close_60":
+            colour_code = "green" if numeric >= 0 else "red"
+            label = f"slope {numeric:.3f}"
+            return _colour_text(label, colour_code), label
+
+        if base_name == "dir_vol_ratio_60":
+            colour_code = "green" if numeric >= 1.0 else "red" if numeric <= 0.5 else "yellow"
+            label = f"{numeric:.3f} dir/vol"
+            return _colour_text(label, colour_code), label
+
+        candle_pct_map = {
+            "cndl_body_pct_of_range": "% body",
+            "cndl_upper_wick_pct": "% upper wick",
+            "cndl_lower_wick_pct": "% lower wick",
+        }
+        if base_name in candle_pct_map:
+            label = f"{numeric:.2f}{candle_pct_map[base_name]}"
+            colour_code = "green" if numeric >= 50 else "yellow" if numeric >= 20 else "red"
+            return _colour_text(label, colour_code), label
+
+        if base_name == "cndl_direction":
+            mapping = {1.0: ("Bull", "green"), 0.0: ("Doji", "yellow"), -1.0: ("Bear", "red")}
+            label, colour = mapping.get(round(numeric), (f"dir {numeric:.2f}", "magenta"))
+            return _colour_text(label, colour), label
+
+        if base_name.startswith("ret_log_"):
+            horizon = base_name.split("_")[-1]
+            pct = numeric * 100.0
+            colour_code = "green" if pct >= 0.0 else "red"
+            label = f"{pct:+.2f}% / {horizon} bars"
+            return _colour_text(label, colour_code), label
+
+        if base_name in {"vol_tr", "vol_atr_14", "vol_atr_50"}:
+            label = f"range {_format_money(numeric)}"
+            return _colour_text(label, "cyan"), label
+
+        if base_name.startswith("ema_dev_"):
+            period = base_name.split("_")[-1]
+            label = f"{numeric:.2f}% vs EMA{period}"
+            colour_code = "green" if numeric >= 0 else "red"
+            return _colour_text(label, colour_code), label
+
+        if base_name == "bb_z_20":
+            colour_code = "green" if abs(numeric) <= 1 else "red"
+            label = f"BB z {numeric:.2f}"
+            return _colour_text(label, colour_code), label
+
+        if base_name == "don_pos_20":
+            pct = numeric * 100.0
+            label = f"{pct:.1f}% Donchian"
+            colour_code = "green" if 30 <= pct <= 70 else "yellow"
+            return _colour_text(label, colour_code), label
+
+        if base_name in {"mom_rsi_14", "mom_stoch_k_14", "mom_stoch_d_3", "vol_mfi_14"}:
+            label = f"{numeric:.1f}"
+            colour_code = "green" if 40 <= numeric <= 60 else "yellow" if 30 <= numeric < 40 or 60 < numeric <= 70 else "red"
+            return _colour_text(f"{label} score", colour_code), f"{label} score"
+
+        if base_name == "mom_wr_14":
+            label = f"{numeric:.1f}%R"
+            colour_code = "green" if numeric >= -20 else "yellow" if numeric >= -50 else "red"
+            return _colour_text(label, colour_code), label
+
+        if base_name in {"mom_macd", "mom_macd_signal", "mom_macd_hist"}:
+            label = f"{numeric:.4f}"
+            colour_code = "green" if numeric >= 0 else "red"
+            suffix = {
+                "mom_macd": "MACD",
+                "mom_macd_signal": "Signal",
+                "mom_macd_hist": "Hist",
+            }[base_name]
+            text = f"{suffix} {label}"
+            return _colour_text(text, colour_code), text
+
+        if base_name in {"trend_plus_di", "trend_minus_di", "trend_adx"}:
+            label = f"{numeric:.1f}"
+            colour_code = "green" if numeric >= 25 else "yellow" if numeric >= 20 else "red"
+            trend_labels = {
+                "trend_plus_di": "DI+",
+                "trend_minus_di": "DI-",
+                "trend_adx": "ADX",
+            }
+            text = f"{trend_labels.get(base_name, base_name)} {label}"
+            return _colour_text(text, colour_code), text
+
+        if base_name == "vol_obv":
+            label = _format_large(numeric)
+            return _colour_text(f"OBV {label}", "cyan"), f"OBV {label}"
+
+        if base_name in {"vol_garman_klass_20", "vol_realized_20"}:
+            pct = numeric * 100.0
+            label = f"{pct:.2f}% σ"
+            colour_code = "green" if pct <= 50 else "yellow" if pct <= 80 else "red"
+            return _colour_text(label, colour_code), label
+
+        if base_name == "ha_dir":
+            mapping = {1.0: ("HA up", "green"), 0.0: ("HA flat", "yellow"), -1.0: ("HA down", "red")}
+            label, colour = mapping.get(round(numeric), (f"HA {numeric:.2f}", "magenta"))
+            return _colour_text(label, colour), label
+
+        if base_name in {"pos_vs_bb_mid", "pos_vs_kelt_mid", "pos_vs_ema20"}:
+            label = f"{numeric:.2f}% offset"
+            colour_code = "green" if numeric >= 0 else "red"
+            return _colour_text(label, colour_code), label
+
+        if base_name in {"time_mod_sin", "time_mod_cos", "time_dow_sin", "time_dow_cos"}:
+            deg = math.degrees(math.asin(max(min(numeric, 1.0), -1.0)))
+            label = f"{numeric:.3f} (≈{deg:.0f}°)"
+            return _colour_text(label, "cyan"), label
+
+        formatted = f"{numeric:.6f}"
+        return None, formatted
+
+    def emit_oneshot_feature_dump(self) -> None:
+        if not getattr(self.args, "oneshot", False):
+            return
+        snapshot = self.last_snapshot
+        if snapshot is None:
+            LOGGER.info("Oneshot feature dump requested but no snapshot was processed.")
+            return
+        buy_features = snapshot.metadata.get("buy_feature_dump")
+        sell_features = snapshot.metadata.get("sell_feature_dump")
+        if not buy_features and not sell_features:
+            LOGGER.info("Oneshot feature dump unavailable — feature tensors were not captured.")
+            return
+        tables: List[Table] = []
+        if isinstance(buy_features, dict) and buy_features:
+            tables.append(self._build_feature_table("Buy Model", buy_features))
+        if isinstance(sell_features, dict) and sell_features:
+            tables.append(self._build_feature_table("Sell Model", sell_features))
+        if not tables:
+            LOGGER.info("Oneshot feature dump contained no numeric entries.")
+            return
+        title = f"Feature Snapshot {snapshot.timestamp:%Y-%m-%d %H:%M} UTC"
+        if len(tables) == 1:
+            console.print(Panel(tables[0], title=title, border_style="magenta"))
+        else:
+            console.print(Panel(Group(*tables), title=title, border_style="magenta"))
+
+    def _timestamp_to_base_row_id(self, ts: pd.Timestamp) -> int:
+        if not isinstance(ts, pd.Timestamp):
+            ts = pd.to_datetime(ts, utc=True)
+        else:
+            ts = ts.tz_convert("UTC") if ts.tzinfo else ts.tz_localize("UTC")
+        return int(ts.value // (self.args.granularity * 1_000_000_000))
+
+    def _predictions_from_bundle(
+        self,
+        mode: str,
+        bundle: Bundle,
+        model: torch.nn.Module,
+    ) -> EvalPredictions:
+        preds = run_inference(mode, model, bundle.X, bundle.A, self.device, batch_size=self.batch_size)
+        base_row_ids = bundle.metadata["base_row_id"].to_numpy(dtype=np.int64)
+        sort_index = np.argsort(base_row_ids)
+
+        metadata = bundle.metadata.iloc[sort_index].reset_index(drop=True)
+        bundle.metadata = metadata
+        bundle.X = bundle.X[sort_index]
+        bundle.A = bundle.A[sort_index]
+
+        row_ids = metadata["base_row_id"].to_numpy(dtype=np.int64)
+        expected_roi = preds["expected_roi"][sort_index]
+        logits = preds["logits"][sort_index]
+        confidence = expit(logits)
+        extras = {key: value[sort_index] for key, value in preds.items() if key not in {"expected_roi", "logits"}}
+        row_lookup = {int(row_id): idx for idx, row_id in enumerate(row_ids)}
+
+        return EvalPredictions(
+            metadata=metadata,
+            expected_roi=expected_roi,
+            confidence=confidence,
+            bundle=bundle,
+            extras=extras,
+            row_lookup=row_lookup,
+            row_ids=row_ids,
+        )
+
+    def _build_price_window(self, candles: pd.DataFrame, idx: int, hist: int) -> pd.DataFrame:
+        start = idx - hist + 1
+        if start < 0:
+            start = 0
+        window = candles.iloc[start : idx + 1].copy()
+        window = window[
+            [
+                "timestamp",
+                "open_raw",
+                "high_raw",
+                "low_raw",
+                "close_raw",
+                "volume_raw",
+            ]
+        ].rename(
+            columns={
+                "open_raw": "open",
+                "high_raw": "high",
+                "low_raw": "low",
+                "close_raw": "close",
+                "volume_raw": "volume",
+            }
+        )
+        window.reset_index(drop=True, inplace=True)
+        return window
+
+    def _assemble_trade_dataframe(
+        self,
+        buy_preds: EvalPredictions,
+        sell_preds: EvalPredictions,
+        *,
+        buy_threshold: Optional[float] = None,
+        sell_threshold: Optional[float] = None,
+    ) -> pd.DataFrame:
+        buy_thresh = self.buy_threshold if buy_threshold is None else buy_threshold
+        sell_thresh = self.sell_threshold if sell_threshold is None else sell_threshold
+
+        buy_conf = buy_preds.confidence
+        sell_conf = sell_preds.confidence
+        trade_mask = buy_conf >= buy_thresh
+        if not np.any(trade_mask):
+            return pd.DataFrame()
+
+        exit_mask = sell_conf >= sell_thresh
+        sell_meta = sell_preds.metadata.copy()
+
+        should_exit_arr = sell_meta.get("should_exit_label")
+        best_exit = sell_meta.get("best_exit_return_pct")
+        fallback = sell_meta.get("fallback_exit_return_pct")
+
+        if should_exit_arr is not None and best_exit is not None and fallback is not None:
+            should_exit_arr = should_exit_arr.to_numpy(dtype=bool)
+            best_exit = best_exit.to_numpy(dtype=np.float32)
+            fallback = fallback.to_numpy(dtype=np.float32)
+            selected_exit = np.where(exit_mask & should_exit_arr, best_exit, fallback)
+            net_returns = selected_exit - 2 * FEE_PERCENT_PER_SIDE
+        else:
+            LOGGER.warning(
+                "Sell metadata missing exit annotations; testflight will report confidence only."
+            )
+            should_exit_arr = np.zeros(len(sell_meta), dtype=bool)
+            selected_exit = np.full(len(sell_meta), np.nan, dtype=np.float32)
+            net_returns = np.full(len(sell_meta), np.nan, dtype=np.float32)
+
+        idx = np.where(trade_mask)[0]
+        buy_sub = buy_preds.metadata.iloc[idx].reset_index(drop=True)
+        sell_sub = sell_meta.iloc[idx].reset_index(drop=True)
+
+        df = pd.concat(
+            [
+                buy_sub.add_prefix("buy_"),
+                sell_sub.add_prefix("sell_"),
+            ],
+            axis=1,
+        )
+        df.sort_values("buy_timestamp", inplace=True)
+        df.reset_index(drop=True, inplace=True)
+        df["net_return"] = net_returns[idx]
+        df["raw_exit_return"] = selected_exit[idx]
+        df["exit_signal_fired"] = exit_mask[idx]
+        df["should_exit_label"] = should_exit_arr[idx]
+        df["buy_confidence"] = buy_conf[idx]
+        df["sell_confidence"] = sell_conf[idx]
+        df["buy_expected_roi"] = buy_preds.expected_roi[idx]
+        df["sell_expected_roi"] = sell_preds.expected_roi[idx]
+        df["buy_threshold"] = buy_thresh
+        df["sell_threshold"] = sell_thresh
+        return df
+
+    def _build_testflight_events(
+        self,
+        trades_df: pd.DataFrame,
+        summary_stats: Dict[str, Any],
+    ) -> List[Dict[str, Any]]:
+        events: List[Dict[str, Any]] = []
+        if trades_df.empty:
+            return events
+
+        recent = trades_df.tail(min(len(trades_df), 3))
+        for idx, row in recent.iterrows():
+            trade_number = idx + 1
+            buy_ts = pd.to_datetime(row["buy_timestamp"], utc=True).to_pydatetime()
+            sell_ts_raw = row.get("sell_timestamp", row["buy_timestamp"])
+            sell_ts = pd.to_datetime(sell_ts_raw, utc=True).to_pydatetime()
+            exit_minutes = (
+                row.get("sell_best_exit_minutes")
+                if row.get("exit_signal_fired")
+                else row.get("sell_fallback_exit_minutes")
+            )
+            exit_minutes = float(exit_minutes) if pd.notna(exit_minutes) else 0.0
+            net_return = float(row.get("net_return", 0.0))
+            buy_price = float(row.get("buy_entry_price", 0.0))
+            sell_price = row.get("sell_entry_price")
+            if pd.notna(sell_price):
+                sell_price_str = f"{float(sell_price):.4f}"
+            elif buy_price:
+                sell_price_str = f"{buy_price * (1 + net_return / 100.0):.4f}"
+            else:
+                sell_price_str = "--"
+
+            events.append(
+                {
+                    "timestamp": buy_ts,
+                    "kind": "open",
+                    "message": (
+                        f"Opened trade #{trade_number} @ {buy_price:.4f} | "
+                        f"conf {row['buy_confidence']:.3f}"
+                    ),
+                    "reason": f"confidence {row['buy_confidence']:.4f} ≥ threshold {self.buy_threshold:.4f}",
+                }
+            )
+            exit_reason = "signal" if row["exit_signal_fired"] else "fallback"
+            if row["exit_signal_fired"]:
+                reason_detail = (
+                    f"{exit_reason} confidence {row['sell_confidence']:.4f} ≥ threshold {self.sell_threshold:.4f}"
+                )
+            else:
+                reason_detail = f"{exit_reason} fallback"
+            events.append(
+                {
+                    "timestamp": sell_ts,
+                    "kind": "close",
+                    "message": (
+                        f"Closed trade #{trade_number} @ {sell_price_str} | "
+                        f"net {net_return:.3f}% | hold {exit_minutes:.1f}m"
+                    ),
+                    "reason": reason_detail,
+                }
+            )
+        return events
+
+    def _analyse_spacing(self, candles: pd.DataFrame) -> str:
+        if len(candles) < 2:
+            return colour("insufficient data", YELLOW)
+        ts_sec = (candles["timestamp"].astype("int64") // 1_000_000_000).to_numpy()
+        diffs = np.diff(ts_sec)
+        if diffs.size == 0:
+            return colour("single candle only", YELLOW)
+        window = diffs[-min(len(diffs), self.context_len) :]
+        expected = self.args.granularity
+        anomalies = window[window != expected]
+        if anomalies.size:
+            unique, counts = np.unique(anomalies, return_counts=True)
+            details = ", ".join(f"{int(val)}s×{int(cnt)}" for val, cnt in zip(unique, counts))
+            return colour(f"anomalies → {details}", RED)
+        return colour(f"{int(expected)}s spacing OK ({len(window)} samples)", GREEN)
+
+    def _build_candle_chart_lines(self, window: Optional[pd.DataFrame]) -> List[Text]:
+        if window is None or window.empty:
+            return [Text.from_markup("[dim]No price window available.[/dim]")]
+
+        df = window.copy()
+        df["timestamp"] = pd.to_datetime(df["timestamp"], utc=True, errors="coerce")
+        df = df.dropna(subset=["timestamp", "open", "high", "low", "close"])
+        if df.empty:
+            return [Text.from_markup("[dim]No price window available.[/dim]")]
+
+        df = df.tail(60)
+        min_price = float(df["low"].min())
+        max_price = float(df["high"].max())
+        span = max(max_price - min_price, 1e-9)
+        levels = 18
+        step = span / max(levels - 1, 1)
+
+        marker_lookup: Dict[datetime, str] = {}
+        markers_df = self.thresholds.markers_dataframe()
+        for row in markers_df.itertuples(index=False):
+            ts = getattr(row, "timestamp")
+            if isinstance(ts, pd.Timestamp):
+                ts_dt = ts.to_pydatetime()
+            else:
+                ts_dt = ts
+            if ts_dt.tzinfo is None:
+                ts_dt = ts_dt.replace(tzinfo=timezone.utc)
+            ts_key = ts_dt.astimezone(timezone.utc).replace(second=0, microsecond=0)
+            current = marker_lookup.get(ts_key)
+            symbol = "▲" if getattr(row, "marker_type") == "buy" else "▼"
+            if current and current != symbol:
+                symbol = "✚"
+            marker_lookup[ts_key] = symbol
+
+        timestamps: List[datetime] = []
+        candles: List[Tuple[float, float, float, float]] = []
+        for _, row in df.iterrows():
+            ts = row["timestamp"].to_pydatetime().replace(second=0, microsecond=0)
+            timestamps.append(ts)
+            candles.append(
+                (
+                    float(row["open"]),
+                    float(row["high"]),
+                    float(row["low"]),
+                    float(row["close"]),
+                )
+            )
+
+        grid_lines: List[Text] = []
+        for level_idx in range(levels):
+            row_top = max_price - level_idx * step
+            row_bottom = row_top - step
+            cells: List[str] = []
+            for open_p, high_p, low_p, close_p in candles:
+                if high_p < row_bottom or low_p > row_top:
+                    cells.append(" ")
+                    continue
+                body_top = max(open_p, close_p)
+                body_bottom = min(open_p, close_p)
+                bull = close_p >= open_p
+                in_body = body_bottom <= row_top and body_top >= row_bottom
+                above_body = row_top > body_top and row_bottom <= high_p
+                below_body = row_bottom < body_bottom and row_top >= low_p
+                if in_body:
+                    style = "green" if bull else "red"
+                    cells.append(f"[{style}]█[/]")
+                else:
+                    if above_body and not below_body:
+                        cells.append("[grey50]╷[/]")
+                    elif below_body and not above_body:
+                        cells.append("[grey50]╵[/]")
+                    elif above_body and below_body:
+                        dist_top = row_top - body_top
+                        dist_bottom = body_bottom - row_bottom
+                        if dist_top >= dist_bottom:
+                            cells.append("[grey50]╷[/]")
+                        else:
+                            cells.append("[grey50]╵[/]")
+                    else:
+                        cells.append(" ")
+            label = f"{row_top:>8.4f}" if level_idx % 2 == 0 else "        "
+            grid_lines.append(Text.from_markup(f"{label} ║ {' '.join(cells)}"))
+
+        marker_cells: List[str] = []
+        for ts, (open_p, high_p, low_p, close_p) in zip(timestamps, candles):
+            val = marker_lookup.get(ts, " ")
+            if val == "▲":
+                marker_cells.append("[green]▲[/]")
+            elif val == "▼":
+                marker_cells.append("[red]▼[/]")
+            elif val == "✚":
+                marker_cells.append("[magenta]✚[/]")
+            else:
+                marker_cells.append(" ")
+        marker_row = Text.from_markup(f"        ║ {' '.join(marker_cells)}")
+
+        first_ts = df["timestamp"].iloc[0].to_pydatetime()
+        last_ts = df["timestamp"].iloc[-1].to_pydatetime()
+        range_line = Text.from_markup(
+            f"[grey]Range[/] {min_price:.4f} → {max_price:.4f}"
+        )
+        times_line = Text.from_markup(
+            f"[grey]{first_ts:%m-%d %H:%M} … {last_ts:%m-%d %H:%M}[/grey]"
+        )
+
+        return grid_lines + [marker_row, range_line, times_line]
+
+    def _build_display_info(
+        self,
+        snapshots: List[SignalSnapshot],
+        events: List[Dict[str, Any]],
+        spacing_status: str,
+    ) -> Dict[str, Any]:
+        last = snapshots[-1]
+        now = datetime.now(timezone.utc)
+        boundary = self._next_boundary_after(last.timestamp)
+        target = boundary + timedelta(seconds=self.post_close_buffer)
+        eta = max((target - now).total_seconds(), 0.0)
+
+        context_seconds = self.args.granularity * max(self.context_len - 1, 1)
+        context_start = last.timestamp - timedelta(seconds=context_seconds)
+
+        context_line = (
+            f"[cyan]Context[/] {context_start:%Y-%m-%d %H:%M} → {last.timestamp:%Y-%m-%d %H:%M} "
+            f"({self.context_len} bars)"
+        )
+        candle_line = (
+            f"[cyan]Candle[/] {last.timestamp:%Y-%m-%d %H:%M} | open {last.open_price:.4f} | "
+            f"high {last.high_price:.4f} | low {last.low_price:.4f} | close [bold]{last.close_price:.4f}[/bold]"
+        )
+        signals_line = self._format_signal_line(last)
+
+        event_lines: List[str] = []
+        for entry in events or []:
+            timestamp = entry.get("timestamp")
+            ts_str = timestamp.strftime("%H:%M") if isinstance(timestamp, datetime) else "--"
+            colour_code = GREEN if entry.get("kind") == "open" else RED
+            message = entry.get("message", "")
+            reason = entry.get("reason")
+            if reason:
+                event_lines.append(
+                    f"[grey]{ts_str}[/] — {colour(message, colour_code)} [grey]({reason})[/]"
+                )
+            else:
+                event_lines.append(f"[grey]{ts_str}[/] — {colour(message, colour_code)}")
+        if not event_lines:
+            event_lines = ["[dim]No trade actions in this period.[/dim]"]
+
+        summary_bundle = self.thresholds.summary()
+        aggregate = summary_bundle["aggregate"]
+        trade_lines = [
+            f"[cyan]Profiles[/] {aggregate['profiles']} running",
+            f"[cyan]Trades[/] total {aggregate['trades_total']} (closed {aggregate['trades_closed']} / open {aggregate['trades_open']})",
+            f"[cyan]PnL[/] {self._format_percent(aggregate['pnl_sum_pct'])} | "
+            f"[cyan]Avg[/] {self._format_percent(aggregate['pnl_avg_pct'])} | "
+            f"[cyan]Sim[/] {self._format_percent(aggregate.get('pnl_sum_pct_sim', aggregate['pnl_sum_pct']))}",
+            f"[cyan]Wins[/] {aggregate['wins']} | [cyan]Losses[/] {aggregate['losses']}",
+        ]
+        diff_real_sim = aggregate['pnl_sum_pct'] - aggregate.get('pnl_sum_pct_sim', aggregate['pnl_sum_pct'])
+        trade_lines.append(f"[cyan]Δ Real−Sim[/] {self._format_percent(diff_real_sim)}")
+        if self.execution_manager.real_trading_enabled:
+            trade_lines.insert(
+                0,
+                "[bold red]REAL CAPITAL MODE[/] Wallet connected; fills executed on-chain.",
+            )
+        active_trades = self.thresholds.active_trades()
+        if active_trades:
+            for trade in active_trades[:3]:
+                status_tag = "[green]ACTIVE[/]" if trade.entry_live_filled else "[yellow]PENDING[/]"
+                elapsed = (snapshots[-1].timestamp - trade.entry_time).total_seconds() / 60.0
+                unrealised = (last.close_price - trade.entry_price) / trade.entry_price * 100.0 if trade.entry_price else 0.0
+                trade_size = trade.entry_size_sol or self.trade_size_sol
+                position_value = trade_size * last.close_price
+                if self.execution_manager.real_trading_enabled:
+                    if trade.entry_fee_pct is not None:
+                        fee_text = f"fee≈{trade.entry_fee_pct:+.3f}%"
+                    else:
+                        fee_text = f"slip {self._format_percent(trade.entry_slippage_pct or 0.0)}"
+                else:
+                    fee_side = f"{FEE_PERCENT_PER_SIDE:.2f}%"
+                    fee_round = f"{FEE_PERCENT_PER_SIDE * 2:.2f}%"
+                    fee_text = (
+                        f"slip {self._format_percent(trade.entry_slippage_pct or 0.0)} | "
+                        f"fees {fee_side}/side ({fee_round} rt)"
+                    )
+                if not trade.entry_live_filled:
+                    fee_text = f"awaiting fill • retry in {max((trade.next_entry_retry_ts or time.time()) - time.time(), 0.0):.0f}s"
+                trade_lines.append(
+                    f"{status_tag} {trade.profile_label} #{trade.index} @ {trade.entry_price:.4f} "
+                    f"(fill {(trade.entry_fill_price or trade.entry_price):.4f}) | "
+                    f"held {elapsed:.1f} min | entry conf {self._colour_confidence(trade.entry_confidence)} | "
+                    f"unreal {self._format_percent(unrealised)} | size {trade_size:.3f} SOL (~${position_value:,.2f}) | "
+                    f"{fee_text}"
+                )
+            remaining = len(active_trades) - 3
+            if remaining > 0:
+                trade_lines.append(f"[dim]+{remaining} additional active trades[/dim]")
+        else:
+            trade_lines.append("[dim]No open trades.[/dim]")
+
+        meta_lines = [spacing_status]
+        buy_min, buy_max, sell_min, sell_max = self.thresholds.threshold_span()
+        meta_lines.append(
+            f"[magenta]Confidence baseline[/] buy≥{self.buy_threshold:.4f} | sell≥{self.sell_threshold:.4f} "
+            f"(range buy {buy_min:.4f}–{buy_max:.4f}, sell {sell_min:.4f}–{sell_max:.4f})"
+        )
+        meta_lines.append(
+            f"[cyan]Next poll target[/] {eta:4.0f}s (candle {boundary:%H:%M} UTC +{int(self.post_close_buffer)}s)"
+        )
+        profile_size_lines: List[str] = []
+        for cfg in self.thresholds.profiles():
+            if cfg.trade_size_sol:
+                profile_size_lines.append(f"{cfg.identifier}={cfg.trade_size_sol:.3f} SOL")
+        if profile_size_lines:
+            trade_size_line = f"[cyan]Trade size[/] {' | '.join(profile_size_lines)}"
+        else:
+            trade_size_usd = self.trade_size_sol * last.close_price
+            trade_size_line = f"[cyan]Trade size[/] {self.trade_size_sol:.3f} SOL (~${trade_size_usd:,.2f})"
+        if self.execution_manager.real_trading_enabled:
+            trade_size_line += " [bold red]LIVE[/bold red]"
+        meta_lines.append(trade_size_line)
+        wallet_meta = self.execution_manager.wallet_status(price_usd=last.close_price)
+        if wallet_meta:
+            sol_balance = wallet_meta.get("sol_balance", 0.0)
+            usdc_balance = wallet_meta.get("usdc_balance", 0.0)
+            total_value = wallet_meta.get("total_value_usd")
+            sol_value = wallet_meta.get("sol_value_usd")
+            usdc_value = wallet_meta.get("usdc_value_usd")
+            wallet_line = (
+                f"[cyan]Wallet[/] {sol_balance:.4f} SOL"
+                f"{f' (~${sol_value:,.2f})' if sol_value is not None else ''}"
+                f" + {usdc_balance:,.2f} USDC"
+                f"{f' (~${usdc_value:,.2f})' if usdc_value is not None else ''}"
+            )
+            if total_value is not None:
+                wallet_line += f" = ${total_value:,.2f}"
+            meta_lines.append(wallet_line)
+            if not self.execution_manager.real_trading_enabled:
+                meta_lines.append(
+                    f"[cyan]Fees[/] {wallet_meta['fees_per_side_pct']:.2f}% per side | "
+                    f"{wallet_meta['round_trip_fee_pct']:.2f}% round trip"
+                )
+        if self.real_mode_threshold_note:
+            meta_lines.append(f"[red]Live lock[/] {self.real_mode_threshold_note}")
+        if self._startup_guard_active:
+            meta_lines.append("[yellow]Startup guard[/] waiting for first new candle before executing trades.")
+        meta_lines.append(self._state_descriptor(last))
+
+        chart_lines = self._build_candle_chart_lines(self.latest_price_window)
+        experiments_lines = getattr(self, "latest_experiments_lines", [])
+        if self.real_mode_threshold_table:
+            threshold_lines = self.real_mode_threshold_table
+        else:
+            threshold_lines = self.latest_threshold_lines or self._render_threshold_lines()
+
+        info: Dict[str, Any] = {
+            "processed": True,
+            "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "context": context_line,
+            "candle": candle_line,
+            "signals": signals_line,
+            "events": event_lines,
+            "trade_summary": trade_lines,
+            "meta": meta_lines,
+            "chart_lines": chart_lines,
+            "experiments": experiments_lines,
+        }
+        if threshold_lines:
+            info["thresholds"] = threshold_lines
+        if self.testflight_lines:
+            info["testflight"] = self.testflight_lines.copy()
+            self.testflight_lines.clear()
+        else:
+            info.pop("testflight", None)
+
+        return info
+
+    def _build_wait_info(self, note: str, countdown: Optional[float] = None) -> Dict[str, Any]:
+        if self.last_display_info:
+            base = copy.deepcopy(self.last_display_info)
+        else:
+            base = {
+                "processed": False,
+                "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "context": "[cyan]Context[/] awaiting initial candle",
+                "candle": "[cyan]Candle[/] --",
+                "signals": "[cyan]Signals[/] buy conf -- | sell conf --",
+                "events": ["[dim]No trade actions yet.[/dim]"],
+                "trade_summary": ["[dim]No trades yet.[/dim]"],
+                "meta": [],
+            }
+            base["signals"] = (
+                f"[cyan]Signals[/] buy conf -- (needs ≥{self.buy_threshold:.4f}) ‖ "
+                f"sell conf -- (needs ≥{self.sell_threshold:.4f})"
+            )
+        base["processed"] = False
+        base["now"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        poll_seconds = 0.0
+        if self.next_poll_ready is not None:
+            poll_seconds = max((self.next_poll_ready - datetime.now(timezone.utc)).total_seconds(), 0.0)
+            boundary_str = self.next_boundary.strftime("%H:%M") if self.next_boundary else "--"
+            target_line = (
+                f"[cyan]Poll target[/] {poll_seconds:4.0f}s (candle {boundary_str} UTC +{int(self.post_close_buffer)}s)"
+            )
+        else:
+            target_line = "[cyan]Poll target[/] aligning…"
+        countdown_value = poll_seconds if countdown is None else max(countdown, 0.0)
+        countdown_text = f"[cyan]Next check in[/] {countdown_value:4.0f}s"
+        thresholds_line = (
+            f"[magenta]Confidence baseline[/] buy≥{self.buy_threshold:.4f} | sell≥{self.sell_threshold:.4f}"
+        )
+        buy_min, buy_max, sell_min, sell_max = self.thresholds.threshold_span()
+        range_line = (
+            f"[magenta]Range[/] buy {buy_min:.4f}–{buy_max:.4f} | sell {sell_min:.4f}–{sell_max:.4f}"
+        )
+        state_line = self._state_descriptor(self.last_snapshot)
+        profile_size_lines: List[str] = []
+        for cfg in self.thresholds.profiles():
+            if cfg.trade_size_sol:
+                profile_size_lines.append(f"{cfg.identifier}={cfg.trade_size_sol:.3f} SOL")
+        if profile_size_lines:
+            trade_size_line = f"[cyan]Trade size[/] {' | '.join(profile_size_lines)}"
+        else:
+            trade_size_line = f"[cyan]Trade size[/] {self.trade_size_sol:.3f} SOL"
+        meta_lines = [
+            self.last_spacing_status,
+            thresholds_line,
+            range_line,
+            target_line,
+            countdown_text,
+            note,
+            state_line,
+            trade_size_line,
+        ]
+        wallet_meta = self.execution_manager.wallet_status(
+            price_usd=(self.last_snapshot.close_price if self.last_snapshot else None)
+        )
+        if wallet_meta:
+            sol_balance = wallet_meta.get("sol_balance", 0.0)
+            usdc_balance = wallet_meta.get("usdc_balance", 0.0)
+            total_value = wallet_meta.get("total_value_usd")
+            sol_value = wallet_meta.get("sol_value_usd")
+            usdc_value = wallet_meta.get("usdc_value_usd")
+            wallet_line = (
+                f"[cyan]Wallet[/] {sol_balance:.4f} SOL"
+                f"{f' (~${sol_value:,.2f})' if sol_value is not None else ''}"
+                f" + {usdc_balance:,.2f} USDC"
+                f"{f' (~${usdc_value:,.2f})' if usdc_value is not None else ''}"
+            )
+            if total_value is not None:
+                wallet_line += f" = ${total_value:,.2f}"
+            meta_lines.append(wallet_line)
+            if not self.execution_manager.real_trading_enabled:
+                meta_lines.append(
+                    f"[cyan]Fees[/] {wallet_meta['fees_per_side_pct']:.2f}% per side | "
+                    f"{wallet_meta['round_trip_fee_pct']:.2f}% round trip"
+                )
+        if self.testflight_lines:
+            base["testflight"] = self.testflight_lines.copy()
+            self.testflight_lines.clear()
+        else:
+            base.pop("testflight", None)
+        base["meta"] = meta_lines
+        if self.latest_threshold_lines:
+            base["thresholds"] = self.latest_threshold_lines.copy()
+        if self.adaptive_status_lines:
+            base["adaptive"] = self.adaptive_status_lines.copy()
+        return base
+
+    def _sleep_with_updates(self, duration: float, dashboard: TerminalDashboard) -> None:
+        remaining = float(max(duration, 0.0))
+        while remaining > 0 and not self.stop_requested:
+            dashboard.update(self._build_wait_info("[dim]Monitoring…[/dim]", countdown=remaining))
+            self.execution_manager.retry_pending_orders()
+            now = datetime.now(timezone.utc)
+            if self.next_poll_ready and now >= self.next_poll_ready:
+                step = min(self.post_close_poll, remaining)
+            else:
+                step = min(max(5.0, self.post_close_poll), remaining)
+            time.sleep(step)
+            remaining -= step
+
+    def _format_signal_line(self, snapshot: SignalSnapshot) -> str:
+        buy_conf = self._colour_confidence(snapshot.buy_confidence)
+        sell_conf = self._colour_confidence(snapshot.sell_confidence, is_sell=True)
+        buy_met = snapshot.buy_confidence >= self.buy_threshold
+        sell_met = snapshot.sell_confidence >= self.sell_threshold
+        buy_status = colour("triggered", GREEN) if buy_met else colour("waiting", YELLOW)
+        sell_status = colour("triggered", RED) if sell_met else colour("idle", YELLOW)
+        return (
+            "[cyan]Signals[/] "
+            f"buy conf {buy_conf} (needs ≥{self.buy_threshold:.4f} → {buy_status}) ‖ "
+            f"sell conf {sell_conf} (needs ≥{self.sell_threshold:.4f} → {sell_status})"
+        )
+
+    def _format_testflight_lines(self, report: Dict[str, Any]) -> List[str]:
+        if not report:
+            return []
+        summary = report.get("summary", {})
+        start_ts = report.get("start")
+        end_ts = report.get("end")
+        timeframe = ""
+        if isinstance(start_ts, datetime) and isinstance(end_ts, datetime):
+            timeframe = (
+                f"{start_ts:%Y-%m-%d %H:%M} → {end_ts:%Y-%m-%d %H:%M}"
+            )
+        lines: List[str] = []
+        if timeframe:
+            lines.append(
+                f"[yellow]Testflight[/] {timeframe} ({report.get('candles', 0)} candles)"
+            )
+        else:
+            lines.append(f"[yellow]Testflight[/] {report.get('candles', 0)} candles")
+
+        trades_total = summary.get("trades_total", 0)
+        trades_closed = summary.get("trades_closed", 0)
+        trades_open = summary.get("trades_open", 0)
+        pnl = summary.get("pnl_sum_pct", 0.0)
+        lines.append(
+            f"[cyan]Trades[/] total {trades_total} (closed {trades_closed} / open {trades_open}) | "
+            f"PnL {self._format_percent(pnl)}"
+        )
+
+        wins = summary.get("wins", 0)
+        losses = summary.get("losses", 0)
+        duration = report.get("duration_seconds", 0.0)
+        lines.append(
+            f"[cyan]Wins[/] {wins} | [cyan]Losses[/] {losses} | "
+            f"[cyan]Runtime[/] {duration:.1f}s"
+        )
+        return lines
+
+    def _colour_confidence(self, value: float, *, is_sell: bool = False) -> str:
+        if value >= 0.75:
+            code = RED if is_sell else GREEN
+        elif value >= 0.5:
+            code = YELLOW
+        else:
+            code = GRAY
+        return colour(f"{value:.3f}", code)
+
+    def _format_percent(self, value: float) -> str:
+        if value > 0:
+            code = GREEN
+        elif value < 0:
+            code = RED
+        else:
+            code = YELLOW
+        return colour(f"{value:.3f}%", code)
+
+    def _state_descriptor(self, last: Optional[SignalSnapshot]) -> str:
+        active = self.thresholds.active_trades()
+        if active:
+            return f"{colour('IN TRADE', GREEN)} monitoring {len(active)} profile(s)"
+        if last is None:
+            return f"{colour('WAITING', YELLOW)} awaiting initial candle"
+        margin = last.buy_confidence - self.buy_threshold
+        if margin >= 0:
+            return f"{colour('ENTRY READY', GREEN)} buy confidence ≥ trigger"
+        return f"{colour('WAITING', YELLOW)} buy confidence below trigger"
+
+    def launch_viewer(self) -> None:
+        if self.latest_price_window is None or self.latest_feature_window is None:
+            LOGGER.warning("No data available for viewer.")
+            return
+
+        markers_df = self.thresholds.markers_dataframe()
+
+        from analyze import launch_pygame_viewer  # pylint: disable=import-outside-toplevel
+
+        legend = [
+            "Candles depict raw 15 m SOL-USD price action.",
+            "Green triangles: buy entries; Red triangles: sell exits.",
+            "Dashed connectors illustrate trade-duration linking between markers.",
+        ]
+
+        LOGGER.info("Launching pygame viewer with %s candles and %s markers.", len(self.latest_price_window), len(markers_df))
+        launch_pygame_viewer(
+            self.latest_price_window.reset_index(drop=True),
+            self.latest_feature_window.reset_index(drop=True),
+            legend,
+            markers_df,
+        )
+
+
+# --------------------------------------------------------------------------------------
+# Utilities
+# --------------------------------------------------------------------------------------
+
+
+def resolve_thresholds(
+    buy_override: Optional[float],
+    sell_override: Optional[float],
+    path_override: Optional[Path],
+) -> Tuple[float, float]:
+    def _safe_threshold(label: str, candidate: Optional[float], stats: Optional[Dict[str, Any]], source: str) -> Optional[float]:
+        if candidate is None:
+            return None
+        try:
+            value = float(candidate)
+        except (TypeError, ValueError):
+            LOGGER.warning("Ignoring %s threshold from %s (non-numeric: %r)", label.lower(), source, candidate)
+            return None
+        if not math.isfinite(value):
+            LOGGER.warning("Ignoring %s threshold from %s (non-finite: %.6f)", label.lower(), source, value)
+            return None
+        if stats:
+            max_val = stats.get("max")
+            min_val = stats.get("min")
+            eps = 1e-6
+            if max_val is not None and value > float(max_val) + eps:
+                LOGGER.warning(
+                    "%s threshold %.4f from %s exceeds observed max confidence %.4f; discarding.",
+                    label,
+                    value,
+                    source,
+                    float(max_val),
+                )
+                return None
+            if min_val is not None and value < float(min_val) - eps:
+                LOGGER.warning(
+                    "%s threshold %.4f from %s falls below observed min confidence %.4f; discarding.",
+                    label,
+                    value,
+                    source,
+                    float(min_val),
+                )
+                return None
+        return value
+
+    def _fallback(label: str, stats: Optional[Dict[str, Any]]) -> Optional[float]:
+        if not stats:
+            return None
+        key = "p820" if label == "Buy" else "p900"
+        # stored quantiles use thousandth formatting; gracefully handle missing keys
+        return stats.get(key) or stats.get("median") or stats.get("mean")
+
+    if buy_override is not None and sell_override is not None:
+        return float(buy_override), float(sell_override)
+
+    paths: List[Path] = []
+    if path_override:
+        paths.append(Path(path_override))
+    default_json = Path("buy_sell_combined_evaluation.json")
+    if default_json.exists():
+        paths.append(default_json)
+
+    for path in paths:
+        if not path.exists():
+            continue
+        try:
+            data = json.loads(path.read_text())
+        except json.JSONDecodeError:
+            LOGGER.warning("Failed to parse %s", path)
+            continue
+        stats = data.get("confidence_summary") or {}
+        thresholds = data.get("thresholds") or {}
+        best = data.get("best") or {}
+
+        buy_candidate = thresholds.get("buy", best.get("buy_threshold"))
+        sell_candidate = thresholds.get("sell", best.get("sell_threshold"))
+        buy_stats = stats.get("buy") if isinstance(stats, dict) else None
+        sell_stats = stats.get("sell") if isinstance(stats, dict) else None
+
+        buy_value = _safe_threshold("Buy", buy_candidate, buy_stats, str(path))
+        sell_value = _safe_threshold("Sell", sell_candidate, sell_stats, str(path))
+
+        if buy_value is not None and sell_value is not None:
+            LOGGER.info("Loaded thresholds from %s", path)
+            return buy_value, sell_value
+
+        # Fall back to quantile defaults stored in the report if available.
+        buy_fallback = _fallback("Buy", buy_stats)
+        sell_fallback = _fallback("Sell", sell_stats)
+        if buy_fallback is not None and sell_fallback is not None:
+            LOGGER.warning(
+                "Using fallback confidence quantiles from %s → buy≥%.4f | sell≥%.4f",
+                path,
+                float(buy_fallback),
+                float(sell_fallback),
+            )
+            return float(buy_fallback), float(sell_fallback)
+
+    LOGGER.warning("Falling back to neutral thresholds (0.0) – consider providing overrides.")
+    return 0.0, 0.0
+
+
+def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Real-time Coinbase scorer for 15m SOL buy/sell models.")
+    parser.add_argument("--device", default=None, help="Torch device (default: auto)")
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=256,
+        help="Batch size for inference (kept for compatibility with evaluation helpers).",
+    )
+    parser.add_argument(
+        "--poll-seconds",
+        type=float,
+        default=None,
+        help="Deprecated: legacy sleep duration; retained for CLI compatibility (ignored).",
+    )
+    parser.add_argument(
+        "--idle-wait-seconds",
+        type=float,
+        default=None,
+        help="Deprecated: legacy idle sleep duration; retained for CLI compatibility (ignored).",
+    )
+    parser.add_argument(
+        "--retry-checks",
+        type=int,
+        default=None,
+        help="Deprecated: legacy retry counter; retained for CLI compatibility (ignored).",
+    )
+    parser.add_argument(
+        "--product",
+        default=COINBASE_PRODUCT_DEFAULT,
+        help="Coinbase product symbol to monitor (default: SOL-USD).",
+    )
+    parser.add_argument(
+        "--granularity",
+        type=int,
+        default=COINBASE_GRANULARITY,
+        help="Candle granularity in seconds (default: 900 = 15 minutes).",
+    )
+    parser.add_argument(
+        "--history-multiplier",
+        type=int,
+        default=None,
+        help="Multiply the model context length by this value to determine how many candles to request each poll (default: 4×).",
+    )
+    parser.add_argument(
+        "--min-candles",
+        type=int,
+        default=None,
+        help="Override the absolute minimum number of candles fetched each poll (takes precedence over --history-multiplier).",
+    )
+    parser.add_argument(
+        "--max-hold-minutes",
+        type=int,
+        default=None,
+        help="Force close any open trade after this many minutes even if the sell model has not triggered.",
+    )
+    parser.add_argument(
+        "--buy-threshold",
+        type=float,
+        default=None,
+        help="Override the buy confidence threshold used for live entries (0-1 range).",
+    )
+    parser.add_argument(
+        "--sell-threshold",
+        type=float,
+        default=None,
+        help="Override the sell confidence threshold used for exits (0-1 range).",
+    )
+    parser.add_argument(
+        "--thresholds-path",
+        type=Path,
+        default=None,
+        help="Path to a buy/sell evaluation JSON file that stores the default thresholds.",
+    )
+    parser.add_argument(
+        "--threshold-pairs",
+        type=str,
+        default=None,
+        help="Seed multiple threshold pairs (comma separated buy:sell or path to JSON/CSV).",
+    )
+    parser.add_argument(
+        "--threshold-variant-count",
+        type=int,
+        default=None,
+        help="Concurrent threshold variants maintained around the baseline (default: 100).",
+    )
+    parser.add_argument(
+        "--threshold-variant-delta",
+        type=float,
+        default=None,
+        help="Fractional delta for symmetric threshold perturbations, e.g. 0.05 ⇒ ±5%% (default: 0.05).",
+    )
+    parser.add_argument(
+        "--dynamic-thresholds",
+        action="store_true",
+        help="Recompute best thresholds each candle and refresh variants automatically.",
+    )
+    parser.add_argument(
+        "--adaptive-lookback",
+        type=int,
+        default=ADAPTIVE_DEFAULT_LOOKBACK,
+        help=(
+            "Number of recent closed candles retained for adaptive threshold search"
+            f" (default: {ADAPTIVE_DEFAULT_LOOKBACK})."
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-refresh",
+        type=int,
+        default=ADAPTIVE_DEFAULT_REFRESH,
+        help=(
+            "Closed candles between adaptive recalibration attempts"
+            f" (default: {ADAPTIVE_DEFAULT_REFRESH})."
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-min-trades",
+        type=int,
+        default=ADAPTIVE_MIN_TRADES,
+        help=(
+            "Minimum trades required inside the adaptive lookback window before applying"
+            " a candidate threshold pair (default: 25)."
+        ),
+    )
+    parser.add_argument(
+        "--adaptive-thresholds",
+        dest="adaptive_thresholds",
+        action="store_true",
+        help="Enable the rolling adaptive threshold logic (static thresholds are the default).",
+    )
+    parser.add_argument(
+        "--no-adaptive-thresholds",
+        dest="adaptive_thresholds",
+        action="store_false",
+        help="Explicitly disable the rolling adaptive threshold logic.",
+    )
+    parser.set_defaults(adaptive_thresholds=False)
+    parser.add_argument(
+        "--offline-candles",
+        type=Path,
+        default=None,
+        help="Load candles from a local parquet/csv file instead of querying Coinbase.",
+    )
+    parser.add_argument(
+        "--skip-testflight",
+        action="store_true",
+        help="Skip the startup unseen inference warm-up.",
+    )
+    parser.add_argument(
+        "--pygame",
+        action="store_true",
+        help="Open the analyze.py pygame viewer after processing (auto-enables --oneshot).",
+    )
+    parser.add_argument(
+        "--catchup",
+        action="store_true",
+        help="On startup, process backlog candles sequentially until caught up to the most recent close.",
+    )
+    parser.add_argument(
+        "--oneshot",
+        action="store_true",
+        help="Process the most recent closed candle(s) once and exit instead of running as a loop.",
+    )
+    parser.add_argument(
+        "--private-key",
+        type=str,
+        default=None,
+        help="Base58-encoded Solana private key for live Jupiter execution (handle with extreme care).",
+    )
+    parser.add_argument(
+        "--stop-loss-percent",
+        type=float,
+        default=None,
+        help="Manual stop-loss drawdown percentage to honour for live trades (e.g. 20 = stop at -20%%).",
+    )
+    parser.add_argument(
+        "--swap-retry-seconds",
+        type=float,
+        default=300.0,
+        help="Maximum seconds to keep retrying on-chain fills before falling back to a simulated fill (default: 300).",
+    )
+    parser.add_argument(
+        "--manual-stoploss-confirm",
+        action="store_true",
+        help="Skip interactive confirmation of the provided stop-loss percentage (headless mode).",
+    )
+    parser.add_argument(
+        "--test-unloaded",
+        action="store_true",
+        help="Force rebuild/unload of models after each threshold mutation during testing.",
+    )
+    parser.add_argument(
+        "--jupiter-url",
+        type=str,
+        default="https://lite-api.jup.ag/swap/v1",
+        help="Jupiter API endpoint base URL for live execution.",
+    )
+    parser.add_argument(
+        "--solana-rpc",
+        type=str,
+        default="https://api.mainnet-beta.solana.com",
+        help="Solana RPC endpoint for signing/broadcasting live transactions.",
+    )
+    parser.add_argument(
+        "--trade-size-sol",
+        type=float,
+        default=1.0,
+        help="Nominal SOL size per live trade when executing with a hot wallet.",
+    )
+    parser.add_argument(
+        "--profile-sizes-sol",
+        type=str,
+        default=None,
+        help="Comma-separated SOL sizes (in order) for live threshold profiles, e.g. '1.5,0.5'.",
+    )
+    parser.add_argument(
+        "--trade-size-usdc",
+        type=float,
+        default=None,
+        help="Optional USDC budget per live entry; when set, entries spend this USDC amount (ExactIn) before buying SOL.",
+    )
+    parser.add_argument(
+        "--slippage-bps",
+        type=float,
+        default=50.0,
+        help="Slippage tolerance in basis points for Jupiter swaps (default 50 bps).",
+    )
+    parser.add_argument(
+        "--allow-multi-profile-live",
+        action="store_true",
+        help="Permit multiple threshold variants while live trading (default: disabled; only primary profile executes).",
+    )
+    parser.add_argument(
+        "--log-root",
+        type=Path,
+        default=None,
+        help="Directory to place trading session logs (default: alongside trading.py).",
+    )
+    parser.add_argument(
+        "--post-close-buffer",
+        type=float,
+        default=60.0,
+        help="Seconds to wait after the candle boundary before polling for the closed bar (default: 60).",
+    )
+    parser.add_argument(
+        "--post-close-poll",
+        type=float,
+        default=1.0,
+        help="Polling cadence in seconds once the buffer has elapsed and data is pending (default: 1).",
+    )
+    parser.add_argument("--log-level", default="WARNING", help="Logging level (DEBUG, INFO, WARNING, ...).")
+    parser.add_argument("--multi-pass", action="store_true", help="Enable multi‑pass experiment mode: load multiple model copies, test varied thresholds, and serve JSON.")
+    parser.add_argument("--server-port", type=int, default=8765, help="HTTP status server port for multi‑pass JSON.")
+    parser.add_argument("--target-utilization", type=float, default=0.8, help="Target GPU/RAM utilization fraction for concurrency probe.")
+    parser.add_argument("--max-passes", type=int, default=9, help="Hard cap on number of model copies to evaluate.")
+    parser.add_argument("--random-perturb", type=float, default=0.15, help="Amplitude for random threshold perturbation around baseline.")
+    parser.add_argument("--concurrency", type=int, default=None, help="Override the automatically estimated concurrency.")
+    return parser.parse_args(argv)
+
+
+def configure_logging(level: str) -> None:
+    logging.basicConfig(
+        level=getattr(logging, level.upper(), logging.INFO),
+        format="%(asctime)s.%(msecs)03d %(levelname)s %(name)s: %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+
+def display_testflight_report(report: Dict[str, Any]) -> None:
+    if not report:
+        return
+
+    summary = report.get("summary", {})
+    start = report.get("start")
+    end = report.get("end")
+    if isinstance(start, datetime) and isinstance(end, datetime):
+        timeframe = f"{start:%Y-%m-%d %H:%M} → {end:%Y-%m-%d %H:%M}"
+    else:
+        timeframe = "--"
+
+    metrics = Table.grid(padding=(0, 2))
+    metrics.add_column(style="cyan", justify="left")
+    metrics.add_column(style="white", justify="left")
+    metrics.add_row("Candles", str(report.get("candles", 0)))
+    metrics.add_row("Snapshots", str(report.get("snapshots", 0)))
+    metrics.add_row("Timeframe", timeframe)
+    thresholds = report.get("thresholds", {})
+    if thresholds:
+        metrics.add_row(
+            "Thresholds",
+            f"buy ≥{thresholds.get('buy', 0.0):.4f} | sell ≥{thresholds.get('sell', 0.0):.4f}",
+        )
+    trades_total = summary.get("trades_total", 0)
+    trades_closed = summary.get("trades_closed", 0)
+    trades_open = summary.get("trades_open", 0)
+    metrics.add_row("Trades", f"{trades_total} (closed {trades_closed} / open {trades_open})")
+    pnl = summary.get("pnl_sum_pct", 0.0)
+    metrics.add_row("PnL (net %)", f"{pnl:.3f}")
+    wins = summary.get("wins", 0)
+    losses = summary.get("losses", 0)
+    metrics.add_row("Wins / Losses", f"{wins} / {losses}")
+    runtime = report.get("duration_seconds", 0.0)
+    metrics.add_row("Runtime", f"{runtime:.2f}s")
+
+    events = report.get("events", [])
+    event_panel = None
+    if events:
+        event_table = Table.grid(padding=(0, 1))
+        event_table.add_column(justify="left")
+        sample = events[-3:]
+        for entry in sample:
+            ts = entry.get("timestamp")
+            ts_str = ts.strftime("%Y-%m-%d %H:%M") if isinstance(ts, datetime) else "--"
+            message = entry.get("message", "")
+            reason = entry.get("reason")
+            if reason:
+                event_table.add_row(f"{ts_str} — {message} ({reason})")
+            else:
+                event_table.add_row(f"{ts_str} — {message}")
+        event_panel = Panel(event_table, title="Recent Signals", border_style="green")
+
+    segments = [metrics]
+    if event_panel is not None:
+        segments.append(event_panel)
+    console.print(
+        Panel(Group(*segments), title="Startup Testflight", border_style="yellow")
+    )
+
+def main(argv: Optional[Iterable[str]] = None) -> None:
+    args = parse_args(argv)
+    configure_logging(args.log_level)
+
+    session = LiveTradingSession(args)
+
+    if not session.skip_testflight:
+        try:
+            report = session.run_testflight()
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.exception("Startup testflight failed: %s", exc)
+            session.testflight_report = None
+            session.testflight_lines = [f"[red]Testflight failed[/] {exc}"]
+            console.print(Panel(f"Startup testflight failed: {exc}", border_style="red"))
+        else:
+            session.testflight_report = report
+            session.testflight_lines = session._format_testflight_lines(report)
+            display_testflight_report(report)
+    else:
+        session.testflight_report = None
+        if session.prefer_offline:
+            note = "[yellow]Testflight skipped (offline candles).[/]"
+        else:
+            note = "[yellow]Testflight skipped by user request.[/]"
+        session.testflight_lines = [note]
+        console.print(Panel(note, border_style="yellow"))
+
+    if getattr(args, "multi_pass", False):
+        try:
+            session.run_multipass()
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.exception("Multi‑pass phase failed: %s", exc)
+            with session._experiments_lock:
+                session._experiments_state["status"] = "error"
+                session._experiments_state["error"] = str(exc)
+                session._experiments_state["updated"] = datetime.now(timezone.utc).isoformat()
+    try:
+        with TerminalDashboard() as dashboard:
+            session.run(dashboard)
+    except KeyboardInterrupt:
+        LOGGER.warning("Keyboard interrupt received — requesting shutdown and liquidating SOL holdings.")
+        session.request_stop()
+        session.emergency_liquidate(reserve_usd=1.0)
+        LOGGER.warning("Shutdown complete.")
+    finally:
+        session.emit_oneshot_feature_dump()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

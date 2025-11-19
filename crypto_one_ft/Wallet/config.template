@@ -1,0 +1,18 @@
+# Configuration Template for Solana Swap Script
+# Copy this file to .env and update with your actual values
+
+# Solana RPC endpoint (required)
+RPC_URL=https://api.mainnet-beta.solana.com
+
+# Your wallet's base64-encoded secret key (required)
+# WARNING: Keep this secret! Never commit this to version control!
+SECRET_KEY=YOUR_BASE64_SECRET_KEY_HERE
+
+# Optional: Slippage tolerance in basis points (default: 50 = 0.5%)
+SLIPPAGE_BPS=50
+
+# Optional: Default amount in lamports (default: 1000000000 = 1 SOL)
+AMOUNT_LAMPORTS=1000000000
+
+# Optional: For Phantom wallet users (base58-encoded private key)
+# PHANTOM_KEY_B58=YOUR_BASE58_PRIVATE_KEY_HERE 

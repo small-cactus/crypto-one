@@ -1,0 +1,14 @@
+sell_policy:
+  type: "exponential_v1"
+  t0_min: 10
+  p0: 0.90
+  t1_min: 15
+  p1: 0.80
+  p_floor: 0.60
+  min_hold_hard: 0
+  emergency_cutoff: 0.995
+  confirm_hits: 2
+  ewma_alpha: 0.6
+  threshold_margin: 0.00
+  calibrator: "none"
+  log_debug: true

@@ -1,0 +1,138 @@
+[36mDevice → cuda[0m
+[1m[34m
+Full Dataset Evaluation[0m
+[------------------------] 1/6 Load dataset — reading file[==============----------] 1/6 Load dataset — inferring raw columns[===================-----] 1/6 Load dataset — subset last 1,311/26,208 rows (5.0%)[========================] 1/6 Load dataset — 1,311/26,208 rows • SOLUSDT_15m_Aug-Sep_2025.csv (raw columns inferred)
+[33m    ⚠️  Dataset lacked *_raw columns; using provided OHLC values as-is.[0m
+[36m    ℹ️  Evaluating last 1,311 rows (5.0% of dataset).[0m
+[------------------------] 2/6 Build BUY bundle — preparing features[=-----------------------] 2/6 Build BUY bundle — preparing candles [======------------------] 2/6 Build BUY bundle — normalizing features[===========-------------] 2/6 Build BUY bundle — extracting sequences[=================-------] 2/6 Build BUY bundle — finalizing tensors (1,192 seq)[========================] 2/6 Build BUY bundle — complete                      [========================] 2/6 Build BUY bundle — 1,192 seq • 51 feats
+[------------------------] 3/6 Build SELL bundle — preparing features[=-----------------------] 3/6 Build SELL bundle — preparing candles [======------------------] 3/6 Build SELL bundle — normalizing features[===========-------------] 3/6 Build SELL bundle — extracting sequences[=================-------] 3/6 Build SELL bundle — finalizing tensors (1,192 seq)[========================] 3/6 Build SELL bundle — complete                      [========================] 3/6 Build SELL bundle — 1,192 seq • 51 feats
+[------------------------] 4/6 Buy inference — queuing batches[=====-------------------] 4/6 Buy inference — 256/1,192 rows [==========--------------] 4/6 Buy inference — 512/1,192 rows[===============---------] 4/6 Buy inference — 768/1,192 rows[=====================---] 4/6 Buy inference — 1,024/1,192 rows[========================] 4/6 Buy inference — 1,192/1,192 rows[========================] 4/6 Buy inference — 1,192 rows • hidden 64×5L
+[------------------------] 5/6 Sell inference — queuing batches[=====-------------------] 5/6 Sell inference — 256/1,192 rows [==========--------------] 5/6 Sell inference — 512/1,192 rows[===============---------] 5/6 Sell inference — 768/1,192 rows[=====================---] 5/6 Sell inference — 1,024/1,192 rows[========================] 5/6 Sell inference — 1,192/1,192 rows[========================] 5/6 Sell inference — 1,192 rows • hidden 64×4L
+[------------------------] 6/6 Grid search & thresholds — aligning predictions[=====-------------------] 6/6 Grid search & thresholds — building prediction frame[------------------------] 6/6 Grid search & thresholds — grid 1/120 combos        [------------------------] 6/6 Grid search & thresholds — grid 2/120 combos[=-----------------------] 6/6 Grid search & thresholds — grid 3/120 combos[=-----------------------] 6/6 Grid search & thresholds — grid 4/120 combos[=-----------------------] 6/6 Grid search & thresholds — grid 5/120 combos[=-----------------------] 6/6 Grid search & thresholds — grid 6/120 combos[=-----------------------] 6/6 Grid search & thresholds — grid 7/120 combos[==----------------------] 6/6 Grid search & thresholds — grid 8/120 combos[==----------------------] 6/6 Grid search & thresholds — grid 9/120 combos[==----------------------] 6/6 Grid search & thresholds — grid 10/120 combos[==----------------------] 6/6 Grid search & thresholds — grid 11/120 combos[==----------------------] 6/6 Grid search & thresholds — grid 12/120 combos[===---------------------] 6/6 Grid search & thresholds — grid 13/120 combos[===---------------------] 6/6 Grid search & thresholds — grid 14/120 combos[===---------------------] 6/6 Grid search & thresholds — grid 15/120 combos[===---------------------] 6/6 Grid search & thresholds — grid 16/120 combos[===---------------------] 6/6 Grid search & thresholds — grid 17/120 combos[====--------------------] 6/6 Grid search & thresholds — grid 18/120 combos[====--------------------] 6/6 Grid search & thresholds — grid 19/120 combos[====--------------------] 6/6 Grid search & thresholds — grid 20/120 combos[====--------------------] 6/6 Grid search & thresholds — grid 21/120 combos[====--------------------] 6/6 Grid search & thresholds — grid 22/120 combos[=====-------------------] 6/6 Grid search & thresholds — grid 23/120 combos[=====-------------------] 6/6 Grid search & thresholds — grid 24/120 combos[=====-------------------] 6/6 Grid search & thresholds — grid 25/120 combos[=====-------------------] 6/6 Grid search & thresholds — grid 26/120 combos[=====-------------------] 6/6 Grid search & thresholds — grid 27/120 combos[======------------------] 6/6 Grid search & thresholds — grid 28/120 combos[======------------------] 6/6 Grid search & thresholds — grid 29/120 combos[======------------------] 6/6 Grid search & thresholds — grid 30/120 combos[======------------------] 6/6 Grid search & thresholds — grid 31/120 combos[======------------------] 6/6 Grid search & thresholds — grid 32/120 combos[=======-----------------] 6/6 Grid search & thresholds — grid 33/120 combos[=======-----------------] 6/6 Grid search & thresholds — grid 34/120 combos[=======-----------------] 6/6 Grid search & thresholds — grid 35/120 combos[=======-----------------] 6/6 Grid search & thresholds — grid 36/120 combos[=======-----------------] 6/6 Grid search & thresholds — grid 37/120 combos[========----------------] 6/6 Grid search & thresholds — grid 38/120 combos[========----------------] 6/6 Grid search & thresholds — grid 39/120 combos[========----------------] 6/6 Grid search & thresholds — grid 40/120 combos[========----------------] 6/6 Grid search & thresholds — grid 41/120 combos[========----------------] 6/6 Grid search & thresholds — grid 42/120 combos[=========---------------] 6/6 Grid search & thresholds — grid 43/120 combos[=========---------------] 6/6 Grid search & thresholds — grid 44/120 combos[=========---------------] 6/6 Grid search & thresholds — grid 45/120 combos[=========---------------] 6/6 Grid search & thresholds — grid 46/120 combos[=========---------------] 6/6 Grid search & thresholds — grid 47/120 combos[==========--------------] 6/6 Grid search & thresholds — grid 48/120 combos[==========--------------] 6/6 Grid search & thresholds — grid 49/120 combos[==========--------------] 6/6 Grid search & thresholds — grid 50/120 combos[==========--------------] 6/6 Grid search & thresholds — grid 51/120 combos[==========--------------] 6/6 Grid search & thresholds — grid 52/120 combos[===========-------------] 6/6 Grid search & thresholds — grid 53/120 combos[===========-------------] 6/6 Grid search & thresholds — grid 54/120 combos[===========-------------] 6/6 Grid search & thresholds — grid 55/120 combos[===========-------------] 6/6 Grid search & thresholds — grid 56/120 combos[===========-------------] 6/6 Grid search & thresholds — grid 57/120 combos[============------------] 6/6 Grid search & thresholds — grid 58/120 combos[============------------] 6/6 Grid search & thresholds — grid 59/120 combos[============------------] 6/6 Grid search & thresholds — grid 60/120 combos[============------------] 6/6 Grid search & thresholds — grid 61/120 combos[============------------] 6/6 Grid search & thresholds — grid 62/120 combos[=============-----------] 6/6 Grid search & thresholds — grid 63/120 combos[=============-----------] 6/6 Grid search & thresholds — grid 64/120 combos[=============-----------] 6/6 Grid search & thresholds — grid 65/120 combos[=============-----------] 6/6 Grid search & thresholds — grid 66/120 combos[=============-----------] 6/6 Grid search & thresholds — grid 67/120 combos[==============----------] 6/6 Grid search & thresholds — grid 68/120 combos[==============----------] 6/6 Grid search & thresholds — grid 69/120 combos[==============----------] 6/6 Grid search & thresholds — grid 70/120 combos[==============----------] 6/6 Grid search & thresholds — grid 71/120 combos[==============----------] 6/6 Grid search & thresholds — grid 72/120 combos[===============---------] 6/6 Grid search & thresholds — grid 73/120 combos[===============---------] 6/6 Grid search & thresholds — grid 74/120 combos[===============---------] 6/6 Grid search & thresholds — grid 75/120 combos[===============---------] 6/6 Grid search & thresholds — grid 76/120 combos[===============---------] 6/6 Grid search & thresholds — grid 77/120 combos[================--------] 6/6 Grid search & thresholds — grid 78/120 combos[================--------] 6/6 Grid search & thresholds — grid 79/120 combos[================--------] 6/6 Grid search & thresholds — grid 80/120 combos[================--------] 6/6 Grid search & thresholds — grid 81/120 combos[================--------] 6/6 Grid search & thresholds — grid 82/120 combos[=================-------] 6/6 Grid search & thresholds — grid 83/120 combos[=================-------] 6/6 Grid search & thresholds — grid 84/120 combos[=================-------] 6/6 Grid search & thresholds — grid 85/120 combos[=================-------] 6/6 Grid search & thresholds — grid 86/120 combos[=================-------] 6/6 Grid search & thresholds — grid 87/120 combos[==================------] 6/6 Grid search & thresholds — grid 88/120 combos[==================------] 6/6 Grid search & thresholds — grid 89/120 combos[==================------] 6/6 Grid search & thresholds — grid 90/120 combos[==================------] 6/6 Grid search & thresholds — grid 91/120 combos[==================------] 6/6 Grid search & thresholds — grid 92/120 combos[===================-----] 6/6 Grid search & thresholds — grid 93/120 combos[===================-----] 6/6 Grid search & thresholds — grid 94/120 combos[===================-----] 6/6 Grid search & thresholds — grid 95/120 combos[===================-----] 6/6 Grid search & thresholds — grid 96/120 combos[===================-----] 6/6 Grid search & thresholds — grid 97/120 combos[====================----] 6/6 Grid search & thresholds — grid 98/120 combos[====================----] 6/6 Grid search & thresholds — grid 99/120 combos[====================----] 6/6 Grid search & thresholds — grid 100/120 combos[====================----] 6/6 Grid search & thresholds — grid 101/120 combos[====================----] 6/6 Grid search & thresholds — grid 102/120 combos[=====================---] 6/6 Grid search & thresholds — grid 103/120 combos[=====================---] 6/6 Grid search & thresholds — grid 104/120 combos[=====================---] 6/6 Grid search & thresholds — grid 105/120 combos[=====================---] 6/6 Grid search & thresholds — grid 106/120 combos[=====================---] 6/6 Grid search & thresholds — grid 107/120 combos[======================--] 6/6 Grid search & thresholds — grid 108/120 combos[======================--] 6/6 Grid search & thresholds — grid 109/120 combos[======================--] 6/6 Grid search & thresholds — grid 110/120 combos[======================--] 6/6 Grid search & thresholds — grid 111/120 combos[======================--] 6/6 Grid search & thresholds — grid 112/120 combos[=======================-] 6/6 Grid search & thresholds — grid 113/120 combos[=======================-] 6/6 Grid search & thresholds — grid 114/120 combos[=======================-] 6/6 Grid search & thresholds — grid 115/120 combos[=======================-] 6/6 Grid search & thresholds — grid 116/120 combos[=======================-] 6/6 Grid search & thresholds — grid 117/120 combos[========================] 6/6 Grid search & thresholds — grid 118/120 combos[========================] 6/6 Grid search & thresholds — grid 119/120 combos[========================] 6/6 Grid search & thresholds — grid 120/120 combos[========================] 6/6 Grid search & thresholds — selecting thresholds[========================] 6/6 Grid search & thresholds — simulating trades   [=======================-] 6/6 Grid search & thresholds — simulating trades[========================] 6/6 Grid search & thresholds — 25 trades        
+[1m[34m
+Trade Summary[0m
+  • Trades: 25 | Buy threshold 0.6584 (conf) | Sell threshold 0.3428 (conf)
+  • ROI: mean [32m0.269%[0m | winsor [32m0.267%[0m | trimmed [32m0.219%[0m | median [32m0.091%[0m
+  • Positive rate 72.0% | Win rate 72.0%
+  • Confidence: buy μ [32m0.676[0m | sell μ [32m0.530[0m | win μ [32m0.675[0m | loss μ [31m0.679[0m
+  • Totals: profit [32m6.725%[0m | compounded [32m6.923%[0m | wins 18 | losses 7
+  • Risk: max drawdown [32m-0.244%[0m | skew 1.08 | kurtosis 0.44
+  • Coverage horizon: 8505.0 min (~141.8 h / 5.91 d)
+  • Hold distribution: mean 25.8 min | median 15.0 min | p90 15.0 min
+  • Avg win hold: 15.0 min
+  • Avg loss hold: 53.6 min
+  • Avg gap between trades: 353.8 min (~5.9 h / 0.25 d)
+  • Target buy signals: 578 (coverage 4.3%)
+  • Threshold hit breakdown: closed 25 | still-open 0 | suppressed 13
+  • Label coverage: 578/1,192 positives (48.5%) | model flagged 38 raw buys (3.2%) at threshold 0.6584
+    ↳ After filtering overlapping positions, 25 executed trades remain; 13 signals were skipped while already in position.
+  • Classification metrics: precision 94.7% | recall 6.2% | accuracy 54.4% | specificity 99.7% | F1 11.7%
+    ↳ Confusion matrix: TP 36, FP 2, FN 542, TN 612
+  • Buy threshold hits: 38 (closed trades 25 | open/pending 0 | ignored while already in position 13)
+[1m[34m
+Stacked Trade Summary (allowing concurrent positions)[0m
+  • Trades: 38 | Buy threshold 0.6584 (conf) | Sell threshold 0.7140 (conf)
+  • ROI: mean [32m2.740%[0m | winsor [32m2.738%[0m | trimmed [32m2.577%[0m | median [32m2.819%[0m
+  • Positive rate 68.4% | Win rate 68.4%
+  • Confidence: buy μ [32m0.678[0m | sell μ [32m0.765[0m | win μ [32m0.673[0m | loss μ [31m0.690[0m
+  • Totals: profit [32m104.122%[0m | compounded [32m169.278%[0m | wins 26 | losses 12
+  • Risk: max drawdown [32m-25.895%[0m | skew 0.24 | kurtosis -1.18
+  • Coverage horizon: 13335.0 min (~222.2 h / 9.26 d)
+  • Hold distribution: mean 3198.9 min (~53.3 h / 2.22 d) | median 3450.0 min (~57.5 h / 2.40 d) | p90 5025.0 min (~83.8 h / 3.49 d)
+  • Avg win hold: 3822.1 min (~63.7 h / 2.65 d)
+  • Avg loss hold: 1848.8 min (~30.8 h / 1.28 d)
+  • Avg gap between trades: 345.4 min (~5.8 h / 0.24 d)
+  • Grid-optimal stacked thresholds: buy 0.6584 | sell 0.7140 (total ROI 104.122%, trades 38)
+Stacked debug log written to stacked_debug.csv
+[1m[34m
+Threshold Grid Top Picks[0m
+[90m Rank  BuyQ   SellQ  BuyT   SellT  Trades  TotalROI  MeanROI  TrimROI  PosRate[0m
+[90m------------------------------------------------------------------------------[0m
+    1  0.969  0.400  0.658  0.343      25  [32m6.725%[0m  [32m0.269%[0m   [32m0.219%[0m   [32m72.0%[0m
+    2  0.969  0.454  0.658  0.371      25  [32m6.725%[0m  [32m0.269%[0m   [32m0.219%[0m   [32m72.0%[0m
+    3  0.927  0.454  0.640  0.371      52  [32m6.710%[0m  [32m0.129%[0m   [32m0.111%[0m   [32m63.5%[0m
+    4  0.906  0.454  0.636  0.371      65  [32m6.421%[0m  [32m0.099%[0m   [32m0.123%[0m   [32m66.2%[0m
+    5  0.927  0.400  0.640  0.343      52  [32m6.299%[0m  [32m0.121%[0m   [32m0.101%[0m   [32m61.5%[0m
+    6  0.906  0.400  0.636  0.343      65  [32m5.607%[0m  [32m0.086%[0m   [32m0.113%[0m   [32m64.6%[0m
+    7  0.969  0.507  0.658  0.442      23  [32m5.519%[0m  [32m0.240%[0m   [32m0.181%[0m   [32m60.9%[0m
+    8  0.884  0.454  0.630  0.371      73  [32m5.427%[0m  [32m0.074%[0m   [32m0.103%[0m   [32m64.4%[0m
+    9  0.990  0.936  0.680  0.714       4  [32m5.141%[0m  [32m1.285%[0m   [32m1.285%[0m   [32m75.0%[0m
+   10  0.884  0.400  0.630  0.343      74  [32m4.964%[0m  [32m0.067%[0m   [32m0.098%[0m   [32m62.2%[0m
+  • Threshold sensitivity top combos: B0.97/S0.40→total 6.725% (trim 0.219%, trades 25); B0.97/S0.45→total 6.725% (trim 0.219%, trades 25); B0.93/S0.45→total 6.710% (trim 0.111%, trades 52); B0.91/S0.45→total 6.421% (trim 0.123%, trades 65); B0.93/S0.40→total 6.299% (trim 0.101%, trades 52)
+[1m[34m
+Stacked Grid Top Picks[0m
+[90m Rank  BuyQ   SellQ  BuyT   SellT  Trades  TotalROI  MeanROI  TrimROI  PosRate[0m
+[90m------------------------------------------------------------------------------[0m
+    1  0.969  0.936  0.658  0.714      38  [32m104.122%[0m  [32m2.740%[0m   [32m2.577%[0m   [32m68.4%[0m
+    2  0.927  0.883  0.640  0.671      88  [32m83.903%[0m  [32m0.953%[0m   [32m0.712%[0m   [32m47.7%[0m
+    3  0.906  0.883  0.636  0.671     113  [32m83.749%[0m  [32m0.741%[0m   [32m0.455%[0m   [32m42.5%[0m
+    4  0.948  0.883  0.648  0.671      63  [32m69.385%[0m  [32m1.101%[0m   [32m0.756%[0m   [32m52.4%[0m
+    5  0.884  0.829  0.630  0.632     138  [32m58.378%[0m  [32m0.423%[0m   [32m0.092%[0m   [32m37.7%[0m
+    6  0.884  0.775  0.630  0.607     138  [32m52.537%[0m  [32m0.381%[0m   [32m0.181%[0m   [32m49.3%[0m
+    7  0.906  0.829  0.636  0.632     113  [32m50.483%[0m  [32m0.447%[0m   [32m0.110%[0m   [32m47.8%[0m
+    8  0.969  0.883  0.658  0.671      38  [32m48.816%[0m  [32m1.285%[0m   [32m1.080%[0m   [32m57.9%[0m
+    9  0.927  0.829  0.640  0.632      88  [32m37.251%[0m  [32m0.423%[0m   [32m0.204%[0m   [32m47.7%[0m
+   10  0.884  0.668  0.630  0.565     138  [32m34.562%[0m  [32m0.250%[0m   [32m0.150%[0m   [32m50.7%[0m
+  • Threshold sensitivity top combos: B0.97/S0.94→total 104.122% (trim 2.577%, trades 38); B0.93/S0.88→total 83.903% (trim 0.712%, trades 88); B0.91/S0.88→total 83.749% (trim 0.455%, trades 113); B0.95/S0.88→total 69.385% (trim 0.756%, trades 63); B0.88/S0.83→total 58.378% (trim 0.092%, trades 138)
+[1m[34m
+Top Mean ROI Threshold[0m
+  • Trades: 4 | Buy threshold 0.6801 (conf) | Sell threshold 0.7140 (conf)
+  • ROI: mean [32m1.285%[0m | winsor [32m1.315%[0m | trimmed [32m1.285%[0m | median [32m2.288%[0m
+  • Positive rate 75.0% | Win rate 75.0%
+  • Confidence: buy μ [32m0.695[0m | sell μ [32m0.743[0m | win μ [32m0.689[0m | loss μ [31m0.716[0m
+  • Totals: profit [32m5.141%[0m | compounded [32m5.125%[0m | wins 3 | losses 1
+  • Risk: max drawdown [33m0.000%[0m | skew -0.96 | kurtosis -0.84
+  • Coverage horizon: 9480.0 min (~158.0 h / 6.58 d)
+  • Hold distribution: mean 1807.5 min (~30.1 h / 1.26 d) | median 937.5 min (~15.6 h / 0.65 d) | p90 3669.0 min (~61.2 h / 2.55 d)
+  • Avg win hold: 2020.0 min (~33.7 h / 1.40 d)
+  • Avg loss hold: 1170.0 min (~19.5 h / 0.81 d)
+  • Avg gap between trades: 2770.0 min (~46.2 h / 1.92 d)
+  • Target buy signals: 578 (coverage 0.7%)
+  • Threshold hit breakdown: closed 4 | still-open 0 | suppressed 8
+  • Label coverage: 578/1,192 positives (48.5%) | model flagged 12 raw buys (1.0%) at threshold 0.6801
+    ↳ After filtering overlapping positions, 4 executed trades remain; 8 signals were skipped while already in position.
+  • Classification metrics: precision 83.3% | recall 1.7% | accuracy 52.2% | specificity 99.7% | F1 3.4%
+    ↳ Confusion matrix: TP 10, FP 2, FN 568, TN 612
+  • Buy threshold hits: 12 (closed trades 4 | open/pending 0 | ignored while already in position 8)
+[1m[34m
+Top Trade Count Threshold[0m
+  • Trades: 110 | Buy threshold 0.6072 (conf) | Sell threshold 0.3428 (conf)
+  • ROI: mean [31m-0.032%[0m | winsor [31m-0.022%[0m | trimmed [31m-0.000%[0m | median [32m0.029%[0m
+  • Positive rate 54.5% | Win rate 54.5%
+  • Confidence: buy μ [32m0.639[0m | sell μ [32m0.533[0m | win μ [32m0.645[0m | loss μ [31m0.632[0m
+  • Totals: profit [31m-3.511%[0m | compounded [31m-3.610%[0m | wins 60 | losses 50
+  • Risk: max drawdown [32m-10.778%[0m | skew -0.85 | kurtosis 2.84
+  • Coverage horizon: 15210.0 min (~253.5 h / 10.56 d)
+  • Hold distribution: mean 37.0 min | median 15.0 min | p90 61.5 min
+  • Avg win hold: 18.5 min
+  • Avg loss hold: 59.1 min
+  • Avg gap between trades: 139.4 min (~2.3 h / 0.10 d)
+  • Target buy signals: 578 (coverage 19.0%)
+  • Threshold hit breakdown: closed 110 | still-open 0 | suppressed 129
+  • Label coverage: 578/1,192 positives (48.5%) | model flagged 239 raw buys (20.1%) at threshold 0.6072
+    ↳ After filtering overlapping positions, 110 executed trades remain; 129 signals were skipped while already in position.
+  • Classification metrics: precision 82.0% | recall 33.9% | accuracy 64.3% | specificity 93.0% | F1 48.0%
+    ↳ Confusion matrix: TP 196, FP 43, FN 382, TN 571
+  • Buy threshold hits: 239 (closed trades 110 | open/pending 0 | ignored while already in position 129)
+[1m[34m
+Comparison to grid search range[0m
+  Best in range: Buy=0.97, Sell=0.40 (total ROI [32m6.725%[0m | trimmed [32m0.219%[0m)
+  Operating thresholds identical to grid optimum; consider exploring nearby quantiles if deployment constraints differ.
+[1m[34m
+Marker Export[0m
+  • [36mtrade_markers.parquet[0m
+[1m[34m
+Chart Overlays[0m
+  • [36mtrade_overlays/trade_overlay_0.png[0m
+  • [36mtrade_overlays/trade_overlay_1.png[0m
+  • [36mtrade_overlays/trade_overlay_2.png[0m
+  • [36mtrade_overlays/trade_overlay_3.png[0m
+  • [36mtrade_overlays/trade_overlay_4.png[0m
+[1m[34m
+Metric clarifications[0m
+  • score = risk-adjusted composite of base return, win edge, stability, alpha, and exposure factors.
+  • parallel ROI assumes equal capital deployed per trade; compounded ROI applies sequential reinvestment.
+  • break-even win rate uses observed gross gain/loss and round-trip fees.
+  • profit factor = total positive return / |total negative return|.
+  • winsorized/trimmed values smooth extreme outliers before reporting.
+  • hold metrics measure 15-minute candles between entry and exit.

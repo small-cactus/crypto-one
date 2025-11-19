@@ -1,0 +1,73 @@
+HIERARCHICAL TRANSFORMER MODEL ANALYSIS SUMMARY
+======================================================================
+
+Model Architecture:
+- Input dimension: 5 features per second
+- Sequence structure: 30 minutes × 60 seconds = 1800 timesteps
+- Hidden dimension: 64
+- Number of layers: 3
+- Number of attention heads: 4 (multi-head attention)
+- Token groups: Unknown
+- Device: cuda
+
+Analysis Dataset:
+- Total samples available: 9,628
+- Samples analyzed: 100
+- Data shape: (9628, 30, 60, 5)
+- Attention shape: (9628, 30, 60)
+
+Model Predictions:
+- ranking_score_1m: shape (100,), range [-0.0002, 0.0001]
+- return_1m: shape (100,), range [-0.0029, 0.0031]
+- graded_relevance_1m: shape (100,), range [0.0000, 0.0001]
+- ranking_score_5m: shape (100,), range [-0.0002, 0.0001]
+- return_5m: shape (100,), range [-0.0036, 0.0018]
+- graded_relevance_5m: shape (100,), range [0.0000, 0.0001]
+- ranking_score_15m: shape (100,), range [-0.0001, 0.0001]
+- return_15m: shape (100,), range [-0.0031, 0.0063]
+- graded_relevance_15m: shape (100,), range [0.0000, 0.0001]
+- ranking_score_25m: shape (100,), range [-0.0001, 0.0001]
+- return_25m: shape (100,), range [-0.0042, 0.0036]
+- graded_relevance_25m: shape (100,), range [0.0000, 0.0001]
+- hazard_logits_30m: shape (100, 31), range [-0.0040, 0.0040]
+- hazard_probs_30m: shape (100, 31), range [0.0321, 0.0324]
+- hazard_1m: shape (100,), range [0.0322, 0.0324]
+- hazard_5m: shape (100,), range [0.1611, 0.1615]
+- hazard_censor: shape (100,), range [0.0322, 0.0323]
+- roi_entry_confidence: shape (100,), range [0.4985, 0.5010]
+- roi_expected_return: shape (100,), range [-0.0001, 0.0000]
+- roi_risk_probability: shape (100,), range [0.4995, 0.5005]
+- roi_prediction_confidence: shape (100,), range [0.4989, 0.5007]
+
+Hidden Representations:
+- Hidden states shape: (100, 1800, 64)
+- Hidden states range: [-3.4543, 3.2235]
+- Hidden states mean: -0.0000
+- Hidden states std: 1.0000
+
+Token Grouping:
+- Group probabilities shape: (100, 8)
+- Average group assignment entropy: 2.0794
+- Most common group: 2
+- Group distribution: [ 1 11 52 10 18  0  1  7]
+
+ROI Prediction Analysis:
+- Predicted ROI range: [-0.00%, 0.00%]
+- Mean predicted ROI: 0.00%
+- ROI prediction std: 0.00%
+- Positive ROI predictions: 74/100 (74.0%)
+
+Entry Confidence Analysis:
+- Confidence range: [0.4985, 0.5010]
+- Mean confidence: 0.4998
+- High confidence entries (>0.7): 0/100 (0.0%)
+
+Key Insights:
+- Model successfully processes hierarchical 1800-timestep sequences
+- Attention mechanism adapts to 30-minute × 60-second structure
+- Token grouping provides behavioral clustering capabilities
+- Multi-output predictions include ROI, timing, and risk assessment
+- Hierarchical encoding captures both second-level and minute-level patterns
+
+Generated on: 2025-09-08 20:56:26.179134
+Model analysis completed successfully.
