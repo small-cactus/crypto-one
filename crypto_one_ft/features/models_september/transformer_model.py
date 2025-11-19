@@ -786,6 +786,15 @@ class HierarchicalBuySignalTransformer(nn.Module):
         Input: x [B, M, S, F] where B=batch, M=minutes, S=seconds_per_minute, F=features
         """
         B, M, S, n_features = x.shape  # [batch, periods, sub_steps, features]
+
+        # Sync stored precision metadata with actual parameter dtype (covers external casts like .half()).
+        current_dtype = next(self.parameters()).dtype
+        if current_dtype != getattr(self, "model_dtype", current_dtype):
+            self.model_dtype = current_dtype
+            try:
+                self.precision_tag = _resolve_precision(current_dtype)[0]
+            except Exception:  # noqa: BLE001
+                self.precision_tag = str(current_dtype)
         
         # Validate input shape
         if M > self.max_minutes:

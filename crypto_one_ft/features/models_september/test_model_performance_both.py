@@ -518,6 +518,18 @@ def _precision_to_dtype(tag: str) -> torch.dtype:
     return torch.float32
 
 
+def _apply_model_precision(model: torch.nn.Module, dtype: torch.dtype) -> torch.nn.Module:
+    """Cast model to the requested dtype and keep precision metadata in sync."""
+    model = model.to(dtype=dtype)
+    # Keep model attributes aligned with the actual parameter dtype so forward() stays consistent.
+    if hasattr(model, "model_dtype"):
+        model.model_dtype = dtype
+    if hasattr(model, "precision_tag"):
+        tag_map = {torch.float16: "fp16", torch.float32: "fp32", torch.float64: "fp64"}
+        model.precision_tag = tag_map.get(dtype, str(dtype))
+    return model
+
+
 def infer(
     mode: str,
     device: torch.device,
@@ -550,12 +562,7 @@ def infer(
         quiet=quiet,
         log_callback=callback,
     )
-    if dtype == torch.float16:
-        model = model.half()
-    elif dtype == torch.float64:
-        model = model.double()
-    else:
-        model = model.float()
+    model = _apply_model_precision(model, dtype)
     layer_count = len(getattr(model, "layers", []))
     head_count = None
     if layer_count:
@@ -4965,6 +4972,13 @@ def _parse_period_grid_spec(spec: Optional[str]) -> List[Tuple[int, int]]:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Combined 15m buy+sell evaluation.")
     parser.add_argument("--device", default=None, help="Torch device (default:auto)")
+    parser.add_argument(
+        "--precision",
+        type=str,
+        choices=["fp16", "fp32", "fp64", "auto"],
+        default="fp32",
+        help="Computation precision for model inference (default: fp32 for stability).",
+    )
     parser.add_argument("--batch-size", type=int, default=128, help="Inference batch size (default: 128)")
     parser.add_argument(
         "--dataset-percent",
@@ -5155,7 +5169,7 @@ def main() -> None:
     buy_model_ref: Optional[torch.nn.Module] = None
     sell_model_ref: Optional[torch.nn.Module] = None
     feature_zero_report: Optional[Dict[str, Any]] = None
-    precision_dtype = _precision_to_dtype(getattr(args, "precision", "fp16"))
+    precision_dtype = _precision_to_dtype(getattr(args, "precision", "fp32"))
 
     if args.unseen_inference:
         run_unseen_inference(args, device, precision_dtype)
@@ -5830,10 +5844,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-    parser.add_argument(
-        "--precision",
-        type=str,
-        choices=["fp16", "fp32", "fp64", "auto"],
-        default="fp16",
-        help="Computation precision for model inference (default: fp16).",
-    )

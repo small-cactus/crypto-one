@@ -629,6 +629,7 @@ def extract_sequences_from_new_kline(
         future_returns_np = np.array(future_returns, dtype=np.float32)
         short_slice = future_returns_np[:12] if future_returns_np.size else np.zeros(0, dtype=np.float32)
         med_slice = future_returns_np[:24] if future_returns_np.size else np.zeros(0, dtype=np.float32)
+        hour_slice = future_returns_np[:4] if future_returns_np.size else np.zeros(0, dtype=np.float32)
 
         short_max = float(short_slice.max()) if short_slice.size else 0.0
         short_arg = int(short_slice.argmax()) + 1 if short_slice.size else 0
@@ -636,6 +637,7 @@ def extract_sequences_from_new_kline(
         med_arg = int(med_slice.argmax()) + 1 if med_slice.size else 0
         full_max = float(future_returns_np.max()) if future_returns_np.size else 0.0
         full_arg = int(future_returns_np.argmax()) + 1 if future_returns_np.size else 0
+        min_return_60m = float(hour_slice.min()) if hour_slice.size else 0.0
 
         rolling_min = np.min(seq_prices)
         rolling_max = np.max(seq_prices)
@@ -652,6 +654,7 @@ def extract_sequences_from_new_kline(
         rebound_condition_met = short_max >= 0.25
 
         should_enter = bool(dip_condition_met and rebound_condition_met)
+        trough_safe_label = bool((trough_minutes_behind <= 1) and (min_return_60m > -0.3) and (short_max > 0.5))
         if should_enter:
             negative_reason = "dip_rebound"
         elif not dip_condition_met and peak_condition_met:
@@ -681,6 +684,7 @@ def extract_sequences_from_new_kline(
             "dip_zscore": float(dip_z),
             "trough_minutes_behind": int(trough_minutes_behind),
             "should_enter_label": should_enter,
+            "trough_safe_label": trough_safe_label,
             "negative_reason": negative_reason,
             "best_future_return_pct": float(short_max),
             "best_future_minutes": int(horizon_minutes_list[short_arg - 1]) if short_arg > 0 else 0,
@@ -688,6 +692,7 @@ def extract_sequences_from_new_kline(
             "max_future_minutes": int(horizon_minutes_list[full_arg - 1]) if full_arg > 0 else 0,
             "max_return_360m": float(med_max),
             "max_return_360m_minutes": int(horizon_minutes_list[med_arg - 1]) if med_arg > 0 else 0,
+            "min_return_60m": float(min_return_60m),
             "window_future_candles": int(len(future_prices)),
             "future_volume_sum": float(np.nansum(future_volume)),
             "setup_target_horizon": 1,

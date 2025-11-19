@@ -138,7 +138,7 @@ def create_ranking_for_horizon(metadata, horizon):
 # ---------- Dataset ----------
 class CryptoSequenceDataset(Dataset):
     def __init__(self, X, A, M, split='train', create_ranking=True, hazard_horizon=30,
-                 horizon_minutes=None, setup_info=None):
+                 horizon_minutes=None, setup_info=None, entry_target: str | None = None):
         self.X = np.asarray(X, dtype=np.float32)
         self.A = np.asarray(A, dtype=np.float32)
         self.M = M.copy()
@@ -146,6 +146,7 @@ class CryptoSequenceDataset(Dataset):
         self.H = int(hazard_horizon)
         self.horizon_minutes = sorted(horizon_minutes or [])
         self.setup_info = setup_info or {}
+        self.entry_target = entry_target
 
         self.return_cols = sorted([c for c in self.M.columns if c.startswith('return_')])
         if not self.horizon_minutes:
@@ -232,6 +233,12 @@ class CryptoSequenceDataset(Dataset):
             if self.quantile_cols else None
         )
 
+        # Entry price for cheap-vs-expensive ranking within positives
+        self.entry_price_arr = (
+            self.M['entry_price'].astype(np.float32).values
+            if 'entry_price' in self.M.columns else np.zeros(len(self.M), dtype=np.float32)
+        )
+
         # ROI target arrays - don't initialize as empty dict, will be set by _create_roi_targets
         # self.roi_targets = {}  # Don't override here - it's set in _create_roi_targets
 
@@ -293,12 +300,31 @@ class CryptoSequenceDataset(Dataset):
         # Clean extreme values using config parameters
         actual_roi = np.clip(roi_values, config.ROI_CLIP_MIN, config.ROI_CLIP_MAX)
         
-        # Create binary "should enter" targets using dip/rebound labels when available
-        if 'should_enter_label' in self.M.columns:
+        # Create binary "should enter" targets using preferred entry label
+        preferred = (self.entry_target or "auto").lower()
+        if preferred == "trough_safe" and 'trough_safe_label' in self.M.columns:
+            should_enter = self.M['trough_safe_label'].astype(np.float32).values
+            label_used = "trough_safe_label"
+        elif preferred in {"should_enter", "legacy"} and 'should_enter_label' in self.M.columns:
             should_enter = self.M['should_enter_label'].astype(np.float32).values
-        else:
+            label_used = "should_enter_label"
+        elif preferred == "trough_safe":
+            # fallback if requested label missing
             profitable_threshold = config.PROFITABLE_THRESHOLD
             should_enter = (actual_roi > profitable_threshold).astype(np.float32)
+            label_used = f"profit_{config.PROFITABLE_THRESHOLD}"
+        else:
+            # auto: prefer trough_safe when present, else should_enter, else ROI threshold
+            if 'trough_safe_label' in self.M.columns:
+                should_enter = self.M['trough_safe_label'].astype(np.float32).values
+                label_used = "trough_safe_label"
+            elif 'should_enter_label' in self.M.columns:
+                should_enter = self.M['should_enter_label'].astype(np.float32).values
+                label_used = "should_enter_label"
+            else:
+                profitable_threshold = config.PROFITABLE_THRESHOLD
+                should_enter = (actual_roi > profitable_threshold).astype(np.float32)
+                label_used = f"profit_{config.PROFITABLE_THRESHOLD}"
         
         # Store original counts for later reference
         original_positive_count = int(should_enter.sum())
@@ -307,7 +333,7 @@ class CryptoSequenceDataset(Dataset):
         self.original_size = original_total_count  # Store for later printing
         original_positive_rate = original_positive_count / original_total_count
         
-        print(f"Original dataset: {original_positive_count} pos, {original_negative_count} neg ({original_positive_rate*100:.1f}% positive)")
+        print(f"Original dataset ({label_used}): {original_positive_count} pos, {original_negative_count} neg ({original_positive_rate*100:.1f}% positive)")
         
         # DATA AUGMENTATION HAS BEEN MOVED TO FEATURE BUILDER
         # The feature builder now handles 50/50 balanced oversampling during dataset creation
@@ -457,6 +483,16 @@ class CryptoSequenceDataset(Dataset):
         if self.quantile_targets is not None:
             targets['roi_quantiles'] = torch.tensor(self.quantile_targets[idx], dtype=torch.float32)
 
+        # Add entry_price for intra-positive ranking (used only in loss, not fed to model)
+        targets['entry_price'] = torch.tensor([self.entry_price_arr[idx]], dtype=torch.float32)
+
+        # Add best_future_return_pct for price-aware ranking and walk-forward consistency
+        if 'best_future_return_pct' in self.M.columns:
+            targets['best_future_return_pct'] = torch.tensor([self.M.at[idx, 'best_future_return_pct']], dtype=torch.float32)
+
+        # Add timestamp index to order samples within batch for walk-forward consistency
+        targets['timestamp_idx'] = torch.tensor([idx], dtype=torch.float32)
+
         return {
             'sequence': x,
             'attention_weights': a,
@@ -542,6 +578,113 @@ def pairwise_rank_loss(scores, labels, k=5, margin=0.2):
     s_pos = scores[pos_idx][:, None]
     s_neg = scores[hard_neg][None, :]
     return F.relu(margin - (s_pos - s_neg)).mean()
+
+
+def cheap_positive_margin_loss(entry_logits, should_enter, entry_price, margin: float = 0.05):
+    """
+    Simple intra-positive ranking: among positives, cheaper entries should score at least `margin` higher.
+    Uses the cheapest and priciest positives in the batch.
+    """
+    pos_mask = (should_enter > 0.5).squeeze(-1)
+    if pos_mask.sum() < 2:
+        return torch.zeros((), device=entry_logits.device, dtype=entry_logits.dtype)
+
+    prices = entry_price[pos_mask]
+    logits = entry_logits[pos_mask]
+
+    # Identify cheapest and most expensive positive
+    cheap_idx = torch.argmin(prices)
+    rich_idx = torch.argmax(prices)
+
+    logit_cheap = logits[cheap_idx]
+    logit_rich = logits[rich_idx]
+
+    return F.relu(margin - (logit_cheap - logit_rich)).mean()
+
+
+def price_aware_wait_loss(entry_logits, entry_price, bfr, should_enter, ts_index, window=20,
+                          gain_margin=0.5, price_cap=0.3, lambda_price=1.0, base_margin=0.05):
+    """
+    Encourage waiting only when a clearly better, not-much-more-expensive opportunity exists within `window`.
+    - entry_logits: [B]
+    - entry_price: [B]
+    - bfr: best_future_return_pct [B]
+    - should_enter: labels [B]
+    - ts_index: sortable index (timestamp order) [B]
+    """
+    device = entry_logits.device
+    # Group by mint if provided in batch; fallback to single group
+    # We infer groups from ts_index sort order alone here; caller should pre-filter per mint.
+    order = torch.argsort(ts_index)
+    logits_o = entry_logits[order]
+    price_o = entry_price[order]
+    bfr_o = bfr[order]
+    labels_o = should_enter[order]
+    n = len(order)
+    if n < 2:
+        return torch.zeros((), device=device, dtype=entry_logits.dtype)
+
+    total = torch.tensor(0.0, device=device, dtype=entry_logits.dtype)
+    count = 0
+    for i in range(n):
+        # skip negatives; focus on candidate entries
+        if labels_o[i] <= 0.5:
+            continue
+        end = min(n, i + window + 1)
+        if end <= i + 1:
+            continue
+        seg_bfr = bfr_o[i+1:end]
+        seg_price = price_o[i+1:end]
+        seg_logits = logits_o[i+1:end]
+        if len(seg_bfr) == 0:
+            continue
+        j_rel = torch.argmax(seg_bfr)
+        j = i + 1 + int(j_rel)
+        return_gap = seg_bfr[j_rel] - bfr_o[i]
+        price_gap = (seg_price[j_rel] / price_o[i] - 1.0) * 100.0
+        if price_gap > price_cap:
+            continue
+        if return_gap < gain_margin:
+            continue
+        net_adv = return_gap - lambda_price * max(price_gap, 0.0)
+        if net_adv <= 0:
+            continue
+        margin = base_margin * float(net_adv) / (abs(float(bfr_o[i])) + 1.0)
+        loss = F.relu(margin - (logits_o[j] - logits_o[i]))
+        total = total + loss
+        count += 1
+    if count == 0:
+        return torch.zeros((), device=device, dtype=entry_logits.dtype)
+    return total / count
+
+
+def walk_consistency_loss(entry_logits, should_enter, ts_index, eps=0.02):
+    """
+    Encourage small changes between adjacent timesteps when labels are stable or improving.
+    If label worsens, skip (do not penalize correct flips).
+    """
+    order = torch.argsort(ts_index)
+    logits_o = entry_logits[order]
+    labels_o = should_enter[order]
+    if len(order) < 2:
+        return torch.zeros((), device=entry_logits.device, dtype=entry_logits.dtype)
+    diffs = logits_o[1:] - logits_o[:-1]
+    same = (labels_o[1:] == labels_o[:-1])
+    better = (labels_o[1:] > labels_o[:-1])
+    loss = torch.tensor(0.0, device=entry_logits.device, dtype=entry_logits.dtype)
+    count = 0
+    # small smooth penalty when labels equal
+    if same.any():
+        loss = loss + torch.abs(diffs[same]).mean()
+        count += 1
+    # hinge when label improves: later logit should not be lower by more than eps
+    if better.any():
+        hinge = F.relu(eps - diffs[better]).mean()
+        loss = loss + hinge
+        count += 1
+    if count == 0:
+        return torch.zeros((), device=entry_logits.device, dtype=entry_logits.dtype)
+    return loss / count
 
 
 class ROIOptimizedLoss(nn.Module):
@@ -781,6 +924,30 @@ class ROIOptimizedLoss(nn.Module):
             entry_loss = self.entry_timing_loss(entry_confidence, should_enter)
             total = total + w_entry * entry_loss
             parts['entry_timing'] = float(entry_loss.item())
+
+            # Intra-positive cheap-vs-expensive margin (steers entries toward cheaper bars)
+            if 'entry_price' in targets:
+                entry_price = targets['entry_price'].squeeze().to(entry_confidence.device, entry_confidence.dtype)
+                cheap_loss = cheap_positive_margin_loss(entry_confidence, should_enter, entry_price, margin=0.05)
+                total = total + 0.02 * cheap_loss  # small weight to avoid destabilizing main loss
+                parts['cheap_rank'] = float(cheap_loss.item())
+
+            # Price-aware wait-for-better hinge (training-only) and walk consistency
+            if self.training and 'entry_price' in targets and 'best_future_return_pct' in targets and 'timestamp_idx' in targets:
+                entry_price = targets['entry_price'].squeeze().to(entry_confidence.device, entry_confidence.dtype)
+                bfr = targets['best_future_return_pct'].squeeze().to(entry_confidence.device, entry_confidence.dtype)
+                ts_idx = targets['timestamp_idx'].squeeze().to(entry_confidence.device, entry_confidence.dtype)
+
+                wait_loss = price_aware_wait_loss(
+                    entry_confidence, entry_price, bfr, should_enter, ts_idx,
+                    window=20, gain_margin=0.5, price_cap=0.3, lambda_price=1.0, base_margin=0.05
+                )
+                total = total + 0.02 * wait_loss
+                parts['wait_rank'] = float(wait_loss.item())
+
+                consist_loss = walk_consistency_loss(entry_confidence, should_enter, ts_idx, eps=0.02)
+                total = total + 0.01 * consist_loss
+                parts['consistency'] = float(consist_loss.item())
             
         # Risk assessment loss
         if 'roi_risk_probability' in predictions and roi_key is not None:
@@ -1752,8 +1919,15 @@ def main(argv=None):
         default=_env_precision_default("TRAIN_BUY_PRECISION"),
         help="Numeric precision for model weights/activations (default: fp32).",
     )
+    parser.add_argument(
+        "--entry-target",
+        choices=("auto", "trough_safe", "legacy", "should_enter"),
+        default="trough_safe",
+        help="Which entry label to train on. Default now uses the path-aware trough_safe label.",
+    )
     args = parser.parse_args(argv)
     precision = args.precision
+    entry_target = args.entry_target
 
     device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
     if device.type != 'cuda' and precision == 'fp16':
@@ -1790,7 +1964,7 @@ def main(argv=None):
     train_ds = CryptoSequenceDataset(
         X_train_full, A_train_full, M_train_full,
         'train', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info
+        setup_info=setup_info, entry_target=entry_target
     )
 
     stats = getattr(train_ds, 'setup_cont_stats', None)
@@ -1809,7 +1983,7 @@ def main(argv=None):
     val_ds   = CryptoSequenceDataset(
         X_base[va_idx], A_base[va_idx], metadata_base.iloc[va_idx].reset_index(drop=True),
         'val', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info
+        setup_info=setup_info, entry_target=entry_target
     )
     
     # SANITY CHECK: Print training positive rate after augmentation
