@@ -5515,6 +5515,43 @@ def main() -> None:
         summary["threshold_suppressed_hits"] = suppressed
     print_summary(summary, buy_thresh, sell_thresh)
 
+    # If explicit CLI thresholds were provided, always show their trade summary
+    # even when the operating thresholds come from grid search.
+    cli_buy_arg = getattr(args, "buy_threshold", None)
+    cli_sell_arg = getattr(args, "sell_threshold", None)
+    if cli_buy_arg is not None and cli_sell_arg is not None:
+        try:
+            cli_buy = float(cli_buy_arg)
+            cli_sell = float(cli_sell_arg)
+        except Exception:  # noqa: BLE001
+            cli_buy = cli_sell = None
+        if cli_buy is not None and cli_sell is not None:
+            cli_buy = float(np.clip(cli_buy, 0.0, 1.0))
+            cli_sell = float(np.clip(cli_sell, 0.0, 1.0))
+            if not (np.isclose(cli_buy, buy_thresh) and np.isclose(cli_sell, sell_thresh)):
+                cli_trade_df, cli_open = _simulate_trades(pred_df, cli_buy, cli_sell)
+                print_summary(
+                    summarize_trades(
+                        cli_trade_df,
+                        buy_aligned=buy_aligned,
+                        buy_threshold=cli_buy,
+                        sell_aligned=sell_aligned,
+                        sell_threshold=cli_sell,
+                    ),
+                    cli_buy,
+                    cli_sell,
+                    title="CLI Trade Summary (explicit thresholds)",
+                )
+                if cli_open:
+                    cli_ts = format_timestamp(cli_open["buy_timestamp"])
+                    print(
+                        "  • Open trade pending since {ts} | entry {price:.4f} | hold {hold:.1f} min".format(
+                            ts=cli_ts,
+                            price=cli_open["entry_price"],
+                            hold=cli_open["hold_minutes"],
+                        )
+                    )
+
     balanced_summary: Optional[Dict[str, Any]] = None
     balanced_buy_thresh = None
     balanced_sell_thresh = None
