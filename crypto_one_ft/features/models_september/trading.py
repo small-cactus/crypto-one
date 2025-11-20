@@ -1942,6 +1942,11 @@ class ExecutionManager:
             self._wallet_cache = None
         else:
             LOGGER.error("Fee buffer top-up failed: %s", error)
+            LOGGER.error(
+                "Wallet still below rent/fee buffer (%.6f SOL). Please fund at least %.4f SOL once to bootstrap swaps.",
+                sol_balance,
+                self.fee_buffer_sol,
+            )
 
     def _execute_swap_with_retry(
         self,
@@ -2203,6 +2208,10 @@ class ExecutionManager:
                 f"live entry execution failed (attempt {trade.entry_retry_count}); retry in {self.entry_retry_interval:.0f}s",
                 f"slippage {trade.entry_slippage_bps:.0f}bps" if trade.entry_slippage_bps != self.base_slippage_bps else "",
             ]
+            if self._is_insufficient_lamports_error(error):
+                details.append(
+                    "fund ≥0.003 SOL once (rent+fees) or ensure DNS to quote-api.jup.ag so gasless/shared fallback can run"
+                )
             details = [part for part in details if part]
             LOGGER.error(
                 "Entry swap failed for %s #%s: %s",
