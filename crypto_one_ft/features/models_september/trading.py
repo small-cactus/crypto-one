@@ -1149,8 +1149,6 @@ class JupiterClient:
     Thin wrapper around Jupiter's legacy swap API using versioned transactions.
     """
 
-    QUOTE_V6_URL = "https://quote-api.jup.ag/v6/quote"
-    SWAP_V6_URL = "https://quote-api.jup.ag/v6/swap"
     PRIORITY_CONFIG = {
         "priorityLevelWithMaxLamports": {"priorityLevel": "high", "maxLamports": 7_000_000},
     }
@@ -1172,10 +1170,21 @@ class JupiterClient:
         self.base_url = base
         self.quote_url = f"{self.base_url}/quote"
         self.swap_url = f"{self.base_url}/swap"
-        self.v6_hosts = ["https://quote-api.jup.ag", "https://quote-api-lp.jup.ag"]
-        if base not in self.v6_hosts:
-            self.v6_hosts.append(base)
-        self.legacy_hosts = [self.base_url, "https://api.jup.ag/v4"]
+        # Jupiter has migrated from v6 to /swap/v1. Build endpoint fallbacks explicitly.
+        self.quote_endpoints = [
+            self.quote_url,
+            "https://lite-api.jup.ag/swap/v1/quote",
+            "https://api.jup.ag/swap/v1/quote",
+        ]
+        self.swap_endpoints = [
+            self.swap_url,
+            "https://lite-api.jup.ag/swap/v1/swap",
+            "https://api.jup.ag/swap/v1/swap",
+        ]
+        # Deduplicate while preserving order
+        self.quote_endpoints = list(dict.fromkeys(self.quote_endpoints))
+        self.swap_endpoints = list(dict.fromkeys(self.swap_endpoints))
+        self.legacy_hosts = []
         self.http = requests.Session()
         key_input = private_key.strip()
         try:
