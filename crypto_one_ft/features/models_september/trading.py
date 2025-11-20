@@ -1444,6 +1444,7 @@ class JupiterClient:
                 quote_json = response.json()
                 if not isinstance(quote_json, dict):
                     raise RuntimeError(f"Unexpected Jupiter quote payload: {quote_json}")
+                LOGGER.debug("Fetched Jupiter legacy quote via %s", host)
                 return quote_json
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
@@ -1477,6 +1478,7 @@ class JupiterClient:
                 quote_json = response.json()
                 if not isinstance(quote_json, dict):
                     raise RuntimeError(f"Unexpected Jupiter v6 quote payload: {quote_json}")
+                LOGGER.debug("Fetched Jupiter v6 quote via %s", host)
                 return quote_json
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
@@ -1506,6 +1508,7 @@ class JupiterClient:
                     raise RuntimeError(f"Unexpected Jupiter swap payload: {swap_json}")
                 if not swap_json.get("swapTransaction"):
                     raise RuntimeError(f"Jupiter swap response missing transaction payload: {swap_json}")
+                LOGGER.debug("Built Jupiter swap via %s", host)
                 return swap_json
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
@@ -1541,6 +1544,7 @@ class JupiterClient:
                     raise RuntimeError(f"Unexpected Jupiter v6 swap payload: {swap_json}")
                 if not swap_json.get("swapTransaction"):
                     raise RuntimeError(f"Jupiter v6 swap response missing transaction payload: {swap_json}")
+                LOGGER.debug("Built Jupiter v6 swap via %s", host)
                 return swap_json
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
