@@ -1,8 +1,9 @@
+```
    ___ __ _   __  ____ _____ ___        ___  _  _ ___ 
  / __| _ \ \ / / || _ \_   _/ _ \______/ _ \| \| | __|
 | (__|   /\ V /| ||  _/ | || (_) |____| (_) | .` | _| 
  \___|_|_\ |_| |_||_|   |_| \___/      \___/|_|\_|___|
-
+```
 # CRYPTO‑ONE — Active 15m SOL Stack
 
 Only `crypto_one_ft/features/models_september` is live; everything else is legacy. This stack is a paired BUY/SELL hierarchical transformer system trained on ~2.5 years of 15m SOL candles.
