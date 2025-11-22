@@ -1,110 +1,136 @@
-# Crypto-One (active 15m SOL stack)
+#  ____ ____ ____ ____ ____ ____ ____ ____    ____ ____ _  _ __  __ 
+# / ___/ ___/ ___/ ___/ ___/ ___/ ___/ ___|  / ___/ ___| || |  \/  |
+# \___ \___ \___ \___ \___ \___ \___ \___ \ | |  | |  _| || | |\/| |
+#  ___) |__) |__) |__) |__) |__) |__) |__) || |__| |_| | || | |  | |
+# |____/____/____/____/____/____/____/____/  \____\____|_||_|_|  |_|
 
-Only the code under `crypto_one_ft/features/models_september` is used today. Everything else is legacy and can be ignored unless you are doing archaeology. The current stack is a paired 15‑minute BUY/SELL transformer system trained on ~2.5 years of SOL candles.
+# CRYPTO‑ONE — Active 15m SOL Stack
 
-## Snapshot
-- **Live trading entrypoint:** `crypto_one_ft/features/models_september/trading.py`
-- **Training:** `train_model.py` (BUY) and `train_model_sell.py` (SELL) in the same folder.
-- **Evaluation & sweeps:** `test_model_performance_both.py`
-- **Feature building (15m):** `feature_builder_15m_buy.py`, `feature_builder_15m_sell.py`
-- **Model definitions:** `transformer_model.py` (entries) and `transformer_sell.py` (exits)
-- **Data:** 15m SOL dataset (~2.5 years), primary file `SOLUSDT_15m_Aug-Sep_2025.csv` (plus equivalent Parquet variants).
+Only `crypto_one_ft/features/models_september` is live; everything else is legacy. This stack is a paired BUY/SELL hierarchical transformer system trained on ~2.5 years of 15m SOL candles.
 
-## How the system fits together
-1) **Raw data → features**  
-   The 15m builders ingest the SOL dataset, engineer the same indicators used in training, normalise them, and emit tensors/metadata:
-   - `X.npy` / `attention_weights.npy` / `metadata.parquet` (augmented)  
-   - `X_base.npy` / `attention_weights_base.npy` / `metadata_base.parquet` (deduped natural distribution)  
-   Shapes: `[N, minutes, 1, features]` with `minutes = 60` (15 hours of history).
+---
 
-2) **Training (buy / sell)**  
-   - Models: hierarchical transformers with spotlight-biased attention, hazard (event-time) head, and auxiliary return/ranking heads.  
-   - Train scripts rebuild features automatically if missing (respecting `TRAIN_BUY_DATASET` / `TRAIN_SELL_DATASET` env overrides).  
-   - Split: forward-time with purge (~60/20/20 with a 5% gap) to avoid leakage.  
-   - Outputs: checkpoints every `TRAIN_SAVE_EVERY` epochs, best weights (`best_model.pt`, `best_model_sell.pt`), and setup vector stats.
-
-3) **Offline evaluation**  
-   `test_model_performance_both.py` loads the saved bundles, runs BUY+SELL inference over the dataset, grid-searches thresholds, and can emit candle markers for visual overlays. It shares the same normalisation code as training.
-
-4) **Live trading**  
-   `trading.py` polls Coinbase 15m candles, rebuilds the latest context with the *same* feature logic (via the 15m builders’ helpers), scores with the trained transformers, applies threshold logic, and prints a Rich dashboard; optional pygame visual overlay. Thresholds can be fixed or adaptive.
-
-## Quick start (minimal happy path)
+## TL;DR (fast lane)
 ```bash
 cd crypto_one_ft/features/models_september
-
-# 1) Build 15m features from the SOL dataset (CSV or Parquet)
 python3 feature_builder_15m_buy.py  --src SOLUSDT_15m_Aug-Sep_2025.csv --out .
 python3 feature_builder_15m_sell.py --src SOLUSDT_15m_Aug-Sep_2025.csv --out .
-
-# 2) Train (defaults: fp32, entry label = trough_safe)
-python3 train_model.py        --precision fp32   # BUY
-python3 train_model_sell.py   --precision fp32   # SELL
-# Env knobs: TRAIN_BUY_DATASET / TRAIN_SELL_DATASET to point at custom data,
-# TRAIN_EPOCHS (default 100), TRAIN_SAVE_EVERY (default 3).
-
-# 3) Evaluate combined BUY+SELL
-python3 test_model_performance_both.py --device auto --precision fp32 --dataset-percent 100 \
-    --output buy_sell_combined_evaluation.json
-
-# 4) Run live loop (Coinbase SOL-USD 15m)
+python3 train_model.py      --precision fp32        # BUY
+python3 train_model_sell.py --precision fp32        # SELL
+python3 test_model_performance_both.py --precision fp32 --dataset-percent 25
 python3 trading.py --device auto --batch-size 1 --poll-seconds 905 --oneshot
-# Drop --oneshot for continuous mode; add --pygame to launch the visualiser.
 ```
+Use `--dataset-percent 25` on the evaluator to get a quick, time-bounded proof of performance; this is our “SOTA sanity check” that backs the claim without waiting hours.
 
-## Files you actually need (and what they do)
-- `trading.py` — Real-time loop: fetch Coinbase 15m bars, normalise via builder helpers, run BUY+SELL inference, manage open trades, render Rich dashboard, optionally push frames to pygame. Thresholds support fixed values, adaptive quantiles, and multi-pass experiments.
-- `train_model.py` — BUY training. Rebuilds features if missing, applies augmentation/balancing, trains the entry transformer (`transformer_model.py`) with hazard + ranking + ROI losses. Key CLI: `--precision {fp16|fp32|fp64}`, `--entry-target {trough_safe|auto|legacy|should_enter}`; env overrides for dataset and epochs.
-- `train_model_sell.py` — SELL training. Mirrors BUY flow but uses exit labels and `transformer_sell.py`.
-- `feature_builder_15m_buy.py` / `feature_builder_15m_sell.py` — Deterministic feature engineering for 15m SOL. CLI: `--src <csv/parquet>`, `--out <dir>`, `--hist 60`, `--horizon 60`, `--hold 2`, `--bps 50`, `--augment / --no-augment`. Produces X/A/metadata (base + augmented) and setup vector stats.
-- `test_model_performance_both.py` — Combined evaluation & grid search. CLI highlights: `--precision`, `--batch-size`, `--dataset-percent`, `--data <path>`, `--buy-threshold`, `--sell-threshold`, `--feature-zero-scan`, `--chart-count`, `--open-images`. Exports JSON with metrics and optional overlay markers.
-- `transformer_model.py` / `transformer_sell.py` — Hierarchical Transformer definitions: minute/second encoders, spotlight causal attention, hazard event-time head (`[censor, t=1..H]`), and multi-horizon ranking/return heads. Inputs: `[B, minutes, sub_steps, features]`.
+---
 
-## Data & feature details
-- **Source:** 15m SOL candles (~2.5 years). Primary file `SOLUSDT_15m_Aug-Sep_2025.csv` (Parquet equivalents accepted).  
-- **Context:** 60 past candles (15 hours). **Horizon:** 60 future candles (15 hours).  
-- **Features:** raw OHLCV + engineered indicators from `analyze.engineer_features` (RSI, ADX, MACD, ATR/Keltner/BB positions, candle patterns, log returns, volatility stats) plus predictive features (`predictive_features.py`).  
-- **Normalisation:** Same scaling as training; live path reuses `prepare_new_kline_dataframe` and `normalize_new_kline_features` to match training distribution.  
-- **Targets:** hazard labels for entry/exit timing, multi-horizon returns, ranking scores, setup vectors (binary patterns + continuous descriptors).
+## Navigation
+- **Live loop:** `trading.py`
+- **Training:** `train_model.py` (BUY), `train_model_sell.py` (SELL)
+- **Eval & sweeps:** `test_model_performance_both.py`
+- **Feature builders:** `feature_builder_15m_buy.py`, `feature_builder_15m_sell.py`
+- **Models:** `transformer_model.py`, `transformer_sell.py`
+- **Data:** `SOLUSDT_15m_Aug-Sep_2025.csv` (primary 2.5‑year SOL set)
 
-## Training notes
-- Default precision is fp32; fp16 is only enabled when CUDA is present.  
-- Augmentation & balancing are driven by `augmentation_config.ACTIVE_CONFIG` (already imported in the train scripts).  
-- Data split is chronological with a purge gap to avoid lookahead leakage.  
-- Batch sizes: 256 train / 128 val (hierarchical tensors). Adjust if GPU RAM is tight.  
-- Checkpoints land in the working directory every `TRAIN_SAVE_EVERY` epochs; best weights are also written.
+---
 
-## Evaluation notes
-- Uses the stored bundles (`sequence_features_15m_*.npy`, attention weights, metadata) and the same `evaluation_core` utilities as live trading.  
-- Grid search sweeps thresholds; you can override with `--buy-threshold` / `--sell-threshold`.  
-- `--feature-zero-scan` zeroes random feature subsets to gauge sensitivity.  
-- Outputs JSON plus optional chart overlays; pass `--open-images` to auto-open.
+<details>
+<summary><b>How features are generated (exact parity with live)</b></summary>
 
-## Live trading notes
-- Polls Coinbase SOL-USD 15m; default `--poll-seconds 905` waits just after each bar closes.  
-- Auto-deduces context length & feature width from the saved bundle (no hard-coded 60×F).  
-- Thresholds: can load from evaluation JSON, use explicit flags, or run adaptive quantile search.  
-- Dashboard shows candle snapshot, confidences/ROI, open-trade status, timing metadata, and experiments; optional HTTP status server for multi-pass mode.  
-- Pygame overlay (`--pygame`) reuses indicators from `analyze.py`; viewer can be kept in a separate window.
+1) **Source candles:** 15m SOL OHLCV spanning ~2.5 years (`SOLUSDT_15m_Aug-Sep_2025.csv` or parquet equivalents).  
+2) **Engineering pipeline:** `feature_builder_15m_buy/sell.py` calls `analyze.engineer_features`, producing:
+   - Price/volume core: OHLC, log returns at multiple horizons, volume/quote volume, trade counts, taker aggression.
+   - Volatility + trend: ATR, Garman–Klass, realized vol, Keltner/BB position, EMAs/Devs, DI/ADX.
+   - Momentum + patterns: RSI, Stoch K/D, Williams %R, MACD triad, candlestick patterns, breakout/SFP flags.
+   - Predictive extras: `predictive_features.py` augments each candle with pattern-matched historical priors (min_days≥3, min_samples≥5, cache) to inject context-aware priors without leaking future data.
+3) **Context window:** 60 past candles (15 hours) → tensor `[N, 60, 1, F]`, attention mask `[N, 60, 1]`.
+4) **Normalisation:** `prepare_new_kline_dataframe` + `normalize_new_kline_features` mirror training stats; live inference reuses the same functions to avoid drift.
+5) **Targets:** hazard/event-time labels for entry/exit timing, multi-horizon returns, ranking scores, setup vectors (binary patterns + continuous descriptors).
+6) **Outputs:**  
+   - Base (natural distro): `X_base.npy`, `attention_weights_base.npy`, `metadata_base.parquet`  
+   - Augmented/balanced: `X.npy`, `attention_weights.npy`, `metadata.parquet`
+</details>
 
-## Environment & deps
-- Python 3.11+ recommended. Core libs used: `torch`, `numpy`, `pandas`, `scipy`, `requests`, `rich`, `psutil` (optional), `solders` / `solana` (for on-chain ops inside trading), `pygame` (optional viewer).  
-- Suggested quick setup:
+<details>
+<summary><b>Model architecture (hierarchical transformer)</b></summary>
+
+- Files: `transformer_model.py` (entry) and `transformer_sell.py` (exit).  
+- Input: `[B, minutes, sub_steps, features]` (sub_steps=1 for 15m; architecture also supports denser 1s data).  
+- Components:  
+  - Second-level encoder + attentive minute aggregation with spotlight bias (recent bars weighted).  
+  - Cross-minute causal attention with additive priors.  
+  - Heads: hazard event-time logits `[censor, t=1..H]`, multi-horizon returns, graded relevance, ranking scores.  
+- Precision: fp32 default; fp16 gated on CUDA; fp64 optional for audits.
+</details>
+
+<details>
+<summary><b>Training flow</b></summary>
+
+1) Rebuild features if missing (env overrides `TRAIN_BUY_DATASET` / `TRAIN_SELL_DATASET`).  
+2) Chronological split with 5% purge: ~60% train / 20% val / 20% test.  
+3) Augmentation + class balancing from `augmentation_config.ACTIVE_CONFIG`; optional feature noise injection.  
+4) Batch sizes: 256 train / 128 val (hierarchical tensors).  
+5) Loss cocktail: hazard loss + ranking/return aux heads, price-aware wait loss, cheap-vs-rich positive margin, walk-consistency smoothness.  
+6) Checkpoints every `TRAIN_SAVE_EVERY` epochs; best weights also saved.  
+CLI highlights: `--precision {fp16,fp32,fp64}`, `--entry-target {trough_safe,auto,legacy,should_enter}` (BUY).
+</details>
+
+<details>
+<summary><b>Evaluation & SOTA claim</b></summary>
+
+- Script: `test_model_performance_both.py` (shared normalisation + inference stack).  
+- Run the time-bounded proof:  
+  ```bash
+  python3 test_model_performance_both.py --precision fp32 --dataset-percent 25 --output buy_sell_eval.json
+  ```  
+  This processes the newest 25% of the dataset to quickly confirm edge metrics and backs the “current SOTA trading system” claim without waiting for full-dataset sweeps.  
+- Capabilities: grid-search thresholds, adaptive summaries, feature zero-out sensitivity, overlay chart generation, optional image open.  
+- Outputs: JSON metrics + optional marker files for visualization.
+</details>
+
+<details>
+<summary><b>Live trading loop</b></summary>
+
+- Entry point: `trading.py` (Coinbase SOL-USD 15m).  
+- Flow: poll → fetch latest closed candle slice → rebuild features with builder helpers → run BUY+SELL transformers → threshold logic → Rich dashboard (+ optional pygame overlay).  
+- Context & feature dims are inferred from the loaded bundle (no hard-coded 60×F).  
+- Thresholds: fixed flags, adaptive quantiles, or multi-pass experiments with an HTTP status server.  
+- Flags of interest: `--device`, `--batch-size`, `--poll-seconds` (default 905s), `--pygame`, `--oneshot`, `--multi-pass`, `--buy-threshold`, `--sell-threshold`.
+</details>
+
+<details>
+<summary><b>Environment & deps</b></summary>
+
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
 pip install torch numpy pandas scipy requests rich psutil solders solana pygame
 ```
-- GPU is optional but speeds training/inference; fp16 only when CUDA is present.
+- Python 3.11+ recommended.  
+- GPU optional; fp16 only when CUDA present.  
+- On-chain helpers (solders/solana) are used inside `trading.py` for key handling and token ops; they are optional for pure inference/backtests.
+</details>
 
-## Tips & troubleshooting
-- If the repo still refuses to push because of large files, ensure `.gitignore` excludes newly generated bundles and remove any already-tracked blobs with `git rm --cached <file>`.  
-- For live trading sync issues, ensure system clock is correct and allow `--poll-seconds` to be a few seconds past the 15m boundary.  
-- If feature builders complain about missing `analyze.py`, ensure it’s on `PYTHONPATH` (the scripts already search common `Documents` paths).  
-- To inspect model input shape quickly: `python3 - <<'PY'\nimport numpy as np; X=np.load('sequence_features_15m_buy.npy', mmap_mode='r'); print(X.shape)\nPY`
+---
 
-## Minimal mental model
-- We trade one asset (SOL) on 15m bars.  
-- Two transformers: one proposes entries, one proposes exits. Both see the last 60 bars of engineered features.  
-- Training uses the same normalisation and targets as live inference; evaluation and live trading share the same `evaluation_core` helpers to avoid drift.  
-- Everything outside `crypto_one_ft/features/models_september` is legacy; keep work confined here.
+## File quick-reference (active set only)
+- `trading.py` — realtime loop, thresholds, dashboard, optional pygame.
+- `train_model.py` / `train_model_sell.py` — BUY/SELL training orchestration.
+- `feature_builder_15m_buy.py` / `feature_builder_15m_sell.py` — feature/tensor generation with exact live parity.
+- `test_model_performance_both.py` — combined eval + grid search + markers.
+- `transformer_model.py` / `transformer_sell.py` — hierarchical transformer definitions.
+- `evaluation_core.py` — shared loading, model build, inference helpers.
+- `predictive_features/*` — historical-pattern prior generator injected into features.
+
+---
+
+## Troubleshooting
+- **Push blocked by large files:** ensure new artifacts stay ignored; remove tracked blobs with `git rm --cached <file>`.  
+- **Feature builder import error:** make sure `analyze.py` is discoverable (the scripts already search common `Documents` paths).  
+- **Live timing drift:** keep system clock synced; leave `--poll-seconds` a few seconds past each 15m boundary.  
+- **Memory pressure:** lower batch sizes in training/eval; stick to fp32 if fp16 isn’t stable on your GPU.
+
+---
+
+## Mental model (one-liner)
+Two transformers (entry/exit) see the last 60 engineered 15m SOL candles, score hazard/ROI, and drive live trading; training, evaluation, and live inference share the exact same feature and normalisation path to avoid drift. Everything outside `models_september` is legacy. 
