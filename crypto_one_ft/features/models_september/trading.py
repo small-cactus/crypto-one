@@ -62,11 +62,15 @@ try:
     from solders.pubkey import Pubkey as SoldersPubkey  # type: ignore
     from solders.signature import Signature as SoldersSignature  # type: ignore
     from solders.transaction import VersionedTransaction as SoldersVersionedTx  # type: ignore
+    from solders.hash import Hash as SoldersHash  # type: ignore
+    from solders.message import MessageV0 as SoldersMessageV0  # type: ignore
 except Exception:  # pragma: no cover
     SoldersKeypair = None  # type: ignore
     SoldersPubkey = None  # type: ignore
     SoldersSignature = None  # type: ignore
     SoldersVersionedTx = None  # type: ignore
+    SoldersHash = None  # type: ignore
+    SoldersMessageV0 = None  # type: ignore
 
 try:
     from solana.rpc.api import Client as SolanaRPCClient  # type: ignore
@@ -1431,6 +1435,34 @@ class JupiterClient:
                 float(lamports) / LAMPORTS_PER_SOL,
             )
 
+    def await_signature_confirmation(self, signature: str, *, timeout: float = 20.0) -> Optional[str]:
+        """
+        Poll signature status until confirmation or timeout. Returns a status string or None if unknown.
+        """
+        deadline = time.time() + max(timeout, 1.0)
+        last_status: Optional[str] = None
+        while time.time() < deadline:
+            try:
+                resp = self.rpc.get_signature_statuses([signature], search_transaction_history=True)
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Signature status query failed for %s: %s", signature, exc)
+                time.sleep(1.0)
+                continue
+            if isinstance(resp, dict):
+                value = resp.get("result", {}).get("value", [])
+            else:
+                value = getattr(resp, "value", [])
+            if value and isinstance(value[0], dict):
+                status = value[0].get("confirmationStatus")
+                err = value[0].get("err")
+                if err:
+                    return "error"
+                if status in ("confirmed", "finalized"):
+                    return status
+                last_status = status or last_status
+            time.sleep(1.5)
+        return last_status
+
     def execute_swap(
         self,
         *,
@@ -1673,26 +1705,66 @@ class JupiterClient:
         unsigned = SoldersVersionedTx.from_bytes(raw_tx)
         message_attr = getattr(unsigned, "message")
         message = message_attr() if callable(message_attr) else message_attr
-        last_valid = swap_json.get("lastValidBlockHeight")
-        recent_blockhash = swap_json.get("recentBlockhash") or swap_json.get("recentBlockhashes", [None])[0]
-        if recent_blockhash is None:
-            try:
-                bh_resp = self.rpc.get_latest_blockhash()
-                if isinstance(bh_resp, dict):
-                    value = bh_resp.get("result", {}).get("value", {})
-                    recent_blockhash = value.get("blockhash")
-            except Exception:  # noqa: BLE001
-                recent_blockhash = None
-        if recent_blockhash and hasattr(message, "recent_blockhash"):
-            try:
-                message.recent_blockhash = recent_blockhash
-            except Exception:
-                pass
-        sign_method = getattr(unsigned, "sign", None)
-        if callable(sign_method):
-            signed = sign_method([self.keypair])
+
+        # Jupiter occasionally returns stale blockhashes during peak load, which results in
+        # "Transaction simulation failed: Blockhash not found". Rebuild the message with a
+        # fresh blockhash from our RPC when possible before signing.
+        blockhash_candidates: List[Any] = []
+        if isinstance(swap_json.get("recentBlockhashes"), (list, tuple)):
+            # Prefer the newest hash in the list (last element) instead of the first.
+            for bh in reversed(swap_json.get("recentBlockhashes") or []):
+                blockhash_candidates.append(bh)
+        if swap_json.get("recentBlockhash"):
+            blockhash_candidates.append(swap_json.get("recentBlockhash"))
+
+        fresh_blockhash: Optional[str] = None
+        fresh_last_valid: Optional[int] = None
+        try:
+            bh_resp = self.rpc.get_latest_blockhash()
+            if isinstance(bh_resp, dict):
+                value = bh_resp.get("result", {}).get("value", {})
+                fresh_blockhash = value.get("blockhash")
+                fresh_last_valid = value.get("lastValidBlockHeight")
+            else:
+                value = getattr(bh_resp, "value", None)
+                if value is not None:
+                    fresh_blockhash = getattr(value, "blockhash", None)
+                    fresh_last_valid = getattr(value, "last_valid_block_height", None)
+        except Exception:  # noqa: BLE001
+            fresh_blockhash = None
+
+        # Choose the best available blockhash: prefer freshest from RPC, else newest from Jupiter.
+        use_fresh_blockhash = bool(fresh_blockhash)
+        blockhash_str: Optional[str] = fresh_blockhash or next((bh for bh in blockhash_candidates if bh), None)
+        if use_fresh_blockhash and fresh_last_valid:
+            last_valid = fresh_last_valid
         else:
-            signed = SoldersVersionedTx(message, [self.keypair])
+            last_valid = swap_json.get("lastValidBlockHeight") or fresh_last_valid
+
+        message_to_sign = message
+        if blockhash_str and SoldersHash is not None and isinstance(message, SoldersMessageV0):
+            try:
+                bh_obj = SoldersHash.from_string(str(blockhash_str))
+                message_to_sign = SoldersMessageV0(
+                    message.header,
+                    message.account_keys,
+                    bh_obj,
+                    message.instructions,
+                    message.address_table_lookups,
+                )
+                LOGGER.debug("Rebuilt swap message with refreshed blockhash.")
+            except Exception as exc:  # noqa: BLE001
+                LOGGER.debug("Unable to refresh blockhash on swap transaction: %s", exc)
+                message_to_sign = message
+
+        try:
+            signed = SoldersVersionedTx(message_to_sign, [self.keypair])
+        except Exception:
+            sign_method = getattr(unsigned, "sign", None)
+            if callable(sign_method):
+                signed = sign_method([self.keypair])
+            else:
+                signed = SoldersVersionedTx(message, [self.keypair])
         raw_signed = bytes(signed)
         opts = TxOpts(
             skip_preflight=False,
@@ -1760,10 +1832,10 @@ class ExecutionManager:
         if self.trade_size_usdc is not None and self.trade_size_usdc <= 0:
             LOGGER.warning("trade_size_usdc <= 0 provided; disabling USDC budget override.")
             self.trade_size_usdc = None
-        self.slippage_bps = float(slippage_bps)
-        self.base_slippage_bps = self.slippage_bps
+        self.slippage_bps = 20.0 if slippage_bps is None else float(slippage_bps)
+        self.base_slippage_bps = self.slippage_bps  # 0.20% default
         self.slippage_step_bps = max(self.base_slippage_bps * 0.5, 25.0)
-        self.max_slippage_bps = max(self.base_slippage_bps + 400.0, self.base_slippage_bps * 4.0)
+        self.max_slippage_bps = float(max(self.base_slippage_bps + 400.0, self.base_slippage_bps * 4.0))
         self.private_key = private_key
         self.jupiter_url = jupiter_url
         self.rpc_url = rpc_url
@@ -1772,6 +1844,7 @@ class ExecutionManager:
         self.max_swap_attempts = 5
         self.fee_buffer_sol = 0.10  # leave ~0.10 SOL (~tx/rent buffer) during emergency liquidation and exits
         self.min_tx_fee_sol = 0.003  # minimum SOL required to submit any transaction
+        self.max_exit_chunk_sol = float("inf")  # sell full size in one go for emergency exits
         self.entry_retry_interval = 30.0
         self.exit_retry_interval = 30.0
         self.jupiter: Optional[JupiterClient] = None
@@ -1792,9 +1865,13 @@ class ExecutionManager:
         if not self.trade_series_path.exists():
             with self.trade_series_path.open("w", encoding="utf-8") as handle:
                 handle.write("timestamp | action profile#index | fill | size | tx | meta\n")
-        self.wallet_cache_ttl = 60.0
+        # Keep wallet balance cache fresh for UI/PNL readouts without spamming RPC.
+        self.wallet_cache_ttl = 30.0
         self._wallet_cache: Optional[Dict[str, Any]] = None
         self._wallet_cache_ts: float = 0.0
+        # Live spot price cache for fast unrealised PnL updates.
+        self.spot_cache_ttl = 15.0
+        self._spot_cache: Optional[Tuple[float, float]] = None
 
     def initialise(self) -> None:
         if self.real_trading_enabled and self.jupiter:
@@ -1822,6 +1899,17 @@ class ExecutionManager:
                 if note:
                     base_msg = event.get("message", "")
                     event["message"] = f"{base_msg} | {note}" if base_msg else note
+                if success:
+                    fill = trade.entry_fill_price or trade.entry_price or snapshot.close_price or 0.0
+                    candle_ref = trade.entry_price or snapshot.close_price or fill
+                    msg_parts = [
+                        f"[{trade.profile_label}] Opened trade #{trade.index} @ {fill:.4f}",
+                        f"size {(trade.entry_size_sol or 0.0):.3f} SOL",
+                        f"conf {trade.entry_confidence:.3f}",
+                    ]
+                    if candle_ref and abs(candle_ref - fill) > 1e-9:
+                        msg_parts.append(f"candle {candle_ref:.4f}")
+                    event["message"] = " | ".join(msg_parts)
                 if not success:
                     event["failed"] = True
                     fail_reason = note or "live entry failed"
@@ -1833,9 +1921,12 @@ class ExecutionManager:
                 success, note = self._handle_exit(trade, snapshot)
                 if success:
                     message_parts: List[str] = []
+                    exit_fill = trade.exit_fill_price or trade.exit_price or 0.0
                     message_parts.append(
-                        f"[{trade.profile_label}] Closed trade #{trade.index} @ {(trade.exit_price or 0.0):.4f}"
+                        f"[{trade.profile_label}] Closed trade #{trade.index} @ {exit_fill:.4f}"
                     )
+                    if trade.exit_price and trade.exit_price != exit_fill:
+                        message_parts.append(f"candle {trade.exit_price:.4f}")
                     if trade.holding_minutes is not None:
                         message_parts.append(f"hold {trade.holding_minutes:.1f} min")
                     real_pct = trade.realized_pnl_pct
@@ -1877,31 +1968,45 @@ class ExecutionManager:
 
     def _apply_fee_buffer_to_exit_size(self, trade: LiveTrade, snapshot: SignalSnapshot) -> float:
         """
-        Ensure exit size leaves a small SOL buffer to pay fees/rent. If wallet balance is low,
-        downsize the swap amount instead of failing with 'insufficient lamports'.
+        Ensure exit size leaves a SOL buffer to pay fees/rent. In compound mode we also
+        reserve ~$10 worth of SOL so the wallet never fully drains operational funds.
         """
         size = float(trade.exit_size_sol or 0.0)
         fee_buffer = float(self.fee_buffer_sol)
+
         if not self.real_trading_enabled or self.jupiter is None:
             return size
+
         wallet = self.wallet_status(price_usd=snapshot.close_price, force_refresh=True)
         sol_balance = wallet.get("sol_balance") if wallet else None
         if sol_balance is None:
             return size
-        max_sell = max(sol_balance - fee_buffer, 0.0)
+
+        # Add a $10 reserve when compound sizing is enabled (price-aware buffer).
+        usd_reserve = 10.0 if self.compound_sizing else 0.0
+        price_ref = snapshot.close_price or snapshot.open_price
+        if (not price_ref or price_ref <= 0) and sol_balance > 0:
+            sol_value_usd = wallet.get("sol_value_usd")
+            if sol_value_usd:
+                price_ref = sol_value_usd / sol_balance
+        reserve_sol_usd = (usd_reserve / price_ref) if price_ref and price_ref > 0 else 0.0
+        effective_buffer = max(fee_buffer, reserve_sol_usd)
+
+        max_sell = max(sol_balance - effective_buffer, 0.0)
         if size > max_sell:
             if max_sell <= 0:
                 LOGGER.warning(
-                    "Exit sizing reduced to 0 due to fee buffer (balance %.4f SOL, buffer %.4f SOL). Falling back to simulated exit.",
+                    "Exit sizing reduced to 0 due to buffer (balance %.4f SOL, buffer %.4f SOL). "
+                    "Falling back to simulated exit.",
                     sol_balance,
-                    fee_buffer,
+                    effective_buffer,
                 )
                 return 0.0
             LOGGER.warning(
-                "Exit size capped from %.6f to %.6f SOL to preserve fee buffer %.4f SOL (balance %.4f).",
+                "Exit size capped from %.6f to %.6f SOL to preserve buffer %.4f SOL (balance %.4f).",
                 size,
                 max_sell,
-                fee_buffer,
+                effective_buffer,
                 sol_balance,
             )
             return max_sell
@@ -1920,6 +2025,47 @@ class ExecutionManager:
             "does not satisfy slippage constraint",
         )
         return any(token in text for token in tokens)
+
+    @staticmethod
+    def _is_compute_budget_error(exc: Optional[Exception]) -> bool:
+        if exc is None:
+            return False
+        text = str(exc).lower()
+        return ("programfailedtocomplete" in text) or ("exceeded cu" in text) or ("compute unit" in text)
+
+    def _invalidate_wallet_cache(self) -> None:
+        self._wallet_cache = None
+        self._wallet_cache_ts = 0.0
+
+    def spot_price_usd(self, *, price_hint: Optional[float] = None, force_refresh: bool = False) -> Optional[float]:
+        """
+        Fetch a recent SOL-USD spot price for UI/PNL purposes. Uses a short TTL to avoid
+        hammering the endpoint while keeping updates snappy.
+        """
+        now = time.time()
+        if (
+            not force_refresh
+            and self._spot_cache is not None
+            and now - self._spot_cache[0] < self.spot_cache_ttl
+        ):
+            return self._spot_cache[1]
+        price: Optional[float] = None
+        try:
+            resp = requests.get(
+                "https://api.exchange.coinbase.com/products/SOL-USD/ticker",
+                timeout=5,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            price = float(data.get("price") or data.get("ask") or data.get("bid"))
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.debug("Spot price fetch failed: %s", exc)
+            price = None
+        if price is None:
+            price = price_hint
+        if price is not None:
+            self._spot_cache = (now, price)
+        return price
 
     def _top_up_fee_buffer(self, snapshot: SignalSnapshot, wallet: Optional[Dict[str, Any]]) -> None:
         """
@@ -2002,7 +2148,7 @@ class ExecutionManager:
             sig = response.get("signature")
             LOGGER.info("Fee buffer top-up broadcasted tx %s", sig)
             # Invalidate cache so next wallet_status refreshes balances.
-            self._wallet_cache = None
+            self._invalidate_wallet_cache()
         else:
             LOGGER.error("Fee buffer top-up failed: %s", error)
             LOGGER.error(
@@ -2249,6 +2395,9 @@ class ExecutionManager:
                 fill_price = in_amount / trade.entry_size_sol
             trade.notes.append(f"entry_usdc_spent={in_amount:.2f}")
             trade.entry_slippage_bps = self.base_slippage_bps
+            live_price = self.spot_price_usd(price_hint=fill_price, force_refresh=True)
+            self.wallet_status(price_usd=live_price, force_refresh=True)
+            self._invalidate_wallet_cache()
             success = True
         else:
             is_slip = self._is_slippage_error(error)
@@ -2361,6 +2510,9 @@ class ExecutionManager:
                 if in_amount:
                     fill_price = out_amount / in_amount if in_amount else fill_price
                 trade.exit_slippage_bps = self.base_slippage_bps
+                live_price = self.spot_price_usd(price_hint=fill_price, force_refresh=True)
+                self.wallet_status(price_usd=live_price, force_refresh=True)
+                self._invalidate_wallet_cache()
                 success = True
             else:
                 if self._is_slippage_error(error):
@@ -2526,8 +2678,9 @@ class ExecutionManager:
             self._wallet_cache = cached
             self._wallet_cache_ts = now
         info = dict(cached)
-        if price_usd is not None:
-            info["sol_value_usd"] = info["sol_balance"] * price_usd
+        price_ref = price_usd if price_usd is not None else self.spot_price_usd()
+        if price_ref is not None:
+            info["sol_value_usd"] = info["sol_balance"] * price_ref
             info["usdc_value_usd"] = info["usdc_balance"]  # USDC pegged
             info["total_value_usd"] = info["sol_value_usd"] + info["usdc_value_usd"]
         info["fees_per_side_pct"] = FEE_PERCENT_PER_SIDE
@@ -2606,7 +2759,7 @@ class ExecutionManager:
                             self.exit_retry_interval,
                         )
 
-    def emergency_liquidate(self, *, reserve_usd: float = 1.0, price_hint: Optional[float] = None) -> None:
+    def emergency_liquidate(self, *, reserve_usd: float = 10.0, price_hint: Optional[float] = None) -> None:
         if not self.real_trading_enabled or self.jupiter is None:
             LOGGER.warning("Emergency liquidation requested, but live trading is disabled.")
             return
@@ -2618,6 +2771,7 @@ class ExecutionManager:
         )
         attempt = 0
         max_attempts = 6
+        settle_checks = 3
         while True:
             latest_snapshot_price = (
                 self.session.last_snapshot.close_price if self.session.last_snapshot else None
@@ -2650,6 +2804,7 @@ class ExecutionManager:
                     reserve_sol,
                 )
                 break
+            # Sell everything above the reserve in a single shot to avoid repeated partial fills.
             lamports = int(max(sell_amount, 0.0) * LAMPORTS_PER_SOL)
             if lamports <= 0:
                 LOGGER.warning(
@@ -2686,8 +2841,62 @@ class ExecutionManager:
                     "Emergency liquidation broadcasted transaction %s; rechecking wallet after short delay.",
                     sig,
                 )
-                time.sleep(2.0)
+                self._invalidate_wallet_cache()
+                status = None
+                try:
+                    status = self.jupiter.await_signature_confirmation(sig, timeout=20.0)
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.debug("Signature confirmation wait failed: %s", exc)
+                if status:
+                    LOGGER.warning("Emergency liquidation tx %s status: %s", sig, status)
+                settled = False
+                for i in range(settle_checks):
+                    time.sleep(2.0 + i)
+                    live_price = self.spot_price_usd(price_hint=price_ref, force_refresh=True)
+                    wallet = self.wallet_status(price_usd=live_price, force_refresh=True)
+                    if wallet:
+                        sol_balance = float(wallet.get("sol_balance", 0.0) or 0.0)
+                        usd_value = wallet.get("sol_value_usd")
+                        if (price_ref is None or price_ref <= 0) and sol_balance > 0 and usd_value:
+                            price_ref = usd_value / sol_balance
+                        reserve_sol = (target_usd / price_ref) if price_ref and price_ref > 0 else 0.0
+                        reserve_sol = max(reserve_sol, fee_buffer_sol)
+                        if sol_balance <= reserve_sol + 1e-6:
+                            LOGGER.warning(
+                                "Emergency liquidation complete — %.4f SOL remaining (target reserve %.4f SOL).",
+                                sol_balance,
+                                reserve_sol,
+                            )
+                            return
+                LOGGER.warning(
+                    "Emergency liquidation pending confirmation; balance still above reserve after %d checks.",
+                    settle_checks,
+                )
             else:
+                if error and self._is_compute_budget_error(error):
+                    LOGGER.warning("Emergency exit hit compute budget limits; retrying via shared-accounts route and smaller chunk.")
+                    reduced = max(int(lamports * 0.6), int(0.1 * LAMPORTS_PER_SOL))
+                    response, error = self._attempt_shared_accounts_swap(
+                        direction="emergency_exit_shared",
+                        input_mint=SOL_MINT,
+                        output_mint=USDC_MINT,
+                        amount=reduced,
+                        swap_mode="ExactIn",
+                    )
+                    if response:
+                        LOGGER.warning(
+                            "Emergency liquidation broadcasted via shared accounts %s; awaiting balance update.",
+                            response.get("signature"),
+                        )
+                        try:
+                            status = self.jupiter.await_signature_confirmation(response.get("signature", ""), timeout=20.0)
+                            if status:
+                                LOGGER.warning("Emergency liquidation shared tx status: %s", status)
+                        except Exception as exc:  # noqa: BLE001
+                            LOGGER.debug("Signature confirmation wait failed (shared): %s", exc)
+                        self._invalidate_wallet_cache()
+                        time.sleep(2.0)
+                        continue
                 if error and self._is_fatal_swap_error(error):
                     LOGGER.error("Emergency liquidation fatal error detected; aborting further on-chain attempts.")
                     break
@@ -3088,7 +3297,7 @@ class LiveTradingSession:
     def request_stop(self) -> None:
         self.stop_requested = True
 
-    def emergency_liquidate(self, reserve_usd: float = 1.0) -> None:
+    def emergency_liquidate(self, reserve_usd: float = 10.0) -> None:
         try:
             self.execution_manager.emergency_liquidate(
                 reserve_usd=reserve_usd,
@@ -5346,6 +5555,8 @@ class LiveTradingSession:
 
         summary_bundle = self.thresholds.summary()
         aggregate = summary_bundle["aggregate"]
+        spot_price = self.execution_manager.spot_price_usd(price_hint=last.close_price)
+        price_for_unreal = spot_price or last.close_price
         trade_lines = [
             f"[cyan]Profiles[/] {aggregate['profiles']} running",
             f"[cyan]Trades[/] total {aggregate['trades_total']} (closed {aggregate['trades_closed']} / open {aggregate['trades_open']})",
@@ -5366,9 +5577,14 @@ class LiveTradingSession:
             for trade in active_trades[:3]:
                 status_tag = "[green]ACTIVE[/]" if trade.entry_live_filled else "[yellow]PENDING[/]"
                 elapsed = (snapshots[-1].timestamp - trade.entry_time).total_seconds() / 60.0
-                unrealised = (last.close_price - trade.entry_price) / trade.entry_price * 100.0 if trade.entry_price else 0.0
+                unrealised = (
+                    (price_for_unreal - (trade.entry_fill_price or trade.entry_price)) / (trade.entry_fill_price or trade.entry_price) * 100.0
+                    if (trade.entry_fill_price or trade.entry_price) and price_for_unreal
+                    else 0.0
+                )
                 trade_size = trade.entry_size_sol or self.trade_size_sol
-                position_value = trade_size * last.close_price
+                ref_price = price_for_unreal or last.close_price or 0.0
+                position_value = trade_size * ref_price
                 if self.execution_manager.real_trading_enabled:
                     if trade.entry_fee_pct is not None:
                         fee_text = f"fee≈{trade.entry_fee_pct:+.3f}%"
@@ -5405,8 +5621,8 @@ class LiveTradingSession:
         meta_lines.append(
             f"[cyan]Next poll target[/] {eta:4.0f}s (candle {boundary:%H:%M} UTC +{int(self.post_close_buffer)}s)"
         )
-        meta_lines.append(self._format_trade_size_line(price_usd=last.close_price))
-        wallet_meta = self.execution_manager.wallet_status(price_usd=last.close_price)
+        meta_lines.append(self._format_trade_size_line(price_usd=spot_price or last.close_price))
+        wallet_meta = self.execution_manager.wallet_status(price_usd=spot_price or last.close_price)
         if wallet_meta:
             sol_balance = wallet_meta.get("sol_balance", 0.0)
             usdc_balance = wallet_meta.get("usdc_balance", 0.0)
@@ -5501,8 +5717,11 @@ class LiveTradingSession:
             f"[magenta]Range[/] buy {buy_min:.4f}–{buy_max:.4f} | sell {sell_min:.4f}–{sell_max:.4f}"
         )
         state_line = self._state_descriptor(self.last_snapshot)
+        spot_price = self.execution_manager.spot_price_usd(
+            price_hint=(self.last_snapshot.close_price if self.last_snapshot else None)
+        )
         trade_size_line = self._format_trade_size_line(
-            price_usd=(self.last_snapshot.close_price if self.last_snapshot else None)
+            price_usd=spot_price or (self.last_snapshot.close_price if self.last_snapshot else None)
         )
         meta_lines = [
             self.last_spacing_status,
@@ -5515,7 +5734,7 @@ class LiveTradingSession:
             trade_size_line,
         ]
         wallet_meta = self.execution_manager.wallet_status(
-            price_usd=(self.last_snapshot.close_price if self.last_snapshot else None)
+            price_usd=spot_price or (self.last_snapshot.close_price if self.last_snapshot else None)
         )
         if wallet_meta:
             sol_balance = wallet_meta.get("sol_balance", 0.0)
@@ -6167,7 +6386,7 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     except KeyboardInterrupt:
         LOGGER.warning("Keyboard interrupt received — requesting shutdown and liquidating SOL holdings.")
         session.request_stop()
-        session.emergency_liquidate(reserve_usd=1.0)
+        session.emergency_liquidate(reserve_usd=10.0)
         LOGGER.warning("Shutdown complete.")
     finally:
         session.emit_oneshot_feature_dump()
