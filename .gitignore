@@ -123,6 +123,34 @@ overfitting_diagnosis_report_*.json
 inference_results_*.csv
 token_analysis_*.csv
 
+# Additional large artifacts (>10MB)
+*.jsonl
+*.7z
+crypto_one_ft/crypto_db_backup/
+crypto_one_ft/features/sell_v*/sequences/
+crypto_one_ft/features/sell_v*/sell_snapshots.jsonl
+crypto_one_ft/features/sell_v89_scaled/
+crypto_one_ft/features/sell_v89_max_scaled/
+crypto_one_ft/features/sell_v89_uniform_scaled/
+crypto_one_ft/features/progressive_buy_500/X.npy
+crypto_one_ft/features/progressive_binary_500_test/X.npy
+crypto_one_ft/features/progressive_strict_500_test/X.npy
+crypto_one_ft/features/large_multi_token_model/best_large_model.pt
+crypto_one_ft/features/dataset_september/token_metrics.parquet
+features/sell_snapshots.parquet
+crypto_one_ft/raw-data/matched_trades.csv
+buy_sequences_10k_trades.jsonl
+buy_sequences_500_enhanced.jsonl
+progressive_buy_500.jsonl
+progressive_buy_500_strict.jsonl
+progressive_soft_500.jsonl
+corrected_gradient_buy_signals.jsonl
+corrected_gradient_buy_signals_limited.jsonl
+survival_buy_signals_converted.jsonl
+multi_token_survival_full.jsonl
+model_performance_log.jsonl
+mingw-w64.7z
+
 # Temporary and backup files
 *.bak
 *.tmp
