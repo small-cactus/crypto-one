@@ -1146,12 +1146,51 @@ class ThresholdManager:
 
 class JupiterClient:
     """
-    Thin wrapper around Jupiter's legacy swap API using versioned transactions.
+    Thin wrapper around Jupiter's swap API using versioned transactions.
+
+    Jupiter fully migrated from the legacy ``/v6`` endpoints to ``/swap/v1`` in
+    October 2025; this client now normalises any user‑provided base URL into a
+    set of safe ``/swap/v1`` hosts while still keeping ``/v6`` as a final
+    fallback for gasless/shared flows. The normalisation logic is kept inside a
+    static helper so it can be unit‑tested without hitting the network.
     """
 
     PRIORITY_CONFIG = {
         "priorityLevelWithMaxLamports": {"priorityLevel": "high", "maxLamports": 7_000_000},
     }
+
+    @staticmethod
+    def _derive_hosts(api_url: str) -> Tuple[List[str], List[str]]:
+        """
+        Return (v1_hosts, v6_hosts) lists after scrubbing any trailing path
+        fragments from the supplied URL. We try to be permissive: callers can
+        pass ``https://lite-api.jup.ag``, ``.../swap/v1``, or ``.../v6`` and we
+        will generate the canonical host lists automatically.
+        """
+
+        base = (api_url or "").strip().rstrip("/") or "https://lite-api.jup.ag"
+        # Strip common suffixes so we can append both /swap/v1 and /v6 cleanly.
+        for suffix in ("/swap/v1/quote", "/swap/v1/swap", "/swap/v1", "/v6/quote", "/v6/swap", "/v6", "/quote", "/swap"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)]
+                break
+
+        v1_hosts = [
+            f"{base}/swap/v1",
+            "https://lite-api.jup.ag/swap/v1",
+            "https://api.jup.ag/swap/v1",
+            "https://quote-api.jup.ag/swap/v1",
+        ]
+        v6_hosts = [
+            base,
+            "https://quote-api.jup.ag",
+            "https://api.jup.ag",
+            "https://lite-api.jup.ag",
+        ]
+        # Deduplicate while preserving order and trim trailing slashes
+        v1_hosts = list(dict.fromkeys([h.rstrip("/") for h in v1_hosts]))
+        v6_hosts = list(dict.fromkeys([h.rstrip("/") for h in v6_hosts]))
+        return v1_hosts, v6_hosts
 
     def __init__(self, api_url: str, rpc_url: str, private_key: str, slippage_bps: float) -> None:
         if (
@@ -1162,29 +1201,19 @@ class JupiterClient:
             or TxOpts is None
         ):
             raise RuntimeError("Solana runtime dependencies are unavailable; install 'solders' and 'solana'.")
+
         self.rpc_url = rpc_url
         self.slippage_bps = float(slippage_bps)
-        base = api_url.rstrip("/")
-        if base.endswith("/quote") or base.endswith("/swap"):
-            base = base.rsplit("/", 1)[0]
-        self.base_url = base
-        self.quote_url = f"{self.base_url}/quote"
-        self.swap_url = f"{self.base_url}/swap"
-        # Jupiter has migrated from v6 to /swap/v1. Build endpoint fallbacks explicitly.
-        self.quote_endpoints = [
-            self.quote_url,
-            "https://lite-api.jup.ag/swap/v1/quote",
-            "https://api.jup.ag/swap/v1/quote",
-        ]
-        self.swap_endpoints = [
-            self.swap_url,
-            "https://lite-api.jup.ag/swap/v1/swap",
-            "https://api.jup.ag/swap/v1/swap",
-        ]
-        # Deduplicate while preserving order
-        self.quote_endpoints = list(dict.fromkeys(self.quote_endpoints))
-        self.swap_endpoints = list(dict.fromkeys(self.swap_endpoints))
-        self.legacy_hosts = []
+
+        # Build endpoint sets up‑front so we never double-append path segments.
+        self.v1_hosts, self.v6_hosts = self._derive_hosts(api_url)
+        self.quote_endpoints = [f"{host}/quote" for host in self.v1_hosts]
+        self.swap_endpoints = [f"{host}/swap" for host in self.v1_hosts]
+        LOGGER.debug("Jupiter hosts v1=%s | v6=%s", self.v1_hosts, self.v6_hosts)
+
+        # Legacy helpers kept for compatibility with the existing method names.
+        self.legacy_hosts = self.v1_hosts
+
         self.http = requests.Session()
         key_input = private_key.strip()
         try:
@@ -1445,20 +1474,19 @@ class JupiterClient:
             "swapMode": swap_mode,
         }
         last_err: Optional[Exception] = None
-        for host in self.legacy_hosts:
-            url = host.rstrip("/") + "/quote"
+        for url in self.quote_endpoints:
             try:
                 response = self.http.get(url, params=params, timeout=15)
                 response.raise_for_status()
                 quote_json = response.json()
                 if not isinstance(quote_json, dict):
                     raise RuntimeError(f"Unexpected Jupiter quote payload: {quote_json}")
-                LOGGER.debug("Fetched Jupiter legacy quote via %s", host)
+                LOGGER.debug("Fetched Jupiter quote via %s", url)
                 return quote_json
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 continue
-        raise RuntimeError(f"Failed to fetch Jupiter quote from all legacy hosts: {last_err}")
+        raise RuntimeError(f"Failed to fetch Jupiter quote from all /swap/v1 endpoints: {last_err}")
 
     def _fetch_quote_v6(
         self,
@@ -1480,19 +1508,28 @@ class JupiterClient:
             params["slippageBps"] = str(int(self.slippage_bps))
         last_err: Optional[Exception] = None
         for host in self.v6_hosts:
-            url = host.rstrip("/") + "/v6/quote"
-            try:
-                response = self.http.get(url, params=params, timeout=15)
-                response.raise_for_status()
-                quote_json = response.json()
-                if not isinstance(quote_json, dict):
-                    raise RuntimeError(f"Unexpected Jupiter v6 quote payload: {quote_json}")
-                LOGGER.debug("Fetched Jupiter v6 quote via %s", host)
-                return quote_json
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-                continue
-        raise RuntimeError(f"Failed to fetch Jupiter v6 quote from all hosts: {last_err}")
+            host = host.rstrip("/")
+            # Try modern /swap/v1 first, then fall back to deprecated /v6 for backwards compatibility.
+            candidates = [f"{host}/swap/v1/quote"]
+            candidates.append(f"{host}/v6/quote")
+            if host.endswith("/swap/v1"):
+                candidates.insert(0, f"{host}/quote")
+            for url in dict.fromkeys(candidates):  # deduplicate while preserving order
+                try:
+                    response = self.http.get(url, params=params, timeout=15)
+                    response.raise_for_status()
+                    quote_json = response.json()
+                    if not isinstance(quote_json, dict):
+                        raise RuntimeError(f"Unexpected Jupiter v6/v1 quote payload: {quote_json}")
+                    LOGGER.debug("Fetched Jupiter v6/v1 quote via %s", url)
+                    return quote_json
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    continue
+        raise RuntimeError(
+            f"Failed to fetch Jupiter v6/v1 quote from all hosts: {last_err}. "
+            "Hint: set --jupiter-url to a base host like https://lite-api.jup.ag"
+        )
 
     def _build_swap(self, quote_json: Dict[str, Any], *, priority_lamports: Optional[int] = None) -> Dict[str, Any]:
         payload = {
@@ -1507,8 +1544,7 @@ class JupiterClient:
             ),
         }
         last_err: Optional[Exception] = None
-        for host in self.legacy_hosts:
-            url = host.rstrip("/") + "/swap"
+        for url in self.swap_endpoints:
             try:
                 response = self.http.post(url, json=payload, timeout=20)
                 response.raise_for_status()
@@ -1517,12 +1553,12 @@ class JupiterClient:
                     raise RuntimeError(f"Unexpected Jupiter swap payload: {swap_json}")
                 if not swap_json.get("swapTransaction"):
                     raise RuntimeError(f"Jupiter swap response missing transaction payload: {swap_json}")
-                LOGGER.debug("Built Jupiter swap via %s", host)
+                LOGGER.debug("Built Jupiter swap via %s", url)
                 return swap_json
             except Exception as exc:  # noqa: BLE001
                 last_err = exc
                 continue
-        raise RuntimeError(f"Failed to build Jupiter swap on all legacy hosts: {last_err}")
+        raise RuntimeError(f"Failed to build Jupiter swap on all /swap/v1 endpoints: {last_err}")
 
     def _build_swap_v6(
         self,
@@ -1544,21 +1580,28 @@ class JupiterClient:
             payload["priorityFeeEstimateRules"] = "jito"  # let Jupiter decide; ignored if unsupported
         last_err: Optional[Exception] = None
         for host in self.v6_hosts:
-            url = host.rstrip("/") + "/v6/swap"
-            try:
-                response = self.http.post(url, json=payload, timeout=25)
-                response.raise_for_status()
-                swap_json = response.json()
-                if not isinstance(swap_json, dict):
-                    raise RuntimeError(f"Unexpected Jupiter v6 swap payload: {swap_json}")
-                if not swap_json.get("swapTransaction"):
-                    raise RuntimeError(f"Jupiter v6 swap response missing transaction payload: {swap_json}")
-                LOGGER.debug("Built Jupiter v6 swap via %s", host)
-                return swap_json
-            except Exception as exc:  # noqa: BLE001
-                last_err = exc
-                continue
-        raise RuntimeError(f"Failed to build Jupiter v6 swap on all hosts: {last_err}")
+            host = host.rstrip("/")
+            candidates = [f"{host}/swap/v1/swap", f"{host}/v6/swap"]
+            if host.endswith("/swap/v1"):
+                candidates.insert(0, f"{host}/swap")
+            for url in dict.fromkeys(candidates):
+                try:
+                    response = self.http.post(url, json=payload, timeout=25)
+                    response.raise_for_status()
+                    swap_json = response.json()
+                    if not isinstance(swap_json, dict):
+                        raise RuntimeError(f"Unexpected Jupiter v6/v1 swap payload: {swap_json}")
+                    if not swap_json.get("swapTransaction"):
+                        raise RuntimeError(f"Jupiter swap response missing transaction payload: {swap_json}")
+                    LOGGER.debug("Built Jupiter v6/v1 swap via %s", url)
+                    return swap_json
+                except Exception as exc:  # noqa: BLE001
+                    last_err = exc
+                    continue
+        raise RuntimeError(
+            f"Failed to build Jupiter v6/v1 swap on all hosts: {last_err}. "
+            "Hint: use a base host (e.g., https://lite-api.jup.ag) without /swap/v1 suffix."
+        )
 
     def execute_swap_gasless(
         self,
@@ -1892,16 +1935,23 @@ class ExecutionManager:
         if price <= 0:
             LOGGER.warning("Cannot top-up SOL fee buffer: missing price reference.")
             return
-        need_sol = max(self.fee_buffer_sol - sol_balance, 0.0)
+        rent_floor_sol = 0.0
+        try:
+            rent_floor_sol = (self.jupiter.min_token_rent_lamports() / LAMPORTS_PER_SOL) if (self.real_trading_enabled and self.jupiter) else 0.0
+        except Exception:  # noqa: BLE001
+            rent_floor_sol = 0.0
+        target_buffer_sol = max(self.fee_buffer_sol, rent_floor_sol + self.min_tx_fee_sol + 0.001)
+        need_sol = max(target_buffer_sol - sol_balance, 0.0)
         if need_sol <= 0:
             return
         usdc_needed = need_sol * price * 1.05  # 5% headroom for price move + fees
         lamports_usdc = int(max(1, round(usdc_needed * USDC_DECIMALS)))
         LOGGER.warning(
-            "Auto top-up fee buffer: swapping %.2f USDC for ~%.5f SOL to reach fee buffer %.4f SOL.",
+            "Auto top-up fee buffer: swapping %.2f USDC for ~%.5f SOL to reach buffer %.4f SOL (rent floor %.4f).",
             lamports_usdc / USDC_DECIMALS,
             need_sol,
-            self.fee_buffer_sol,
+            target_buffer_sol,
+            rent_floor_sol,
         )
         try:
             self.ensure_token_account(SOL_MINT)
@@ -2832,7 +2882,7 @@ class LiveTradingSession:
         min_trades_arg = getattr(args, "adaptive_min_trades", ADAPTIVE_MIN_TRADES)
         self.adaptive_min_trades = max(int(min_trades_arg or ADAPTIVE_MIN_TRADES), 1)
         self.catchup_mode = bool(getattr(args, "catchup", False))
-        self.jupiter_url = getattr(args, "jupiter_url", "https://quote-api.jup.ag/v6")
+        self.jupiter_url = getattr(args, "jupiter_url", "https://lite-api.jup.ag")
         self.trade_size_sol = float(getattr(args, "trade_size_sol", 1.0))
         raw_profile_sizes = getattr(args, "profile_sizes_sol", None)
         self.profile_trade_sizes = self._parse_profile_sizes(raw_profile_sizes)
@@ -5936,8 +5986,8 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--jupiter-url",
         type=str,
-        default="https://lite-api.jup.ag/swap/v1",
-        help="Jupiter API endpoint base URL for live execution.",
+        default="https://lite-api.jup.ag",
+        help="Base Jupiter host (omit path; client appends /swap/v1 automatically).",
     )
     parser.add_argument(
         "--solana-rpc",
