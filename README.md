@@ -5,6 +5,7 @@
                 \___|_|_\ |_| |_||_|   |_| \___/      \___/|_|\_|___|
 ```
 # CRYPTO‑ONE — Active 15m SOL Stack
+Last updated: Nov 22 2025 12:53 AM
 
 Only `crypto_one_ft/features/models_september` is live; everything else is legacy. This stack is a paired BUY/SELL hierarchical transformer system trained on ~2.5 years of 15m SOL candles.
 
@@ -86,6 +87,14 @@ CLI highlights: `--precision {fp16,fp32,fp64}`, `--entry-target {trough_safe,aut
   This processes the newest 25% of the dataset to quickly confirm edge metrics and backs the “current SOTA trading system” claim without waiting for full-dataset sweeps.  
 - Capabilities: grid-search thresholds, adaptive summaries, feature zero-out sensitivity, overlay chart generation, optional image open.  
 - Outputs: JSON metrics + optional marker files for visualization.
+
+**Latest 25% eval (recorded)**  
+- Slice: 22,680 latest 15m SOL rows (22,479 sequences), CUDA, fees 0.10%/side (0.20% RT), zero slippage not modeled (live depth on SOL-USD typically better).  
+- Static grid best thresholds: buy 0.6100, sell 0.5483.  
+- Trades 1,267 | win rate 60.5% | mean ROI 0.411% (winsor 0.406%, trimmed 0.231%, median 0.145%) | profit factor 4.03 | stress PF 1.92 | max DD -10.34% | exposure 44.4% | ROI 95% CI 0.341–0.477% | compounded ROI 16,344%.  
+- Buy clf: precision 79.1%, recall 25.4%, F1 38.4%; Sell clf: precision 88.8%, recall 25.8%, F1 40.0%.  
+- Adaptive variant: 846 trades, mean ROI 0.328%, PF 3.85, max DD -9.77%, exposure 17.0% (drawdown-efficient).  
+- Files: `eval_25.log`, `eval_25.json`, markers `trade_markers.parquet`, overlays `trade_overlays/*.png`.
 </details>
 
 <details>
