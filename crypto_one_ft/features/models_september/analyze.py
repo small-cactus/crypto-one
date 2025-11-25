@@ -112,6 +112,10 @@ def load_price_data() -> pd.DataFrame:
                 "recent_low_age",
                 "linfit_close_60_raw",
                 "dir_vol_ratio_60_raw",
+                "support_price_raw",
+                "resistance_price_raw",
+                "support_dist_pct",
+                "resistance_dist_pct",
             ]
             if col in df.columns
         ]
@@ -656,6 +660,10 @@ class BarRecord:
     recent_low_price: float = math.nan
     recent_low_distance_pct: float = math.nan
     recent_low_age: float = math.nan
+    support_price: float = math.nan
+    resistance_price: float = math.nan
+    support_dist_pct: float = math.nan
+    resistance_dist_pct: float = math.nan
     linfit_close_60: float = math.nan
     dir_vol_ratio_60: float = math.nan
     markers: List[Tuple[int, str]] = field(default_factory=list)
@@ -715,7 +723,9 @@ class FeatureChart:
             self.overlay_key_map[key] = item["field"]
             self.legend_lines.append(f"{key}: toggle {item['label']}")
         self.legend_lines.append("LL markers: blue=buy low, orange=sell low")
+        self.legend_lines.append("Support/Res markers: teal=nearest support, magenta=nearest resistance")
         self.show_low_markers = True
+        self.show_sr_markers = True
 
     def _current_trade_index(self) -> Optional[int]:
         if not self.trade_indices:
@@ -768,7 +778,7 @@ class FeatureChart:
         self.help_font = pygame.font.Font(None, 18)
         clock = pygame.time.Clock()
         help_text = (
-            "Scroll: zoom  |  Drag: pan  |  Left/Right: pan or cycle trade  |  L: line/candles  |  S: single trade  |  O: all overlays  |  1-9: toggle overlays  |  Z: toggle lows  |  R: reset  |  Esc: quit"
+            "Scroll: zoom  |  Drag: pan  |  Left/Right: pan or cycle trade  |  L: line/candles  |  S: single trade  |  O: all overlays  |  1-9: toggle overlays  |  Z: toggle lows  |  X: toggle support/resistance  |  R: reset  |  Esc: quit"
         )
 
         running = True
@@ -810,6 +820,8 @@ class FeatureChart:
                         self.bars = min(220, max(40, len(self.records)))
                     elif ev.key == pygame.K_z:
                         self.show_low_markers = not self.show_low_markers
+                    elif ev.key == pygame.K_x:
+                        self.show_sr_markers = not self.show_sr_markers
                 elif ev.type == pygame.MOUSEBUTTONDOWN:
                     if ev.button == 1:
                         self.dragging = True
@@ -1074,6 +1086,13 @@ class FeatureChart:
                 if self.show_low_markers and math.isfinite(rec.recent_low_price):
                     low_ref_y = self._py_from_price(rec.recent_low_price, lo, hi)
                     self._draw_low_marker(surf, x, low_ref_y, (40, 120, 255), "LL")
+                if self.show_sr_markers:
+                    if math.isfinite(rec.support_price):
+                        supp_y = self._py_from_price(rec.support_price, lo, hi)
+                        self._draw_sr_marker(surf, x, supp_y, (10, 190, 190), "SUP")
+                    if math.isfinite(rec.resistance_price):
+                        res_y = self._py_from_price(rec.resistance_price, lo, hi)
+                        self._draw_sr_marker(surf, x, res_y, (220, 120, 220), "RES")
             if sell_markers:
                 pts = [
                     (int(x), int(high_y) - 22),
@@ -1085,6 +1104,13 @@ class FeatureChart:
                 if self.show_low_markers and math.isfinite(rec.recent_low_price):
                     low_ref_y = self._py_from_price(rec.recent_low_price, lo, hi)
                     self._draw_low_marker(surf, x, low_ref_y, (240, 140, 60), "LL")
+                if self.show_sr_markers:
+                    if math.isfinite(rec.support_price):
+                        supp_y = self._py_from_price(rec.support_price, lo, hi)
+                        self._draw_sr_marker(surf, x, supp_y, (10, 190, 190), "SUP")
+                    if math.isfinite(rec.resistance_price):
+                        res_y = self._py_from_price(rec.resistance_price, lo, hi)
+                        self._draw_sr_marker(surf, x, res_y, (220, 120, 220), "RES")
 
     def draw_volume_panel(self, surf, i0, i1):
         import pygame
@@ -1153,6 +1179,8 @@ class FeatureChart:
             f"Hist {self._fmt(rec.macd_hist)}  OBV {self._fmt(rec.obv)}",
             f"Breakout up {rec.breakout_up}  Breakout down {rec.breakout_dn}",
             f"SFP up {rec.sfp_up}  SFP down {rec.sfp_dn}",
+            f"Support {self._fmt(rec.support_price)} ({self._fmt(rec.support_dist_pct)}%)  "
+            f"Resistance {self._fmt(rec.resistance_price)} ({self._fmt(rec.resistance_dist_pct)}%)",
         ])
         box_x = self.left + 280
         box_y = self.volume_bottom + 20
@@ -1169,6 +1197,17 @@ class FeatureChart:
         pygame.draw.circle(surf, color, (x, y), 3)
         text = self.small.render(label, True, color)
         surf.blit(text, (x + 10, y - 12))
+
+    def _draw_sr_marker(self, surf, x, y, color, label):
+        import pygame
+
+        x = int(x)
+        y = int(y)
+        width = 30
+        pygame.draw.line(surf, color, (x - width, y), (x + width, y), 2)
+        pygame.draw.circle(surf, color, (x, y), 5, 1)
+        text = self.small.render(label, True, color)
+        surf.blit(text, (x + 8, y - 10))
 
     def draw_legend_box(self, surf):
         if not self.legend_lines:
@@ -1444,6 +1483,10 @@ def launch_pygame_viewer(price_df, feature_df, legend_lines, marker_df=None):
             recent_low_price=to_float(base.get("recent_low_price_raw")),
             recent_low_distance_pct=to_float(base.get("recent_low_distance_pct")),
             recent_low_age=to_float(base.get("recent_low_age")),
+            support_price=to_float(base.get("support_price_raw")),
+            resistance_price=to_float(base.get("resistance_price_raw")),
+            support_dist_pct=to_float(base.get("support_dist_pct")),
+            resistance_dist_pct=to_float(base.get("resistance_dist_pct")),
             linfit_close_60=to_float(base.get("linfit_close_60_raw", base.get("linfit_close_60"))),
             dir_vol_ratio_60=to_float(base.get("dir_vol_ratio_60_raw", base.get("dir_vol_ratio_60"))),
             markers=marker_list,

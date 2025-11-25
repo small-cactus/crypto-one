@@ -957,6 +957,82 @@ def fetch_coinbase_candles(
     return df
 
 
+def _bitfinex_symbol(product: str) -> str:
+    base = product.replace("-", "").upper()
+    return f"t{base}"
+
+
+def fetch_bitfinex_candles(
+    limit: int = 5000,
+    product: str = "SOL-USD",
+    granularity: int = 900,
+    timeout: int = 10,
+    extra: int = 800,
+) -> pd.DataFrame:
+    if granularity != 900:
+        raise ValueError("Bitfinex helper currently supports only 15m (900s) granularity.")
+    if limit > 10000:
+        raise ValueError("Bitfinex limit capped at 10,000.")
+    symbol = _bitfinex_symbol(product)
+    url = f"https://api-pub.bitfinex.com/v2/candles/trade:15m:{symbol}/hist"
+    # request a buffer to survive occasional missing bars; will trim later
+    req_limit = min(10000, limit + extra)
+    params = {"limit": req_limit, "sort": 1}
+    try:
+        resp = requests.get(url, params=params, timeout=timeout)
+    except requests.RequestException as exc:  # noqa: B904
+        raise RuntimeError(f"Failed to reach Bitfinex candles endpoint: {exc}") from exc
+    if resp.status_code != 200:
+        raise RuntimeError(f"Bitfinex API returned {resp.status_code}: {resp.text}")
+    payload = resp.json()
+    if not isinstance(payload, list):
+        raise RuntimeError(f"Unexpected Bitfinex payload: {payload}")
+    if not payload:
+        raise RuntimeError("Bitfinex response contained no candles.")
+
+    rows = []
+    for raw in payload:
+        if len(raw) < 6:
+            continue
+        mts, open_, close, high, low, volume = raw[:6]
+        ts = datetime.fromtimestamp(mts / 1000, tz=timezone.utc)
+        rows.append(
+            {
+                "open_time": ts,
+                "open": float(open_),
+                "high": float(high),
+                "low": float(low),
+                "close": float(close),
+                "volume": float(volume),
+                "quote_asset_volume": float(volume) * float(close),
+                "number_of_trades": 0.0,
+                "taker_buy_base_asset_volume": 0.0,
+                "taker_buy_quote_asset_volume": 0.0,
+                "symbol": product,
+            }
+        )
+    if not rows:
+        raise RuntimeError("Bitfinex payload contained no usable rows.")
+    df = pd.DataFrame(rows)
+    df.sort_values("open_time", inplace=True)
+    df.reset_index(drop=True, inplace=True)
+
+    epochs = df["open_time"].astype("int64") // 10**9
+    diffs = epochs.diff().fillna(granularity).to_numpy()
+
+    # Take the freshest `limit` rows; ensure last 60 are contiguous 15m
+    if len(df) < limit:
+        raise RuntimeError(f"Bitfinex returned only {len(df)} candles (need {limit}).")
+    kept = df.tail(limit).reset_index(drop=True)
+    epochs_kept = kept["open_time"].astype("int64") // 10**9
+    tail_diffs = np.diff(epochs_kept.to_numpy())
+    if len(tail_diffs) >= 60:
+        tail_context = tail_diffs[-60:]
+        if not np.all(tail_context == granularity):
+            raise RuntimeError("Gaps detected within final 60-context window; aborting.")
+    return kept
+
+
 def _timestamp_to_base_row_id(ts: pd.Timestamp, granularity: int) -> int:
     if not isinstance(ts, pd.Timestamp):
         ts = pd.to_datetime(ts, utc=True)
@@ -972,6 +1048,7 @@ def _build_inference_bundle(
     candles: pd.DataFrame,
     granularity: int,
     mode: str,
+    eval_window: Optional[int] = None,
 ) -> Bundle:
     hist = module.NEW_HISTORY_CANDLES
     if len(candles) < hist:
@@ -986,7 +1063,11 @@ def _build_inference_bundle(
 
     timestamps = pd.to_datetime(candles["timestamp"], utc=True)
 
-    for idx in range(hist - 1, len(candles)):
+    support_window = getattr(module, "STRUCT_SUPPORT_WINDOW", hist)
+    start_idx = max(hist - 1, support_window - 1)
+    if eval_window is not None and eval_window > 0:
+        start_idx = max(start_idx, len(candles) - eval_window)
+    for idx in range(start_idx, len(candles)):
         window = candles.iloc[idx - hist + 1 : idx + 1]
         features = window[numeric_cols].to_numpy(np.float32)
         entry_indicator = np.zeros((hist, 1), dtype=np.float32)
@@ -1056,10 +1137,37 @@ def build_unseen_inference_bundles(
     product: str = "SOL-USD",
     granularity: int = 900,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
+    support_window = 5000
+    history_needed = support_window + limit
     print(header("Unseen Inference Mode"))
-    print(f"  • Fetching {limit} candles from Coinbase ({product}, {granularity}s granularity)…")
-    raw = fetch_coinbase_candles(limit=limit, product=product, granularity=granularity)
-    print(f"  • Retrieved {len(raw)} raw candles spanning {(len(raw) * granularity) / 3600:.2f} hours.")
+    fetch_total = history_needed + 1  # allow trimming the most recent bar
+    print(f"  • Fetching {fetch_total} candles from Bitfinex ({product}, {granularity}s granularity) for structural context…")
+    bfx_raw = fetch_bitfinex_candles(limit=fetch_total, product=product, granularity=granularity)
+    if len(bfx_raw) < fetch_total:
+        raise RuntimeError(f"Bitfinex returned only {len(bfx_raw)} candles; need {fetch_total} (5k context + {limit} eval + buffer).")
+    print(f"  • Fetching {limit} latest candles from Coinbase for evaluation ({product}, {granularity}s)…")
+    cb_raw = fetch_coinbase_candles(limit=limit, product=product, granularity=granularity)
+    if len(cb_raw) < limit:
+        raise RuntimeError(f"Coinbase returned only {len(cb_raw)} candles; need {limit} for evaluation.")
+
+    # Merge: Bitfinex backbone, overwrite tail timestamps with Coinbase
+    bfx_raw = bfx_raw.copy()
+    bfx_raw["open_time"] = pd.to_datetime(bfx_raw["open_time"], utc=True)
+    cb_raw = cb_raw.copy()
+    cb_raw["open_time"] = pd.to_datetime(cb_raw["open_time"], utc=True)
+    combined = bfx_raw.set_index("open_time")
+    combined.update(cb_raw.set_index("open_time"))
+    combined = combined.reset_index().sort_values("open_time").reset_index(drop=True)
+    if len(combined) > history_needed:
+        combined = combined.tail(history_needed).reset_index(drop=True)
+
+    epochs = combined["open_time"].astype("int64") // 10**9
+    tail_diffs = np.diff(epochs.to_numpy())
+    if len(tail_diffs) >= 60 and not np.all(tail_diffs[-60:] == granularity):
+        raise RuntimeError("Gaps detected within final 60-context window after merge; aborting.")
+
+    raw = combined
+    print(f"  • Merged history: {len(raw)} candles (Bitfinex backbone + Coinbase tail). Spans {(len(raw) * granularity) / 3600:.2f} hours.")
 
     import feature_builder_15m_buy as fb_buy  # noqa: WPF001
     import feature_builder_15m_sell as fb_sell  # noqa: WPF001
@@ -1076,18 +1184,26 @@ def build_unseen_inference_bundles(
     )
     sell_candles = fb_sell.normalize_new_kline_features(sell_candles)
 
-    if len(buy_candles) > 1:
-        buy_candles = buy_candles.iloc[:-1].reset_index(drop=True)
-        sell_candles = sell_candles.iloc[:-1].reset_index(drop=True)
+    if len(buy_candles) > history_needed:
+        buy_candles = buy_candles.tail(history_needed)
+    if len(sell_candles) > history_needed:
+        sell_candles = sell_candles.tail(history_needed)
+    if len(buy_candles) < history_needed or len(sell_candles) < history_needed:
+        raise RuntimeError(
+            f"Need {history_needed} candles after trimming latest bar for unseen inference; have {len(buy_candles)}."
+        )
+    buy_candles = buy_candles.reset_index(drop=True)
+    sell_candles = sell_candles.reset_index(drop=True)
 
-    buy_bundle = _build_inference_bundle(fb_buy, buy_candles, granularity, "buy")
-    sell_bundle = _build_inference_bundle(fb_sell, sell_candles, granularity, "sell")
+    eval_window = fb_buy.NEW_HISTORY_CANDLES
+    buy_bundle = _build_inference_bundle(fb_buy, buy_candles, granularity, "buy", eval_window=eval_window)
+    sell_bundle = _build_inference_bundle(fb_sell, sell_candles, granularity, "sell", eval_window=eval_window)
 
     print(
         f"  • Generated inference sequences: buy {buy_bundle.X.shape[0]} | "
         f"sell {sell_bundle.X.shape[0]}"
     )
-    return buy_bundle, sell_bundle, buy_candles
+    return buy_bundle, sell_bundle, buy_candles.tail(eval_window).reset_index(drop=True)
 
 
 # Backwards-compatible alias for older callers (e.g., trading.py import path)
@@ -5067,18 +5183,18 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--unseen",
         action="store_true",
-        help="Fetch the latest Coinbase SOL-USD candles (350x15m) and evaluate them as unseen data.",
+        help="Fetch the latest ~350 SOL-USD 15m candles (Coinbase) for evaluation, using 5,000 Bitfinex candles for structural features.",
     )
     parser.add_argument(
         "--unseen-inference",
         action="store_true",
-        help="Fetch the latest Coinbase candles and run inference without requiring future candles.",
+        help="Fetch the latest ~350 Coinbase candles for inference, using 5,000 Bitfinex candles for structural features.",
     )
     parser.add_argument(
         "--unseen-limit",
         type=int,
         default=350,
-        help="Number of candles to fetch for unseen modes (default: 350).",
+        help="Number of candles to fetch for unseen eval window (default: 350). Requires 5,000 extra candles for context.",
     )
     parser.add_argument(
         "--unseen-product",

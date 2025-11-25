@@ -15,7 +15,7 @@ import math
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -73,6 +73,8 @@ NEW_KLINE_NUMERIC_COLUMNS = (
     + [
         "recent_low_distance_pct",
         "recent_low_age",
+        "support_dist_pct",
+        "resistance_dist_pct",
         "linfit_close_60",
         "dir_vol_ratio_60",
     ]
@@ -86,6 +88,7 @@ ATTN_BASE_WEIGHT = 0.2
 ATTN_RECENT_WEIGHT = 1.0
 ROI_FLOOR_ABS_PRICE = 1e-4
 STRUCT_LOW_LOOKBACK = 96
+STRUCT_SUPPORT_WINDOW = 5000
 LINFIT_WINDOW = 60
 
 # Exit heuristics
@@ -242,6 +245,144 @@ def add_recent_low_features(candles: pd.DataFrame, lookback: int = STRUCT_LOW_LO
     candles["recent_low_price_raw"] = struct_price
 
 
+def _compress_extrema(
+    values: np.ndarray,
+    spacing: int,
+    merge_pct: float,
+    is_low: bool,
+) -> Tuple[List[int], List[float]]:
+    idxs: List[int] = []
+    vals: List[float] = []
+    comp: Callable[[float, float], bool] = (lambda a, b: a < b) if is_low else (lambda a, b: a > b)
+
+    for i, v in enumerate(values):
+        if not np.isfinite(v):
+            continue
+        if not idxs:
+            idxs.append(i)
+            vals.append(float(v))
+            continue
+        if i - idxs[-1] < spacing:
+            if comp(float(v), vals[-1]):
+                idxs[-1] = i
+                vals[-1] = float(v)
+        else:
+            idxs.append(i)
+            vals.append(float(v))
+
+    merged_idx: List[int] = []
+    merged_val: List[float] = []
+    for i, v in zip(idxs, vals):
+        if not merged_idx:
+            merged_idx.append(i)
+            merged_val.append(v)
+            continue
+        prev_v = merged_val[-1]
+        if abs(v - prev_v) <= merge_pct * prev_v:
+            if comp(v, prev_v):
+                merged_idx[-1] = i
+                merged_val[-1] = v
+        else:
+            merged_idx.append(i)
+            merged_val.append(v)
+    return merged_idx, merged_val
+
+
+def _nearest_level_distance(
+    close_price: float,
+    start_idx: int,
+    end_idx: int,
+    extrema_idx: List[int],
+    extrema_val: List[float],
+    price_tolerance: float,
+    is_low: bool,
+) -> Tuple[float, float]:
+    if close_price <= 0 or not extrema_idx:
+        return 0.0, 0.0
+    import bisect
+
+    lo = bisect.bisect_left(extrema_idx, start_idx)
+    hi = bisect.bisect_right(extrema_idx, end_idx)
+    if lo >= hi:
+        return 0.0, 0.0
+
+    lower_bound = close_price * (1 - price_tolerance)
+    upper_bound = close_price * (1 + price_tolerance)
+
+    best_dist = float("inf")
+    best_price = 0.0
+    for idx, price in zip(extrema_idx[lo:hi], extrema_val[lo:hi]):
+        if not np.isfinite(price):
+            continue
+        if price < lower_bound or price > upper_bound:
+            continue
+        dist = abs(price - close_price) / close_price
+        if dist < best_dist:
+            best_dist = dist
+            best_price = price
+
+    if best_price == 0.0:
+        return 0.0, 0.0
+    signed_dist_pct = (best_price - close_price) / close_price * 100.0
+    return float(np.clip(signed_dist_pct, -50.0, 300.0)), float(best_price)
+
+
+def add_support_resistance_features(
+    candles: pd.DataFrame,
+    *,
+    lookback: int = STRUCT_SUPPORT_WINDOW,
+    spacing: int = 30,
+    merge_pct: float = 0.01,
+    price_tolerance: float = 0.15,
+) -> None:
+    """Compute nearest support/resistance distances using the preceding lookback window."""
+    n = len(candles)
+    if n == 0:
+        candles["support_dist_pct"] = np.zeros(0, dtype=np.float32)
+        candles["resistance_dist_pct"] = np.zeros(0, dtype=np.float32)
+        candles["support_price_raw"] = np.zeros(0, dtype=np.float32)
+        candles["resistance_price_raw"] = np.zeros(0, dtype=np.float32)
+        return
+
+    lows = candles.get("low_raw")
+    highs = candles.get("high_raw")
+    closes = candles.get("close_raw")
+    if lows is None or highs is None or closes is None:
+        raise KeyError("low_raw, high_raw, close_raw required for support/resistance features")
+
+    low_vals = lows.to_numpy(dtype=np.float32)
+    high_vals = highs.to_numpy(dtype=np.float32)
+    close_vals = closes.to_numpy(dtype=np.float32)
+
+    low_idx, low_ext = _compress_extrema(low_vals, spacing=spacing, merge_pct=merge_pct, is_low=True)
+    high_idx, high_ext = _compress_extrema(high_vals, spacing=spacing, merge_pct=merge_pct, is_low=False)
+
+    support_dist = np.zeros(n, dtype=np.float32)
+    resistance_dist = np.zeros(n, dtype=np.float32)
+    support_price = np.zeros(n, dtype=np.float32)
+    resistance_price = np.zeros(n, dtype=np.float32)
+
+    for i in range(n):
+        start = max(0, i - lookback + 1)
+        end = i
+        close_price = float(close_vals[i])
+        supp_d, supp_p = _nearest_level_distance(
+            close_price, start, end, low_idx, low_ext, price_tolerance, is_low=True
+        )
+        res_d, res_p = _nearest_level_distance(
+            close_price, start, end, high_idx, high_ext, price_tolerance, is_low=False
+        )
+        support_dist[i] = supp_d
+        resistance_dist[i] = res_d
+        support_price[i] = supp_p
+        resistance_price[i] = res_p
+
+    candles["support_dist_pct"] = support_dist
+    candles["resistance_dist_pct"] = resistance_dist
+    candles["support_price_raw"] = support_price
+    candles["resistance_price_raw"] = resistance_price
+
+
 def add_trend_and_volatility_features(candles: pd.DataFrame, window: int = LINFIT_WINDOW) -> None:
     n = len(candles)
     if n == 0:
@@ -323,8 +464,16 @@ def prepare_new_kline_dataframe(
         log(f"⚠️  Failed to backfill raw Coinbase prices: {exc}")
 
     add_recent_low_features(d)
+    add_support_resistance_features(d)
     add_trend_and_volatility_features(d)
-    for extra in ("recent_low_distance_pct", "recent_low_age", "linfit_close_60", "dir_vol_ratio_60"):
+    for extra in (
+        "recent_low_distance_pct",
+        "recent_low_age",
+        "support_dist_pct",
+        "resistance_dist_pct",
+        "linfit_close_60",
+        "dir_vol_ratio_60",
+    ):
         if extra in d.columns:
             d[f"{extra}_raw"] = d[extra].to_numpy(copy=True)
     d = _attach_predictive_features(
@@ -576,6 +725,9 @@ def extract_sequences_from_new_kline(
     for seq_start in range(total_sequences):
         seq_end = seq_start + hist
         future_end = seq_end + horizon
+
+        if seq_end < STRUCT_SUPPORT_WINDOW:
+            continue
 
         seq_features = base_features[seq_start:seq_end]
         seq_prices = close_raw[seq_start:seq_end]

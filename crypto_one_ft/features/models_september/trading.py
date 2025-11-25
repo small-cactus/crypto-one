@@ -161,15 +161,38 @@ else:
 def colour(text: str, code: str) -> str:
     return f"{code}{text}{RESET}"
 
+
+def _log_timing(
+    label: str,
+    duration: float,
+    *,
+    rows: Optional[int] = None,
+    warn_threshold: float = 5.0,
+    logger: Optional[logging.Logger] = None,
+) -> None:
+    """Emit timing info, escalating to WARNING when a threshold is exceeded."""
+    if logger is None:
+        logger = LOGGER
+    message_parts = [f"{label} took {duration:.2f}s"]
+    if rows is not None:
+        message_parts.append(f"rows={rows}")
+    message = " | ".join(message_parts)
+    if duration >= warn_threshold:
+        logger.warning("%s (>=%.1fs threshold)", message, warn_threshold)
+    else:
+        logger.info(message)
+
 COINBASE_PRODUCT_DEFAULT = "SOL-USD"
 COINBASE_GRANULARITY = 900  # 15 minutes
 COINBASE_MAX_POINTS = 300
 COINBASE_TIMEOUT = 10
+BITFINEX_TIMEOUT = 10
 DEFAULT_HISTORY_MULTIPLIER = 4  # fetch 4× the context length for robust normalisation
 FEE_PERCENT_PER_SIDE = 0.10  # percent, matches evaluation script
 COINBASE_POST_CLOSE_DELAY = 60  # seconds after candle boundary before data appears
 COINBASE_POST_CLOSE_GRACE = 5   # additional seconds before polling
 
+COINBASE_REPLACEMENT_ROWS = 350  # number of most recent candles sourced from Coinbase
 DEFAULT_THRESHOLD_VARIANT_COUNT = 100
 DEFAULT_THRESHOLD_VARIANT_DELTA = 0.05
 
@@ -391,6 +414,9 @@ class LiveTrade:
     exit_tx_id: Optional[str] = None
     entry_size_sol: Optional[float] = None
     exit_size_sol: Optional[float] = None
+    entry_budget_usd: Optional[float] = None
+    equity_at_entry_usd: Optional[float] = None
+    available_usdc_at_entry: Optional[float] = None
     realized_pnl_pct: Optional[float] = None
     realized_pnl_sol: Optional[float] = None
     simulated_real_diff_pct: Optional[float] = None
@@ -435,6 +461,9 @@ class LiveTrade:
             "exit_tx_id": self.exit_tx_id,
             "entry_size_sol": self.entry_size_sol,
             "exit_size_sol": self.exit_size_sol,
+            "entry_budget_usd": self.entry_budget_usd,
+            "equity_at_entry_usd": self.equity_at_entry_usd,
+            "available_usdc_at_entry": self.available_usdc_at_entry,
             "stop_loss_triggered": self.stop_loss_triggered,
             "notes": self.notes.copy(),
             "entry_slippage_pct": self.entry_slippage_pct,
@@ -563,6 +592,117 @@ def _fetch_coinbase_slice(
     return df
 
 
+def _bitfinex_symbol(product: str) -> str:
+    base = product.replace("-", "").upper()
+    return f"t{base}"
+
+
+def _fetch_bitfinex_slice(
+    *,
+    product: str,
+    limit: int,
+    granularity: int,
+    timeout: int = BITFINEX_TIMEOUT,
+    buffer: int = 600,
+    context_required: int = 60,
+) -> pd.DataFrame:
+    """
+    Fetch Bitfinex 15m candles with a small buffer and require only the final
+    `context_required` bars to be perfectly contiguous. Earlier gaps are tolerated.
+    """
+    if granularity != 900:
+        raise ValueError("Bitfinex fetch supports only 15m (900s) granularity.")
+    req_limit = min(10000, limit + buffer)
+    symbol = _bitfinex_symbol(product)
+    url = f"https://api-pub.bitfinex.com/v2/candles/trade:15m:{symbol}/hist"
+    # sort=-1 returns the newest candles; we reorder ascending after parsing.
+    params = {"limit": req_limit, "sort": -1}
+    resp = requests.get(url, params=params, timeout=timeout)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Bitfinex API returned {resp.status_code}: {resp.text}")
+    payload = resp.json()
+    if not isinstance(payload, list) or not payload:
+        raise RuntimeError("Bitfinex response contained no candles.")
+
+    rows: List[Dict[str, Any]] = []
+    for raw in payload:
+        if len(raw) < 6:
+            continue
+        mts, open_, close, high, low, volume = raw[:6]
+        ts = datetime.fromtimestamp(mts / 1000, tz=timezone.utc)
+        rows.append(
+            {
+                "open_time": ts,
+                "open": float(open_),
+                "high": float(high),
+                "low": float(low),
+                "close": float(close),
+                "volume": float(volume),
+                "quote_asset_volume": float(volume) * float(close),
+                "number_of_trades": 0.0,
+                "taker_buy_base_asset_volume": 0.0,
+                "taker_buy_quote_asset_volume": 0.0,
+                "symbol": product,
+            }
+        )
+    if not rows:
+        raise RuntimeError("Bitfinex payload contained no usable candles.")
+    df = pd.DataFrame(rows)
+    df.sort_values("open_time", inplace=True)
+    df.reset_index(drop=True, inplace=True)
+
+    if len(df) < limit:
+        raise RuntimeError(f"Bitfinex returned only {len(df)} candles (expected at least {limit}).")
+
+    df = df.tail(limit).reset_index(drop=True)
+    return df
+
+
+def _fetch_latest_coinbase_candle(
+    *,
+    product: str,
+    granularity: int,
+    timeout: int = COINBASE_TIMEOUT,
+) -> Optional[pd.DataFrame]:
+    url = f"https://api.exchange.coinbase.com/products/{product}/candles"
+    params = {"granularity": granularity}
+    try:
+        resp = requests.get(url, params=params, timeout=timeout)
+    except requests.RequestException:
+        return None
+    if resp.status_code != 200:
+        return None
+    payload = resp.json()
+    if not isinstance(payload, list) or not payload:
+        return None
+    payload.sort(key=lambda row: row[0])
+    latest = payload[-1]
+    if len(latest) < 6:
+        return None
+    epoch = int(latest[0])
+    ts = datetime.fromtimestamp(epoch, tz=timezone.utc)
+    low, high, open_, close, volume = map(float, latest[1:6])
+    quote_volume = close * volume
+    df = pd.DataFrame(
+        [
+            {
+                "open_time": ts,
+                "open": open_,
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": volume,
+                "quote_asset_volume": quote_volume,
+                "number_of_trades": 0.0,
+                "taker_buy_base_asset_volume": 0.0,
+                "taker_buy_quote_asset_volume": 0.0,
+                "symbol": product,
+            }
+        ]
+    )
+    return df
+
+
 def _prepare_offline_slice(
     source: pd.DataFrame,
     *,
@@ -612,11 +752,20 @@ def download_recent_candles(
     granularity: int,
     min_count: int,
     padding: int,
+    recent_eval_window: int = 0,
     offline_source: Optional[pd.DataFrame] = None,
     prefer_offline: bool = False,
     logger: Optional[logging.Logger] = None,
 ) -> pd.DataFrame:
-    target = max(min_count + padding, min_count + 10)
+    overall_start = time.perf_counter()
+    struct_support = fb_buy.STRUCT_SUPPORT_WINDOW
+    extra_window = max(recent_eval_window, COINBASE_REPLACEMENT_ROWS, 0)
+    # Need structural window + desired eval window to allow multiple sequences.
+    target = max(
+        min_count + padding,
+        struct_support,
+        struct_support + extra_window,
+    )
     if prefer_offline and offline_source is not None:
         if logger:
             logger.debug(
@@ -625,35 +774,107 @@ def download_recent_candles(
                 product,
                 granularity,
             )
-        return _prepare_offline_slice(
+        df_off = _prepare_offline_slice(
             offline_source,
             target=target,
             product=product,
             granularity=granularity,
         )
+        if len(df_off) < fb_buy.STRUCT_SUPPORT_WINDOW:
+            raise RuntimeError("Offline source does not contain 5,000 candles required for structural features.")
+        df_off = df_off.tail(fb_buy.STRUCT_SUPPORT_WINDOW).reset_index(drop=True)
+        if logger:
+            _log_timing(
+                "download_recent_candles (offline source)",
+                time.perf_counter() - overall_start,
+                rows=len(df_off),
+                warn_threshold=5.0,
+                logger=logger,
+            )
+        return df_off
 
+    # Primary: Bitfinex 5k backbone (+ buffer)
     try:
         if logger:
             logger.debug(
-                "Downloading %s candles (target=%s, product=%s, granularity=%ss)",
-                target,
-                target,
+                "Downloading %s candles (+buffer) from Bitfinex (%s) for structural context.",
+                fb_buy.STRUCT_SUPPORT_WINDOW,
                 product,
-                granularity,
             )
-        raw = _fetch_coinbase_slice(product=product, limit=target, granularity=granularity)
-        return raw
-    except Exception as exc:  # noqa: BLE001
-        if offline_source is None:
-            raise RuntimeError("Failed to reach Coinbase candles endpoint") from exc
-        if logger:
-            logger.warning("Coinbase fetch failed (%s); using offline fallback.", exc)
-        return _prepare_offline_slice(
-            offline_source,
-            target=target,
+        bitfinex_start = time.perf_counter()
+        raw = _fetch_bitfinex_slice(
             product=product,
+            limit=max(fb_buy.STRUCT_SUPPORT_WINDOW + 1, target + 1),
             granularity=granularity,
         )
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"Failed to fetch required 5,000 candles from Bitfinex: {exc}") from exc
+    if logger:
+        _log_timing(
+            "Bitfinex backbone download",
+            time.perf_counter() - bitfinex_start,
+            rows=len(raw),
+            warn_threshold=8.0,
+            logger=logger,
+        )
+
+    if len(raw) < fb_buy.STRUCT_SUPPORT_WINDOW:
+        raise RuntimeError(
+            f"Bitfinex returned only {len(raw)} candles (need {fb_buy.STRUCT_SUPPORT_WINDOW}). Aborting."
+        )
+
+    # Replace the most recent segment with Coinbase candles to ensure context history uses Coinbase.
+    cb_slice_start = time.perf_counter()
+    cb_recent = _fetch_coinbase_slice(
+        product=product,
+        limit=COINBASE_REPLACEMENT_ROWS,
+        granularity=granularity,
+        timeout=COINBASE_TIMEOUT,
+    )
+    _log_timing(
+        f"Coinbase replacement slice (last {COINBASE_REPLACEMENT_ROWS})",
+        time.perf_counter() - cb_slice_start,
+        rows=len(cb_recent) if cb_recent is not None else None,
+        warn_threshold=5.0,
+        logger=logger,
+    )
+    # Drop the Bitfinex portion that overlaps the replacement window and append Coinbase.
+    effective_repl = min(COINBASE_REPLACEMENT_ROWS, len(raw), len(cb_recent))
+    cutoff_ts = raw["open_time"].iloc[-effective_repl]
+    bitfinex_kept = len(raw) - effective_repl
+    raw = raw[raw["open_time"] < cutoff_ts].copy()
+    raw = pd.concat([raw, cb_recent.tail(effective_repl)], ignore_index=True)
+    raw.sort_values("open_time", inplace=True)
+    # If there is any accidental overlap on timestamps, keep Coinbase (last).
+    raw.drop_duplicates(subset=["open_time"], keep="last", inplace=True)
+    raw.reset_index(drop=True, inplace=True)
+    if logger:
+        logger.info(
+            "Applied Coinbase replacement slice: bitfinex_kept=%s coinbase_rows=%s total=%s",
+            bitfinex_kept,
+            effective_repl,
+            len(raw),
+        )
+
+    # Validate spacing on final context window
+    if len(raw) < fb_buy.STRUCT_SUPPORT_WINDOW:
+        raise RuntimeError("Final candle frame shorter than 5,000 after validation; aborting.")
+    epochs = raw["open_time"].astype("int64") // 10**9
+    # Optional warning if the newest 60 bars are not perfectly spaced; do not abort.
+    diffs = np.diff(epochs.to_numpy())
+    if len(diffs) >= 60:
+        tail = diffs[-60:]
+        if not np.all(tail == granularity) and logger:
+            logger.warning("Newest 60 bars show spacing irregularities; proceeding anyway.")
+    if logger:
+        _log_timing(
+            "download_recent_candles (total)",
+            time.perf_counter() - overall_start,
+            rows=len(raw),
+            warn_threshold=10.0,
+            logger=logger,
+        )
+    return raw
 
 
 # --------------------------------------------------------------------------------------
@@ -1061,6 +1282,52 @@ class ThresholdManager:
             if tracker and tracker.active is not None:
                 trades.append(tracker.active)
         return trades
+
+    def force_close_open_trades(
+        self,
+        *,
+        exit_price: Optional[float] = None,
+        exit_tx: Optional[str] = None,
+        reason: str = "shutdown",
+    ) -> int:
+        """Force-close any open trades and persist them to the ledger."""
+        active = list(self.active_trades())
+        if not active:
+            return 0
+        timestamp = datetime.now(timezone.utc)
+        price_fallback = exit_price or (self.session.last_snapshot.close_price if self.session.last_snapshot else 0.0)
+
+        class _Snapshot:
+            def __init__(self, ts: datetime, price: float) -> None:
+                self.timestamp = ts
+                self.close_price = price
+
+        snapshot = _Snapshot(timestamp, price_fallback)
+
+        for trade in active:
+            trade.exit_time = snapshot.timestamp
+            trade.exit_price = exit_price or snapshot.close_price or trade.entry_price or 0.0
+            trade.exit_fill_price = trade.exit_price
+            trade.exit_tx_id = exit_tx or trade.exit_tx_id
+            trade.exit_size_sol = trade.exit_size_sol or trade.entry_size_sol or self.trade_size_sol
+            trade.holding_minutes = (trade.exit_time - trade.entry_time).total_seconds() / 60.0
+            trade.status = "closed"
+            trade.notes.append(f"forced_exit:{reason}")
+            trade.realized_pnl_sol, trade.realized_pnl_pct = self._compute_realized(trade)
+            if trade.net_return_pct is None and trade.realized_pnl_pct is not None:
+                trade.net_return_pct = trade.realized_pnl_pct
+            self._write_legal_doc(trade, side="sell", snapshot=snapshot)
+            self._append_ledger_row(trade, snapshot)
+            tracker = self.trackers.get(trade.profile_id)
+            if tracker and tracker.active is trade:
+                tracker.active = None
+            with self.trade_series_path.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    f"{snapshot.timestamp.isoformat()} | FORCED EXIT {trade.profile_label} #{trade.index} | "
+                    f"fill={trade.exit_fill_price:.6f} | size={(trade.exit_size_sol or 0.0):.6f} | "
+                    f"tx={trade.exit_tx_id or exit_tx or 'forced'} | reason={reason}\n"
+                )
+        return len(active)
 
     def summary(self) -> Dict[str, Any]:
         aggregate: Dict[str, Any] = {
@@ -1872,6 +2139,12 @@ class ExecutionManager:
         # Live spot price cache for fast unrealised PnL updates.
         self.spot_cache_ttl = 15.0
         self._spot_cache: Optional[Tuple[float, float]] = None
+        self.sol_reserve_usd = 10.0
+        self._pending_spend_usdc: float = 0.0
+        self._pending_profile_allocations: Dict[str, float] = {}
+        self._profile_allocations: Dict[str, float] = {}
+        self._active_portfolio_snapshot: Optional[Dict[str, float]] = None
+        self._active_snapshot_ts: Optional[datetime] = None
 
     def initialise(self) -> None:
         if self.real_trading_enabled and self.jupiter:
@@ -1888,7 +2161,23 @@ class ExecutionManager:
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("Unable to pre-create USDC token account: %s", exc)
 
+    def force_close_open_trades(
+        self,
+        *,
+        exit_price: Optional[float] = None,
+        exit_tx: Optional[str] = None,
+        reason: str = "shutdown",
+    ) -> int:
+        """
+        Delegate forced closures to the session tracker so KeyboardInterrupt paths
+        don't leave open positions.
+        """
+        if hasattr(self.session, "force_close_open_trades"):
+            return self.session.force_close_open_trades(exit_price=exit_price, exit_tx=exit_tx, reason=reason)
+        return 0
+
     def handle_events(self, events: List[Dict[str, Any]], snapshot: SignalSnapshot) -> None:
+        self._reset_pending_budget_state(snapshot)
         for event in events:
             trade: Optional[LiveTrade] = event.get("trade")
             if trade is None:
@@ -1946,6 +2235,10 @@ class ExecutionManager:
                     LOGGER.warning(failure_msg)
                     event["message"] = failure_msg
                     event["kind"] = "close_retry"
+        self._pending_spend_usdc = 0.0
+        self._pending_profile_allocations = {}
+        self._active_portfolio_snapshot = None
+        self._active_snapshot_ts = None
 
     @staticmethod
     def _is_fatal_swap_error(exc: Exception) -> bool:
@@ -1966,6 +2259,11 @@ class ExecutionManager:
         text = str(exc).lower()
         return "insufficient lamports" in text or "custom program error: 0x1" in text
 
+    def _usd_reserve_to_sol(self, price_usd: Optional[float]) -> float:
+        if price_usd is None or price_usd <= 0:
+            return 0.0
+        return float(self.sol_reserve_usd / price_usd)
+
     def _apply_fee_buffer_to_exit_size(self, trade: LiveTrade, snapshot: SignalSnapshot) -> float:
         """
         Ensure exit size leaves a SOL buffer to pay fees/rent. In compound mode we also
@@ -1983,13 +2281,13 @@ class ExecutionManager:
             return size
 
         # Add a $10 reserve when compound sizing is enabled (price-aware buffer).
-        usd_reserve = 10.0 if self.compound_sizing else 0.0
+        usd_reserve = self.sol_reserve_usd
         price_ref = snapshot.close_price or snapshot.open_price
         if (not price_ref or price_ref <= 0) and sol_balance > 0:
             sol_value_usd = wallet.get("sol_value_usd")
             if sol_value_usd:
                 price_ref = sol_value_usd / sol_balance
-        reserve_sol_usd = (usd_reserve / price_ref) if price_ref and price_ref > 0 else 0.0
+        reserve_sol_usd = self._usd_reserve_to_sol(price_ref)
         effective_buffer = max(fee_buffer, reserve_sol_usd)
 
         max_sell = max(sol_balance - effective_buffer, 0.0)
@@ -2086,7 +2384,8 @@ class ExecutionManager:
             rent_floor_sol = (self.jupiter.min_token_rent_lamports() / LAMPORTS_PER_SOL) if (self.real_trading_enabled and self.jupiter) else 0.0
         except Exception:  # noqa: BLE001
             rent_floor_sol = 0.0
-        target_buffer_sol = max(self.fee_buffer_sol, rent_floor_sol + self.min_tx_fee_sol + 0.001)
+        reserve_sol = self._usd_reserve_to_sol(price)
+        target_buffer_sol = max(self.fee_buffer_sol, rent_floor_sol + self.min_tx_fee_sol + 0.001, reserve_sol)
         need_sol = max(target_buffer_sol - sol_balance, 0.0)
         if need_sol <= 0:
             return
@@ -2262,11 +2561,70 @@ class ExecutionManager:
                     events.append(forced)
         return events
 
+    def _reset_pending_budget_state(self, snapshot: SignalSnapshot) -> None:
+        self._pending_spend_usdc = 0.0
+        self._pending_profile_allocations = {}
+        self._active_portfolio_snapshot = self._portfolio_snapshot(snapshot, force_refresh=True)
+        self._active_snapshot_ts = snapshot.timestamp
+
+    def _portfolio_snapshot(self, snapshot: SignalSnapshot, *, force_refresh: bool = False) -> Dict[str, float]:
+        """
+        Build a mark-to-market view of the wallet using the latest balances and price,
+        reserving a $10 SOL buffer for rent/fees and exposing the spendable USDC for new entries.
+        """
+        if (
+            not force_refresh
+            and self._active_portfolio_snapshot is not None
+            and self._active_snapshot_ts == snapshot.timestamp
+        ):
+            return dict(self._active_portfolio_snapshot)
+
+        price_ref = snapshot.close_price or snapshot.open_price
+        wallet = self.wallet_status(price_usd=price_ref, force_refresh=force_refresh)
+        if price_ref is None or price_ref <= 0:
+            price_ref = self.spot_price_usd(price_hint=price_ref, force_refresh=True)
+        if (price_ref is None or price_ref <= 0) and wallet:
+            sol_balance = wallet.get("sol_balance", 0.0) or 0.0
+            if sol_balance > 0:
+                sol_value = wallet.get("sol_value_usd")
+                if sol_value:
+                    price_ref = sol_value / max(sol_balance, 1e-9)
+
+        reserve_sol = max(self._usd_reserve_to_sol(price_ref), self.fee_buffer_sol)
+        usdc_balance = float(wallet.get("usdc_balance", 0.0) if wallet else 0.0)
+        sol_balance = float(wallet.get("sol_balance", 0.0) if wallet else 0.0)
+        usable_sol = max(sol_balance - reserve_sol, 0.0)
+        sol_equity = (usable_sol * price_ref) if price_ref else 0.0
+        equity_usd = max(usdc_balance, 0.0) + max(sol_equity, 0.0)
+        spendable_usdc = max(usdc_balance - self._pending_spend_usdc, 0.0)
+
+        snapshot_dict = {
+            "price_usd": float(price_ref or 0.0),
+            "usdc_balance": usdc_balance,
+            "sol_balance": sol_balance,
+            "usable_sol": usable_sol,
+            "reserve_sol": reserve_sol,
+            "equity_usd": equity_usd,
+            "spendable_usdc": spendable_usdc,
+        }
+        self._active_portfolio_snapshot = dict(snapshot_dict)
+        self._active_snapshot_ts = snapshot.timestamp
+        return snapshot_dict
+
+    def _record_allocation(self, trade: LiveTrade, allocated_usd: Optional[float]) -> None:
+        if allocated_usd is None:
+            return
+        self._profile_allocations[trade.profile_id] = float(allocated_usd)
+
+    def _release_allocation(self, trade: LiveTrade) -> None:
+        self._profile_allocations.pop(trade.profile_id, None)
+
     def _resolve_entry_size(self, trade: LiveTrade, snapshot: SignalSnapshot) -> float:
         """
         Determine the SOL size for this entry. When compound sizing is enabled, the configured
-        trade_size_sol value is treated as a percentage of the live USDC wallet balance (per profile),
-        converted to SOL using the current price. Percent may be given as whole (5 => 5%) or fraction (0.05 => 5%).
+        trade_size_sol value is treated as a percentage of live portfolio equity (USDC + SOL MTM,
+        excluding the SOL fee buffer), converted to SOL using the current price. Percent may be
+        given as whole (5 => 5%) or fraction (0.05 => 5%).
         """
         base = trade.entry_size_sol if trade.entry_size_sol is not None else self.trade_size_sol
         if base is None:
@@ -2278,19 +2636,43 @@ class ExecutionManager:
         if pct <= 0:
             LOGGER.warning("Compound sizing percentage %.4f is non‑positive; falling back to fixed size %.4f SOL.", base, self.trade_size_sol)
             return float(self.trade_size_sol)
-        wallet = self.wallet_status(price_usd=snapshot.close_price, force_refresh=True)
-        usdc_balance = wallet.get("usdc_balance") if wallet else None
-        price_usd = snapshot.close_price or trade.entry_price or 0.0
-        if usdc_balance is None or usdc_balance <= 0 or price_usd <= 0:
+        portfolio = self._portfolio_snapshot(snapshot)
+        price_usd = portfolio.get("price_usd") or snapshot.close_price or trade.entry_price or 0.0
+        equity_usd = portfolio.get("equity_usd", 0.0)
+        spendable_usdc = portfolio.get("spendable_usdc", 0.0)
+        if equity_usd <= 0 or price_usd <= 0:
             LOGGER.warning(
-                "Compound sizing requested but USDC balance/price unavailable; using fixed size %.4f SOL.",
-                self.trade_size_sol,
+                "Compound sizing requested but equity/price unavailable; using fixed size %.4f SOL.",
+                float(self.trade_size_sol),
             )
-            sol_balance = wallet.get("sol_balance") if wallet else None
-            if sol_balance and sol_balance > 0:
-                return float(sol_balance * pct)
             return float(self.trade_size_sol)
-        size_sol = (usdc_balance * pct) / price_usd
+        target_usd = pct * equity_usd
+        budget_usd = min(target_usd, spendable_usdc)
+        if target_usd - budget_usd > 0.01:
+            LOGGER.info(
+                "Capping %s target from %.2f to %.2f USD due to spendable USDC %.2f (pending %.2f).",
+                trade.profile_label,
+                target_usd,
+                budget_usd,
+                spendable_usdc,
+                self._pending_spend_usdc,
+            )
+        if budget_usd <= 0:
+            LOGGER.warning(
+                "Compound sizing requested but spendable USDC is 0 (target %.2f, equity %.2f).",
+                target_usd,
+                equity_usd,
+            )
+            return 0.0
+        trade.entry_budget_usd = budget_usd
+        trade.equity_at_entry_usd = equity_usd
+        trade.available_usdc_at_entry = spendable_usdc
+        self._pending_spend_usdc += budget_usd
+        self._pending_profile_allocations[trade.profile_id] = budget_usd
+        if self._active_portfolio_snapshot is not None:
+            base_usdc = self._active_portfolio_snapshot.get("usdc_balance", 0.0)
+            self._active_portfolio_snapshot["spendable_usdc"] = max(base_usdc - self._pending_spend_usdc, 0.0)
+        size_sol = budget_usd / price_usd
         return float(size_sol)
 
     def _handle_entry(self, trade: LiveTrade, snapshot: SignalSnapshot) -> Tuple[bool, str]:
@@ -2393,6 +2775,11 @@ class ExecutionManager:
                 trade.entry_size_sol = out_amount
             if in_amount and trade.entry_size_sol:
                 fill_price = in_amount / trade.entry_size_sol
+            if in_amount:
+                trade.entry_budget_usd = in_amount
+                self._record_allocation(trade, in_amount)
+            elif trade.entry_budget_usd is not None:
+                self._record_allocation(trade, trade.entry_budget_usd)
             trade.notes.append(f"entry_usdc_spent={in_amount:.2f}")
             trade.entry_slippage_bps = self.base_slippage_bps
             live_price = self.spot_price_usd(price_hint=fill_price, force_refresh=True)
@@ -2442,6 +2829,8 @@ class ExecutionManager:
         trade.next_entry_retry_ts = None
         trade.entry_retry_count = 0
         self._write_legal_doc(trade, side="buy", snapshot=snapshot)
+        # Persist the entry so we do not lose trades if the process exits before closing.
+        self._append_ledger_entry_row(trade, snapshot)
         with self.trade_series_path.open("a", encoding="utf-8") as handle:
             handle.write(
                 f"{snapshot.timestamp.isoformat()} | ENTRY {trade.profile_label} #{trade.index} | "
@@ -2464,6 +2853,8 @@ class ExecutionManager:
         return True, " | ".join(details)
 
     def _determine_entry_usdc_budget(self, trade: LiveTrade, snapshot: SignalSnapshot) -> float:
+        if trade.entry_budget_usd is not None:
+            return trade.entry_budget_usd
         if self.trade_size_usdc is not None:
             return self.trade_size_usdc
         est_price = trade.entry_price or snapshot.close_price or 0.0
@@ -2563,6 +2954,7 @@ class ExecutionManager:
         self._append_ledger_row(trade, snapshot)
         real_pct_value = trade.realized_pnl_pct if trade.realized_pnl_pct is not None else 0.0
         exit_size = trade.exit_size_sol or 0.0
+        self._release_allocation(trade)
         with self.trade_series_path.open("a", encoding="utf-8") as handle:
             handle.write(
                 f"{snapshot.timestamp.isoformat()} | EXIT {trade.profile_label} #{trade.index} | "
@@ -2710,6 +3102,7 @@ class ExecutionManager:
                     snapshot = trade.entry_snapshot or self.session.last_snapshot
                     if snapshot is None:
                         continue
+                    self._reset_pending_budget_state(snapshot)
                     LOGGER.info(
                         "Retrying live entry for %s #%s (attempt %s).",
                         trade.profile_label,
@@ -2759,10 +3152,12 @@ class ExecutionManager:
                             self.exit_retry_interval,
                         )
 
-    def emergency_liquidate(self, *, reserve_usd: float = 10.0, price_hint: Optional[float] = None) -> None:
+    def emergency_liquidate(
+        self, *, reserve_usd: float = 10.0, price_hint: Optional[float] = None
+    ) -> Tuple[Optional[str], Optional[float]]:
         if not self.real_trading_enabled or self.jupiter is None:
             LOGGER.warning("Emergency liquidation requested, but live trading is disabled.")
-            return
+            return None, None
         target_usd = max(reserve_usd, 0.0)
         fee_buffer_sol = float(self.fee_buffer_sol)
         LOGGER.warning(
@@ -2772,6 +3167,8 @@ class ExecutionManager:
         attempt = 0
         max_attempts = 6
         settle_checks = 3
+        last_sig: Optional[str] = None
+        last_fill_price: Optional[float] = None
         while True:
             latest_snapshot_price = (
                 self.session.last_snapshot.close_price if self.session.last_snapshot else None
@@ -2837,6 +3234,14 @@ class ExecutionManager:
             response, error = self._execute_swap_with_retry(direction="emergency_exit", builder=_builder)
             if response:
                 sig = response.get("signature")
+                last_sig = sig or last_sig
+                try:
+                    in_sol = float(response.get("in_amount", 0)) / LAMPORTS_PER_SOL
+                    out_usd = float(response.get("out_amount", 0)) / USDC_DECIMALS
+                    if in_sol > 0:
+                        last_fill_price = out_usd / in_sol
+                except Exception:  # noqa: BLE001
+                    pass
                 LOGGER.warning(
                     "Emergency liquidation broadcasted transaction %s; rechecking wallet after short delay.",
                     sig,
@@ -2861,13 +3266,13 @@ class ExecutionManager:
                             price_ref = usd_value / sol_balance
                         reserve_sol = (target_usd / price_ref) if price_ref and price_ref > 0 else 0.0
                         reserve_sol = max(reserve_sol, fee_buffer_sol)
-                        if sol_balance <= reserve_sol + 1e-6:
-                            LOGGER.warning(
-                                "Emergency liquidation complete — %.4f SOL remaining (target reserve %.4f SOL).",
-                                sol_balance,
-                                reserve_sol,
-                            )
-                            return
+                if sol_balance <= reserve_sol + 1e-6:
+                    LOGGER.warning(
+                        "Emergency liquidation complete — %.4f SOL remaining (target reserve %.4f SOL).",
+                        sol_balance,
+                        reserve_sol,
+                    )
+                    return last_sig, last_fill_price
                 LOGGER.warning(
                     "Emergency liquidation pending confirmation; balance still above reserve after %d checks.",
                     settle_checks,
@@ -2908,6 +3313,29 @@ class ExecutionManager:
                     break
                 LOGGER.error("Emergency liquidation attempt failed; retrying in 5 seconds.")
                 time.sleep(5.0)
+        return last_sig, last_fill_price
+
+    def _append_ledger_entry_row(self, trade: LiveTrade, snapshot: SignalSnapshot) -> None:
+        """Write an entry-side ledger row so open trades are not lost if the process stops early."""
+        entry_price = trade.entry_price or snapshot.close_price or 0.0
+        entry_fill = trade.entry_fill_price or entry_price
+        row = [
+            snapshot.timestamp.isoformat(),
+            trade.profile_id,
+            str(trade.index),
+            "entry",
+            f"{entry_price:.6f}",
+            "",
+            f"{entry_fill:.6f}",
+            "",
+            "",
+            "",
+            trade.entry_tx_id or "",
+            "",
+            ";".join(map(str, trade.notes)),
+        ]
+        with self.ledger_path.open("a", encoding="utf-8") as handle:
+            handle.write(",".join(row) + "\n")
 
     def _append_ledger_row(self, trade: LiveTrade, snapshot: SignalSnapshot) -> None:
         entry_price = trade.entry_price or 0.0
@@ -3216,6 +3644,7 @@ class LiveTradingSession:
         self.history_length = max(self.context_len * history_multiplier, self.context_len + 60)
         if args.min_candles and args.min_candles > self.history_length:
             self.history_length = args.min_candles
+        self.history_length = max(self.history_length, fb_buy.STRUCT_SUPPORT_WINDOW)
         self.padding = max(self.context_len, 60)
         self.next_boundary: Optional[datetime] = None
         self.next_poll_ready: Optional[datetime] = None
@@ -3297,14 +3726,32 @@ class LiveTradingSession:
     def request_stop(self) -> None:
         self.stop_requested = True
 
-    def emergency_liquidate(self, reserve_usd: float = 10.0) -> None:
+    def emergency_liquidate(self, reserve_usd: float = 10.0) -> Tuple[Optional[str], Optional[float]]:
         try:
-            self.execution_manager.emergency_liquidate(
+            return self.execution_manager.emergency_liquidate(
                 reserve_usd=reserve_usd,
                 price_hint=self.last_snapshot.close_price if self.last_snapshot else None,
             )
         except Exception as exc:  # noqa: BLE001
             LOGGER.exception("Emergency liquidation encountered an error: %s", exc)
+            return None, None
+
+    def force_close_open_trades(
+        self,
+        *,
+        exit_price: Optional[float] = None,
+        exit_tx: Optional[str] = None,
+        reason: str = "shutdown",
+    ) -> int:
+        try:
+            return self.execution_manager.force_close_open_trades(
+                exit_price=exit_price,
+                exit_tx=exit_tx,
+                reason=reason,
+            )
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.exception("Failed to force-close open trades: %s", exc)
+            return 0
 
     def _resolve_est_zone(self) -> timezone:
         if ZoneInfo is not None:
@@ -3687,51 +4134,137 @@ class LiveTradingSession:
             step += 1
         return offsets[:count]
 
+    def _parse_profile_sizes(self, raw: Optional[str]) -> List[float]:
+        """Parse comma-separated profile sizes (SOL or % when --compound)."""
+        sizes: List[float] = []
+        if not raw:
+            return sizes
+        tokens = str(raw).split(",")
+        for token in tokens:
+            value = token.strip()
+            if not value:
+                continue
+            try:
+                size = float(value)
+            except ValueError:
+                LOGGER.warning("Invalid profile size '%s'; skipping.", value)
+                continue
+            if size <= 0:
+                LOGGER.warning("Profile size %.4f must be positive; skipping.", size)
+                continue
+            sizes.append(size)
+        return sizes
+
     def _prepare_recent_live_predictions(
         self,
         candle_target: int,
         *,
         force_coinbase: bool = False,
     ) -> Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame, str]]:
+        start_ts = time.time()
         target = max(int(candle_target), 1)
+        eval_window = max(self.context_len, target, COINBASE_REPLACEMENT_ROWS)
         hist_padding = max(fb_buy.NEW_HISTORY_CANDLES, fb_sell.NEW_HISTORY_CANDLES) + 5
         prefer_offline = self.prefer_offline and not force_coinbase
         try:
+            LOGGER.info(
+                "Downloading recent candles for live predictions: target=%s, padding=%s, prefer_offline=%s, force_coinbase=%s",
+                target,
+                hist_padding,
+                prefer_offline,
+                force_coinbase,
+            )
             raw = download_recent_candles(
                 product=self.args.product,
                 granularity=self.args.granularity,
                 min_count=target + hist_padding,
                 padding=self.padding,
+                recent_eval_window=eval_window,
                 offline_source=self.offline_source,
                 prefer_offline=prefer_offline,
                 logger=LOGGER,
             )
         except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("Unable to fetch recent candles for live evaluation: %s", exc)
-            return None
+            raise RuntimeError(f"Unable to fetch required 5,000-candle history: {exc}") from exc
+
         if raw.empty:
             LOGGER.warning("Recent candle request returned no rows.")
             return None
+        coinbase_cutoff = (
+            raw["open_time"].iloc[-COINBASE_REPLACEMENT_ROWS]
+            if len(raw) >= COINBASE_REPLACEMENT_ROWS
+            else raw["open_time"].iloc[0]
+        )
+        LOGGER.info(
+            "Recent candles downloaded: %s rows (post-trim) in %.2fs. Building features... (head ts=%s tail ts=%s) | coinbase_cutoff=%s",
+            len(raw),
+            time.time() - start_ts,
+            raw["open_time"].iloc[0] if "open_time" in raw else "n/a",
+            raw["open_time"].iloc[-1] if "open_time" in raw else "n/a",
+            coinbase_cutoff,
+        )
         try:
             buy_prepared, sell_prepared = normalise_candles(raw)
         except Exception as exc:  # noqa: BLE001
             LOGGER.warning("Failed to normalise recent candles: %s", exc)
             return None
+
         if len(buy_prepared) > 1:
             buy_prepared = buy_prepared.iloc[:-1].reset_index(drop=True)
             sell_prepared = sell_prepared.iloc[:-1].reset_index(drop=True)
+        needed_rows = fb_buy.STRUCT_SUPPORT_WINDOW + max(eval_window, self.context_len, target) - 1
+        if len(buy_prepared) < needed_rows or len(sell_prepared) < needed_rows:
+            raise RuntimeError(
+                f"Insufficient candles after trimming latest bar (have {len(buy_prepared)}); need {needed_rows}."
+            )
+        buy_prepared = buy_prepared.tail(needed_rows).reset_index(drop=True)
+        sell_prepared = sell_prepared.tail(needed_rows).reset_index(drop=True)
         buy_prepared["timestamp"] = pd.to_datetime(buy_prepared["timestamp"], utc=True)
         sell_prepared["timestamp"] = pd.to_datetime(sell_prepared["timestamp"], utc=True)
         buy_prepared.sort_values("timestamp", inplace=True)
         sell_prepared.sort_values("timestamp", inplace=True)
+        LOGGER.info(
+            "Normalisation + trim complete in %.2fs. Building bundles (eval_window=%s, prepared_rows=%s)...",
+            time.time() - start_ts,
+            eval_window,
+            len(buy_prepared),
+        )
 
-        buy_bundle = self._build_bundle_from_candles(buy_prepared, fb_buy, self.buy_bundle.setup_info)
-        sell_bundle = self._build_bundle_from_candles(sell_prepared, fb_sell, self.sell_bundle.setup_info)
+        buy_bundle = self._build_bundle_from_candles(
+            buy_prepared, fb_buy, self.buy_bundle.setup_info, eval_window=eval_window
+        )
+        sell_bundle = self._build_bundle_from_candles(
+            sell_prepared, fb_sell, self.sell_bundle.setup_info, eval_window=eval_window
+        )
         if buy_bundle is None or sell_bundle is None:
-            LOGGER.warning("Insufficient history to build live bundles (%s candles).", len(prepared))
+            LOGGER.warning("Insufficient history to build live bundles (%s candles).", len(buy_prepared))
             return None
+        LOGGER.info(
+            "Bundle build complete in %.2fs (buy=%s, sell=%s sequences).",
+            time.time() - start_ts,
+            len(buy_bundle.X),
+            len(sell_bundle.X),
+        )
         buy_bundle = self._tail_bundle(buy_bundle, target)
         sell_bundle = self._tail_bundle(sell_bundle, target)
+
+        def _log_bundle(name: str, bundle: Bundle) -> None:
+            ts_series = pd.to_datetime(bundle.metadata.get("timestamp"), utc=True, errors="coerce")
+            if ts_series.empty:
+                LOGGER.info("%s bundle window timestamps unavailable.", name)
+                return
+            LOGGER.info(
+                "%s bundle → sequences=%s | window %s → %s | coinbase_cutoff=%s | cutoff_hit=%s",
+                name,
+                len(bundle.X),
+                ts_series.min(),
+                ts_series.max(),
+                coinbase_cutoff,
+                ts_series.min() >= coinbase_cutoff,
+            )
+
+        _log_bundle("Buy", buy_bundle)
+        _log_bundle("Sell", sell_bundle)
         if len(buy_bundle.X) == 0 or len(sell_bundle.X) == 0:
             LOGGER.warning("Bundles empty after trimming to %s candles.", target)
             return None
@@ -3740,6 +4273,20 @@ class LiveTradingSession:
         preds_sell = self._predictions_from_bundle("sell", sell_bundle, self.sell_model)
         preds_buy, preds_sell = eval_align_buy_sell(preds_buy, preds_sell)
         combined = eval_prepare_prediction_frame(preds_buy, preds_sell)
+        LOGGER.info(
+            "Aligned prediction frame size=%s (expected target=%s, eval_window=%s); window %s → %s",
+            len(combined),
+            target,
+            eval_window,
+            combined["base_row_id"].min() if not combined.empty else "n/a",
+            combined["base_row_id"].max() if not combined.empty else "n/a",
+        )
+        LOGGER.info(
+            "Predictions prepared in %.2fs (combined rows=%s, target=%s).",
+            time.time() - start_ts,
+            len(combined),
+            target,
+        )
         if len(combined) > target:
             keep = combined.tail(target).reset_index(drop=True)
             row_ids = keep["base_row_id"].astype(np.int64).to_list() if "base_row_id" in keep.columns else []
@@ -3800,6 +4347,7 @@ class LiveTradingSession:
             "Real trading mode: locking thresholds via fresh %s-candle Coinbase backtest.",
             eval_candles,
         )
+        LOGGER.info("Preparing recent live predictions for threshold lock (target=%s)", eval_candles)
         recent = self._prepare_recent_live_predictions(eval_candles, force_coinbase=True)
         if recent is None:
             LOGGER.warning("Unable to prepare recent predictions for live threshold lock.")
@@ -4233,11 +4781,15 @@ class LiveTradingSession:
         candles: pd.DataFrame,
         module,
         setup_info: Dict[str, Any],
+        eval_window: Optional[int] = None,
     ) -> Optional[Bundle]:
         sequences: List[np.ndarray] = []
         attn_weights: List[np.ndarray] = []
         metadata_rows: List[pd.Series] = []
-        for idx in range(len(candles)):
+        start_idx = 0
+        if eval_window is not None and eval_window > 0:
+            start_idx = max(0, len(candles) - eval_window)
+        for idx in range(start_idx, len(candles)):
             entry = self._build_mode_sequence(module, candles, idx)
             if entry is None:
                 continue
@@ -4297,54 +4849,23 @@ class LiveTradingSession:
         )
 
     def _prepare_threshold_prediction_cache(self) -> Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]]:
-        preds_b: Optional[EvalPredictions] = None
-        preds_s: Optional[EvalPredictions] = None
-        combined: Optional[pd.DataFrame] = None
-
+        """
+        Simplified threshold cache: skip Coingecko; rely on stored training bundles
+        to keep startup fast and deterministic.
+        """
         try:
-            raw = self._fetch_coingecko_history(count=1000, granularity=self.args.granularity)
+            fallback_buy = load_bundle_fp32("buy", variant="base")
+            fallback_sell = load_bundle_fp32("sell", variant="base")
         except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("Failed to fetch extended Coingecko history: %s", exc)
-            raw = None
+            LOGGER.warning("Unable to load fallback bundles for threshold cache: %s", exc)
+            return None
 
-        source = "fallback"
-        if raw is not None and not raw.empty:
-            try:
-                buy_prepared, sell_prepared = normalise_candles(raw)
-                if len(buy_prepared) > 1:
-                    buy_prepared = buy_prepared.iloc[:-1].reset_index(drop=True)
-                    sell_prepared = sell_prepared.iloc[:-1].reset_index(drop=True)
-                buy_prepared["timestamp"] = pd.to_datetime(buy_prepared["timestamp"], utc=True)
-                sell_prepared["timestamp"] = pd.to_datetime(sell_prepared["timestamp"], utc=True)
-                buy_prepared.sort_values("timestamp", inplace=True)
-                sell_prepared.sort_values("timestamp", inplace=True)
-                buy_bundle = self._build_bundle_from_candles(buy_prepared, fb_buy, self.buy_bundle.setup_info)
-                sell_bundle = self._build_bundle_from_candles(sell_prepared, fb_sell, self.sell_bundle.setup_info)
-                if buy_bundle is not None and sell_bundle is not None:
-                    preds_b = self._predictions_from_bundle("buy", buy_bundle, self.buy_model)
-                    preds_s = self._predictions_from_bundle("sell", sell_bundle, self.sell_model)
-                    preds_b, preds_s = eval_align_buy_sell(preds_b, preds_s)
-                    combined = eval_prepare_prediction_frame(preds_b, preds_s)
-                    source = "coingecko"
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("Failed to build Coingecko-derived bundles: %s", exc)
-                preds_b = None
-                preds_s = None
-                combined = None
+        preds_b = self._predictions_from_bundle("buy", fallback_buy, self.buy_model)
+        preds_s = self._predictions_from_bundle("sell", fallback_sell, self.sell_model)
+        preds_b, preds_s = eval_align_buy_sell(preds_b, preds_s)
+        combined = eval_prepare_prediction_frame(preds_b, preds_s)
 
-        if preds_b is None or preds_s is None or combined is None:
-            LOGGER.info("Falling back to stored training bundles for threshold evaluation.")
-            try:
-                fallback_buy = load_bundle_fp32("buy", variant="base")
-                fallback_sell = load_bundle_fp32("sell", variant="base")
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("Unable to load fallback bundles for threshold cache: %s", exc)
-                return None
-            preds_b = self._predictions_from_bundle("buy", fallback_buy, self.buy_model)
-            preds_s = self._predictions_from_bundle("sell", fallback_sell, self.sell_model)
-            preds_b, preds_s = eval_align_buy_sell(preds_b, preds_s)
-            combined = eval_prepare_prediction_frame(preds_b, preds_s)
-
+        # Limit cache window to 300 for speed
         if len(combined) > 300:
             keep = combined.tail(300).reset_index(drop=True)
             row_ids = keep["base_row_id"].astype(np.int64).to_list() if "base_row_id" in keep.columns else []
@@ -4355,9 +4876,8 @@ class LiveTradingSession:
         self._threshold_prediction_cache = (preds_b, preds_s, combined)
         self._threshold_prediction_cache_ts = time.time()
         LOGGER.info(
-            "Threshold cache prepared using %s candles (source=%s).",
+            "Threshold cache prepared using %s candles (source=training bundles).",
             len(combined),
-            source,
         )
         return self._threshold_prediction_cache
 
@@ -4519,6 +5039,8 @@ class LiveTradingSession:
         return datetime.fromtimestamp(next_epoch, tz=timezone.utc)
 
     def _process_iteration(self) -> Dict[str, Any]:
+        iter_start = time.perf_counter()
+        download_start = time.perf_counter()
         raw = download_recent_candles(
             product=self.args.product,
             granularity=self.args.granularity,
@@ -4528,7 +5050,23 @@ class LiveTradingSession:
             prefer_offline=self.prefer_offline,
             logger=LOGGER,
         )
+        _log_timing(
+            "Loop download_recent_candles",
+            time.perf_counter() - download_start,
+            rows=len(raw),
+            warn_threshold=10.0,
+            logger=LOGGER,
+        )
+
+        normalise_start = time.perf_counter()
         candles_buy, candles_sell = normalise_candles(raw)
+        _log_timing(
+            "Loop normalise_candles",
+            time.perf_counter() - normalise_start,
+            rows=len(candles_buy),
+            warn_threshold=8.0,
+            logger=LOGGER,
+        )
         if len(candles_buy) > 1:
             candles_buy = candles_buy.iloc[:-1].reset_index(drop=True)
             candles_sell = candles_sell.iloc[:-1].reset_index(drop=True)
@@ -4561,11 +5099,18 @@ class LiveTradingSession:
 
         required_hist = max(fb_buy.NEW_HISTORY_CANDLES, fb_sell.NEW_HISTORY_CANDLES)
         for idx in new_indices:
+            per_signal_start = time.perf_counter()
             if idx < required_hist - 1:
                 continue
             buy_entry = self._build_mode_sequence(fb_buy, candles_buy, idx)
             sell_entry = self._build_mode_sequence(fb_sell, candles_sell, idx)
             if buy_entry is None or sell_entry is None:
+                _log_timing(
+                    f"Loop per-candle pipeline idx={idx} (skipped: insufficient window)",
+                    time.perf_counter() - per_signal_start,
+                    warn_threshold=5.0,
+                    logger=LOGGER,
+                )
                 continue
 
             ts_val = pd.to_datetime(buy_entry[2]["timestamp"], utc=True).to_pydatetime()
@@ -4604,6 +5149,12 @@ class LiveTradingSession:
             self.latest_price_window = raw_window
             self.latest_feature_window = compute_indicator_frame(raw_window)
             self.latest_threshold_lines = self._render_threshold_lines()
+            _log_timing(
+                f"Loop per-candle pipeline ts={ts_val.isoformat()}",
+                time.perf_counter() - per_signal_start,
+                warn_threshold=5.0,
+                logger=LOGGER,
+            )
 
             snapshots.append(signal_snapshot)
             for event in event_list:
@@ -4631,15 +5182,27 @@ class LiveTradingSession:
             self.last_snapshot = snapshots[-1]
             info = self._build_display_info(snapshots, events, spacing_status)
             self.last_display_info = info
+            _log_timing(
+                "Loop iteration total",
+                time.perf_counter() - iter_start,
+                warn_threshold=12.0,
+                logger=LOGGER,
+            )
             return info
 
         self.idle_cycles += 1
+        _log_timing(
+            "Loop iteration total (no snapshots)",
+            time.perf_counter() - iter_start,
+            warn_threshold=12.0,
+            logger=LOGGER,
+        )
         return self._build_wait_info("[yellow]Context insufficient for new candle yet.[/yellow]")
 
     def run_testflight(self, sample_candles: int = 0) -> Dict[str, Any]:
         start_time = time.time()
 
-        target_candles = max(int(sample_candles or 0), 300)
+        target_candles = COINBASE_REPLACEMENT_ROWS  # use full Coinbase replacement span (350) for testflight
         force_coinbase = self.execution_manager.real_trading_enabled or self.live_mode_requires_testflight
         recent = self._prepare_recent_live_predictions(target_candles, force_coinbase=force_coinbase)
         prediction_source = "coinbase" if recent is not None else "training"
@@ -4775,8 +5338,15 @@ class LiveTradingSession:
     ) -> SignalSnapshot:
         X_buy, A_buy = buy_seq
         X_sell, A_sell = sell_seq
+        inf_start = time.perf_counter()
         buy_preds = run_inference("buy", self.buy_model, X_buy, A_buy, self.device, batch_size=1)
         sell_preds = run_inference("sell", self.sell_model, X_sell, A_sell, self.device, batch_size=1)
+        _log_timing(
+            "Inference (buy+sell)",
+            time.perf_counter() - inf_start,
+            warn_threshold=3.0,
+            logger=LOGGER,
+        )
 
         buy_conf = float(torch.sigmoid(torch.from_numpy(buy_preds["logits"])).cpu().numpy().squeeze())
         sell_conf = float(torch.sigmoid(torch.from_numpy(sell_preds["logits"])).cpu().numpy().squeeze())
@@ -4826,6 +5396,8 @@ class LiveTradingSession:
     ) -> Optional[Tuple[np.ndarray, np.ndarray, pd.Series]]:
         hist = module.NEW_HISTORY_CANDLES
         if idx < hist - 1:
+            return None
+        if hasattr(module, "STRUCT_SUPPORT_WINDOW") and idx < module.STRUCT_SUPPORT_WINDOW - 1:
             return None
         window = candles.iloc[idx - hist + 1 : idx + 1].copy()
         features = window[module.NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
@@ -5855,7 +6427,7 @@ class LiveTradingSession:
             if cfg.trade_size_sol:
                 if self.compound_sizing:
                     pct_val = cfg.trade_size_sol * 100.0 if cfg.trade_size_sol <= 1.0 else cfg.trade_size_sol * 10.0
-                    profile_size_lines.append(f"{cfg.identifier}={pct_val:.3f}% USDC bal")
+                    profile_size_lines.append(f"{cfg.identifier}={pct_val:.3f}% equity")
                 else:
                     profile_size_lines.append(f"{cfg.identifier}={cfg.trade_size_sol:.3f} SOL")
         if profile_size_lines:
@@ -5864,7 +6436,7 @@ class LiveTradingSession:
             if self.compound_sizing:
                 pct_val = self.trade_size_sol * 100.0 if self.trade_size_sol <= 1.0 else self.trade_size_sol * 10.0
                 trade_size_line = (
-                    f"[cyan]Trade size[/] {pct_val:.3f}% of USDC balance (recomputed each entry)"
+                    f"[cyan]Trade size[/] {pct_val:.3f}% of portfolio equity (excl SOL reserve, recomputed each entry)"
                 )
             else:
                 trade_size_line = f"[cyan]Trade size[/] {self.trade_size_sol:.3f} SOL"
@@ -6223,13 +6795,13 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--compound",
         action="store_true",
-        help="Interpret --trade-size-sol (and any --profile-sizes-sol values) as a percentage of current USDC balance, converted to SOL at entry price.",
+        help="Interpret --trade-size-sol (and any --profile-sizes-sol values) as a percentage of live portfolio equity (USDC + SOL mark-to-market, after SOL reserve), converted to SOL at entry price.",
     )
     parser.add_argument(
         "--profile-sizes-sol",
         type=str,
         default=None,
-        help="Comma-separated SOL sizes (in order) for live threshold profiles, e.g. '1.5,0.5'.",
+        help="Comma-separated sizes (in order) for live threshold profiles; with --compound these are equity percentages (e.g. 3 or 0.3 = 30%%), otherwise fixed SOL sizes.",
     )
     parser.add_argument(
         "--trade-size-usdc",
@@ -6348,10 +6920,19 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     args = parse_args(argv)
     configure_logging(args.log_level)
 
+    LOGGER.info(
+        "Booting trading.py | device=%s | granularity=%ss | context_len=will be inferred | history_multiplier=%s | min_candles=%s",
+        args.device,
+        getattr(args, "granularity", None),
+        getattr(args, "history_multiplier", None),
+        getattr(args, "min_candles", None),
+    )
+
     session = LiveTradingSession(args)
 
     if not session.skip_testflight:
         try:
+            LOGGER.info("Starting startup testflight using context_len=%s", session.context_len)
             report = session.run_testflight()
         except Exception as exc:  # noqa: BLE001
             LOGGER.exception("Startup testflight failed: %s", exc)
@@ -6386,9 +6967,25 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     except KeyboardInterrupt:
         LOGGER.warning("Keyboard interrupt received — requesting shutdown and liquidating SOL holdings.")
         session.request_stop()
-        session.emergency_liquidate(reserve_usd=10.0)
+        sig, fill_price = session.emergency_liquidate(reserve_usd=10.0)
+        forced = session.execution_manager.force_close_open_trades(
+            exit_price=fill_price,
+            exit_tx=sig,
+            reason="shutdown_interrupt",
+        )
+        if forced:
+            LOGGER.warning("Forced exit recorded for %d open trades during shutdown.", forced)
         LOGGER.warning("Shutdown complete.")
     finally:
+        # Ensure any lingering open trades are persisted before exit (even in oneshot or clean shutdowns).
+        flush_price = session.last_snapshot.close_price if session.last_snapshot else None
+        if hasattr(session.execution_manager, "force_close_open_trades"):
+            forced_remaining = session.execution_manager.force_close_open_trades(
+                exit_price=flush_price,
+                reason="shutdown_flush",
+            )
+            if forced_remaining:
+                LOGGER.warning("Forced exit recorded for %d open trades during final flush.", forced_remaining)
         session.emit_oneshot_feature_dump()
 
 

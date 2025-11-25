@@ -1465,14 +1465,14 @@ class TrainingManager:
                 if self.use_roi_training:
                     roi_target_key = 'actual_roi_window' if 'actual_roi_window' in targets else 'actual_roi_1m' if 'actual_roi_1m' in targets else None
                     if 'roi_expected_return' in out['predictions'] and roi_target_key is not None:
-                        roi_preds.append(out['predictions']['roi_expected_return'].cpu().numpy())
-                        roi_actuals.append(targets[roi_target_key].cpu().numpy())
+                        roi_preds.append(out['predictions']['roi_expected_return'].detach().cpu().numpy().ravel())
+                        roi_actuals.append(targets[roi_target_key].detach().cpu().numpy().ravel())
                     if 'roi_entry_confidence' in out['predictions'] and 'should_enter' in targets:
-                        entry_preds.append(out['predictions']['roi_entry_confidence'].cpu().numpy())
-                        entry_actuals.append(targets['should_enter'].cpu().numpy())
+                        entry_preds.append(out['predictions']['roi_entry_confidence'].detach().cpu().numpy().ravel())
+                        entry_actuals.append(targets['should_enter'].detach().cpu().numpy().ravel())
                         # Collect ROI predictions for policy evaluation
                         if 'roi_expected_return' in out['predictions']:
-                            roi_for_policy.append(out['predictions']['roi_expected_return'].cpu().numpy())
+                            roi_for_policy.append(out['predictions']['roi_expected_return'].detach().cpu().numpy().ravel())
                 else:
                     # Traditional hazard-based metrics
                     hz_idx = targets['hazard_index'].cpu().numpy()
@@ -1487,8 +1487,8 @@ class TrainingManager:
         metrics = {}
         if self.use_roi_training and roi_preds and roi_actuals:
             # ROI-based validation score
-            roi_pred = np.concatenate(roi_preds)
-            roi_actual = np.concatenate(roi_actuals)
+            roi_pred = np.concatenate([np.atleast_1d(x) for x in roi_preds])
+            roi_actual = np.concatenate([np.atleast_1d(x) for x in roi_actuals])
             
             # ROI prediction accuracy (MSE)
             roi_mse = np.mean((roi_pred - roi_actual)**2)
@@ -1504,9 +1504,9 @@ class TrainingManager:
             
             # Entry timing accuracy (convert logits to probabilities first)
             if entry_preds and entry_actuals:
-                entry_logits = np.concatenate(entry_preds)
+                entry_logits = np.concatenate([np.atleast_1d(x) for x in entry_preds])
                 entry_probs = 1.0 / (1.0 + np.exp(-entry_logits))  # sigmoid
-                entry_actual = np.concatenate(entry_actuals)
+                entry_actual = np.concatenate([np.atleast_1d(x) for x in entry_actuals])
                 entry_acc = np.mean((entry_probs > 0.5) == entry_actual)
                 metrics['entry_accuracy'] = entry_acc
                 metrics['entry_prob_mean'] = float(entry_probs.mean())
