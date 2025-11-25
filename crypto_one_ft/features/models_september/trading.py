@@ -1263,6 +1263,58 @@ class ThresholdManager:
             event["forced"] = True
         return event
 
+    def force_close_open_trades(
+        self,
+        *,
+        exit_price: Optional[float] = None,
+        exit_tx: Optional[str] = None,  # kept for signature compatibility
+        reason: str = "shutdown",
+    ) -> int:
+        """
+        Force-close any open trades held by trackers; used during KeyboardInterrupt/shutdown.
+        Does not recurse into ExecutionManager.
+        """
+        now = datetime.now(timezone.utc)
+        closed = 0
+        for tracker in self.trackers.values():
+            trade = tracker.active
+            if trade is None:
+                continue
+            price = exit_price
+            if price is None or not np.isfinite(price):
+                price = trade.entry_price
+            trade.exit_time = now
+            trade.exit_price = price
+            trade.exit_confidence = 0.0
+            trade.exit_expected_roi = 0.0
+            trade.exit_fill_price = price
+            trade.exit_tx_id = exit_tx
+            trade.exit_size_sol = trade.exit_size_sol or trade.entry_size_sol
+            trade.exit_slippage_pct = None
+            trade.exit_fee_pct = None
+            trade.holding_minutes = (trade.exit_time - trade.entry_time).total_seconds() / 60.0
+            gross = (price - trade.entry_price) / trade.entry_price * 100.0 if trade.entry_price else 0.0
+            net = gross - tracker._fees_pct()
+            trade.net_return_pct = net
+            trade.status = "closed"
+            trade.notes.append(f"forced_exit:{reason}")
+            tracker.markers.append(
+                MarkerRecord(
+                    trade_index=trade.index,
+                    profile_id=trade.profile_id,
+                    profile_label=trade.profile_label,
+                    marker_type="sell",
+                    timestamp=trade.exit_time,
+                    price=trade.exit_price,
+                    expected_roi=0.0,
+                    confidence=0.0,
+                    net_return=net,
+                )
+            )
+            tracker.active = None
+            closed += 1
+        return closed
+
     def cancel_trade_entry(self, profile_id: str, trade: LiveTrade, reason: str) -> None:
         tracker = self.trackers.get(profile_id)
         if tracker is None:
@@ -2169,12 +2221,15 @@ class ExecutionManager:
         reason: str = "shutdown",
     ) -> int:
         """
-        Delegate forced closures to the session tracker so KeyboardInterrupt paths
-        don't leave open positions.
+        Force-close any open trades via the session's threshold manager without recursion.
         """
-        if hasattr(self.session, "force_close_open_trades"):
-            return self.session.force_close_open_trades(exit_price=exit_price, exit_tx=exit_tx, reason=reason)
-        return 0
+        tm = getattr(self.session, "thresholds", None)
+        if tm is None or not hasattr(tm, "force_close_open_trades"):
+            return 0
+        closed = tm.force_close_open_trades(exit_price=exit_price, exit_tx=exit_tx, reason=reason)
+        if closed:
+            LOGGER.warning("Force-closed %s open trade(s) due to %s.", closed, reason)
+        return closed
 
     def handle_events(self, events: List[Dict[str, Any]], snapshot: SignalSnapshot) -> None:
         self._reset_pending_budget_state(snapshot)
@@ -3743,8 +3798,11 @@ class LiveTradingSession:
         exit_tx: Optional[str] = None,
         reason: str = "shutdown",
     ) -> int:
+        tm = getattr(self, "thresholds", None)
+        if tm is None or not hasattr(tm, "force_close_open_trades"):
+            return 0
         try:
-            return self.execution_manager.force_close_open_trades(
+            return tm.force_close_open_trades(
                 exit_price=exit_price,
                 exit_tx=exit_tx,
                 reason=reason,
