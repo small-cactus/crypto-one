@@ -374,6 +374,13 @@ class CryptoSequenceDataset(Dataset):
         self.step_return_matrix = step_returns
         self.step_positive_matrix = positive_mask
 
+        # First-10-bar forward returns for weighted pairwise ranking
+        first10 = min(10, step_returns.shape[1])
+        if first10 > 0:
+            self.first10_returns = step_returns[:, :first10]
+        else:
+            self.first10_returns = np.zeros((total_samples, 0), dtype=np.float32)
+
         # Store ROI arrays dict
         self.roi_targets = {
             'actual_roi_window': self.M['actual_roi_window'].values,
@@ -386,6 +393,7 @@ class CryptoSequenceDataset(Dataset):
         self.hazard_index = self.M[self.hazard_col].astype(np.int64).values if self.hazard_col in self.M.columns else np.zeros(len(self.M), np.int64)
         self.mint_ids_arr = self.M['mint_id'].values
         self.liquidity_arr = self.M['liquidity'].values if 'liquidity' in self.M.columns else np.zeros(len(self.M), np.float32)
+        self.timestamp_idx = np.arange(len(self.M), dtype=np.int64)
 
     def _rebalance_exit_targets(self, actual_roi, should_exit, config):
         """Balance positive/negative exit labels by resampling sequences."""
@@ -464,6 +472,8 @@ class CryptoSequenceDataset(Dataset):
         targets['roi_step_returns'] = torch.tensor(self.step_return_matrix[idx], dtype=torch.float32)
         targets['roi_step_positive'] = torch.tensor(self.step_positive_matrix[idx], dtype=torch.float32)
         targets['best_exit_minutes'] = torch.tensor(float(self.best_exit_minutes[idx]), dtype=torch.float32)
+        targets['first10_returns'] = torch.tensor(self.first10_returns[idx], dtype=torch.float32)
+        targets['timestamp_idx'] = torch.tensor([self.timestamp_idx[idx]], dtype=torch.float32)
 
         # ROI targets
         for key, arr in getattr(self, 'roi_targets', {}).items():
@@ -603,6 +613,7 @@ class ROIOptimizedLoss(nn.Module):
         w_confidence=0.0,
         w_setup=1.0,
         w_qr=1.0,
+        w_pairwise=0.3,
         monotonicity_weight=0.0,
         base_rate=0.02,
         roi_mu=None,
@@ -632,6 +643,7 @@ class ROIOptimizedLoss(nn.Module):
         self.base_w_conf = w_confidence
         self.base_w_setup = w_setup
         self.base_w_qr = w_qr
+        self.base_w_pairwise = w_pairwise
         self.base_w_positive = w_positive
         self.base_w_timing = w_timing
         self.mono_weight = monotonicity_weight
@@ -699,6 +711,68 @@ class ROIOptimizedLoss(nn.Module):
         alpha_weight = torch.where(target == 1, alpha, 1 - alpha)
         return (alpha_weight * focal_weight * bce).mean()
 
+    def exit_pairwise_loss(
+        self,
+        exit_confidence: torch.Tensor,
+        first10_returns: torch.Tensor,
+        timestamp_idx: torch.Tensor,
+        mint_ids: torch.Tensor,
+        base_margin: float = 0.05,
+        margin_scale: float = 0.02,
+    ) -> torch.Tensor:
+        """
+        Weighted pairwise hinge: rank earlier exits higher when the next 10 bars are worse.
+        Weight per sample = sum_k (depth_weight * signed_return_k), negatives increase weight, positives reduce.
+        """
+        if first10_returns.numel() == 0 or exit_confidence.numel() == 0:
+            return torch.zeros((), device=exit_confidence.device, dtype=exit_confidence.dtype)
+
+        # Ensure shapes
+        if exit_confidence.dim() > 1:
+            exit_conf = exit_confidence.squeeze(-1)
+        else:
+            exit_conf = exit_confidence
+
+        n_steps = first10_returns.shape[-1]
+        device = exit_conf.device
+        weights = torch.zeros_like(exit_conf)
+        for k in range(n_steps):
+            depth = float(11 - (k + 1))  # 10->1 weighting
+            r = first10_returns[:, k].to(device)
+            weights = weights + torch.where(r < 0, torch.abs(r) * depth, -r * depth)
+
+        pos_weights = torch.clamp(weights, min=0.0)
+        if torch.all(pos_weights == 0):
+            return torch.zeros((), device=device, dtype=exit_conf.dtype)
+
+        # Sort by time within each mint to form valid earlier/later pairs
+        order = torch.argsort(timestamp_idx.to(device).squeeze())
+        exit_conf = exit_conf[order]
+        pos_weights = pos_weights[order]
+        mint_ids = mint_ids.to(device)[order]
+
+        loss = torch.tensor(0.0, device=device, dtype=exit_conf.dtype)
+        count = 0
+        B = exit_conf.shape[0]
+        for i in range(B):
+            wi = pos_weights[i]
+            if wi <= 0:
+                continue
+            for j in range(i + 1, B):
+                if mint_ids[j] != mint_ids[i]:
+                    continue
+                wj = pos_weights[j]
+                if wi <= wj:
+                    continue
+                margin = base_margin + margin_scale * wi
+                diff = exit_conf[i] - exit_conf[j]
+                loss = loss + F.relu(margin - diff)
+                count += 1
+
+        if count == 0:
+            return torch.zeros((), device=device, dtype=exit_conf.dtype)
+        return loss / count
+
     def risk_assessment_loss(self, risk_logits, actual_negative):
         target = actual_negative.to(dtype=risk_logits.dtype, device=risk_logits.device)
         if risk_logits.dim() > target.dim():
@@ -722,7 +796,7 @@ class ROIOptimizedLoss(nn.Module):
         parts: Dict[str, float] = {}
 
         if self.phase == "setup":
-            w_roi = w_exit = w_exit_conf = w_early = w_return_policy = w_risk = w_conf = w_qr = w_positive = w_timing = 0.0
+            w_roi = w_exit = w_exit_conf = w_early = w_return_policy = w_risk = w_conf = w_qr = w_positive = w_timing = w_pair = 0.0
             w_setup = self.base_w_setup
         else:
             w_roi = self.base_w_roi
@@ -733,6 +807,7 @@ class ROIOptimizedLoss(nn.Module):
             w_risk = self.base_w_risk
             w_conf = self.base_w_conf
             w_qr = self.base_w_qr
+            w_pair = self.base_w_pairwise
             w_positive = self.base_w_positive
             w_timing = self.base_w_timing
             w_setup = self.base_w_setup * self.setup_scale
@@ -794,6 +869,17 @@ class ROIOptimizedLoss(nn.Module):
             exit_conf_loss = self.entry_timing_loss(exit_conf, should_exit)
             total = total + w_exit_conf * exit_conf_loss
             parts['exit_conf_focal'] = float(exit_conf_loss.item())
+
+            # Pairwise ranking to favor earlier exits when next 10 bars look worse
+            if w_pair > 0 and 'first10_returns' in targets and 'timestamp_idx' in targets and 'mint_id' in batch:
+                pw_loss = self.exit_pairwise_loss(
+                    exit_confidence=exit_conf,
+                    first10_returns=targets['first10_returns'],
+                    timestamp_idx=targets['timestamp_idx'],
+                    mint_ids=batch['mint_id'],
+                )
+                total = total + w_pair * pw_loss
+                parts['exit_pairwise'] = float(pw_loss.item())
 
         if (w_return_policy > 0 and exit_probs is not None and 'roi_step_returns' in targets):
             step_returns = targets['roi_step_returns'].to(exit_probs.device, exit_probs.dtype)

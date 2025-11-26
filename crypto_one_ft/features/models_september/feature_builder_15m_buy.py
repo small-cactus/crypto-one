@@ -22,8 +22,9 @@ import json
 import math
 import sys
 import time
+from bisect import bisect_left, bisect_right
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import pandas as pd
@@ -101,6 +102,11 @@ ATTN_RECENT_WEIGHT = 1.0
 ROI_FLOOR_ABS_PRICE = 1e-4
 STRUCT_LOW_LOOKBACK = 96          # 24 hours of 15m candles
 STRUCT_SUPPORT_WINDOW = 5000      # structural support/resistance lookback (15m * 5000 ≈ 52 days)
+STRUCT_SUPPORT_LEFT_BARS = 3      # pivot-left for recent highs/lows (matches Pine script)
+STRUCT_SUPPORT_RIGHT_BARS = 3     # pivot-right for recent highs/lows (matches Pine script)
+STRUCT_SUPPORT_CLUSTER_BARS = 30  # merge pivots that are within this many bars
+STRUCT_SUPPORT_MAX_LEVELS = 20    # max levels to retain per side
+STRUCT_SUPPORT_MAX_PCT = 0.10     # only consider levels within ±10% of current close
 LINFIT_WINDOW = 60
 
 # Setup-vector columns sourced from engineer_features
@@ -351,102 +357,17 @@ def add_recent_low_features(candles: pd.DataFrame, lookback: int = STRUCT_LOW_LO
     candles["recent_low_price_raw"] = struct_price
 
 
-def _compress_extrema(
-    values: np.ndarray,
-    spacing: int,
-    merge_pct: float,
-    is_low: bool,
-) -> Tuple[List[int], List[float]]:
-    """Return chronologically compressed extrema respecting spacing and merge rules."""
-    idxs: List[int] = []
-    vals: List[float] = []
-    comp: Callable[[float, float], bool] = (lambda a, b: a < b) if is_low else (lambda a, b: a > b)
-
-    for i, v in enumerate(values):
-        if not np.isfinite(v):
-            continue
-        if not idxs:
-            idxs.append(i)
-            vals.append(float(v))
-            continue
-        if i - idxs[-1] < spacing:
-            if comp(float(v), vals[-1]):
-                idxs[-1] = i
-                vals[-1] = float(v)
-        else:
-            idxs.append(i)
-            vals.append(float(v))
-
-    merged_idx: List[int] = []
-    merged_val: List[float] = []
-    for i, v in zip(idxs, vals):
-        if not merged_idx:
-            merged_idx.append(i)
-            merged_val.append(v)
-            continue
-        prev_v = merged_val[-1]
-        if abs(v - prev_v) <= merge_pct * prev_v:
-            if comp(v, prev_v):
-                merged_idx[-1] = i
-                merged_val[-1] = v
-        else:
-            merged_idx.append(i)
-            merged_val.append(v)
-    return merged_idx, merged_val
-
-
-def _nearest_level_distance(
-    close_price: float,
-    start_idx: int,
-    end_idx: int,
-    extrema_idx: List[int],
-    extrema_val: List[float],
-    price_tolerance: float,
-    is_low: bool,
-) -> Tuple[float, float]:
-    """Return (distance_pct, anchor_price) for nearest qualifying level, or (0, 0) if none."""
-    if close_price <= 0 or not extrema_idx:
-        return 0.0, 0.0
-    import bisect
-
-    lo = bisect.bisect_left(extrema_idx, start_idx)
-    hi = bisect.bisect_right(extrema_idx, end_idx)
-    if lo >= hi:
-        return 0.0, 0.0
-
-    lower_bound = close_price * (1 - price_tolerance)
-    upper_bound = close_price * (1 + price_tolerance)
-
-    best_dist = float("inf")
-    best_price = 0.0
-    for idx, price in zip(extrema_idx[lo:hi], extrema_val[lo:hi]):
-        if not np.isfinite(price):
-            continue
-        if price < lower_bound or price > upper_bound:
-            continue
-        dist = abs(price - close_price) / close_price
-        if dist < best_dist:
-            best_dist = dist
-            best_price = price
-
-    if best_price == 0.0:
-        return 0.0, 0.0
-    signed_dist_pct = (best_price - close_price) / close_price * 100.0
-    return float(np.clip(signed_dist_pct, -50.0, 300.0)), float(best_price)
-
-
 def add_support_resistance_features(
     candles: pd.DataFrame,
     *,
     lookback: int = STRUCT_SUPPORT_WINDOW,
-    spacing: int = 30,
-    merge_pct: float = 0.01,
-    price_tolerance: float = 0.15,
+    left_bars: int = STRUCT_SUPPORT_LEFT_BARS,
+    right_bars: int = STRUCT_SUPPORT_RIGHT_BARS,
+    cluster_bars: int = STRUCT_SUPPORT_CLUSTER_BARS,
+    max_levels: int = STRUCT_SUPPORT_MAX_LEVELS,
+    max_pct: float = STRUCT_SUPPORT_MAX_PCT,
 ) -> None:
-    """
-    Compute nearest support (lowest low) and resistance (highest high) distances
-    for each candle using the preceding `lookback` window.
-    """
+    """TradingView-style pivot clustering for recent highs/lows (see provided Pine script)."""
     n = len(candles)
     if n == 0:
         candles["support_dist_pct"] = np.zeros(0, dtype=np.float32)
@@ -461,32 +382,124 @@ def add_support_resistance_features(
     if lows is None or highs is None or closes is None:
         raise KeyError("low_raw, high_raw, close_raw required for support/resistance features")
 
-    low_vals = lows.to_numpy(dtype=np.float32)
     high_vals = highs.to_numpy(dtype=np.float32)
+    low_vals = lows.to_numpy(dtype=np.float32)
     close_vals = closes.to_numpy(dtype=np.float32)
 
-    low_idx, low_ext = _compress_extrema(low_vals, spacing=spacing, merge_pct=merge_pct, is_low=True)
-    high_idx, high_ext = _compress_extrema(high_vals, spacing=spacing, merge_pct=merge_pct, is_low=False)
+    def _pivot_series(values: np.ndarray, is_high: bool) -> np.ndarray:
+        pivots = np.full_like(values, np.nan, dtype=np.float32)
+        if len(values) == 0:
+            return pivots
+        for idx in range(left_bars, len(values) - right_bars):
+            window = values[idx - left_bars : idx + right_bars + 1]
+            if not np.all(np.isfinite(window)):
+                continue
+            center = values[idx]
+            left_slice = window[:left_bars]
+            right_slice = window[left_bars + 1 :]
+            if is_high:
+                if center > np.max(left_slice) and center > np.max(right_slice) and center >= np.max(window):
+                    pivots[idx] = center
+            else:
+                if center < np.min(left_slice) and center < np.min(right_slice) and center <= np.min(window):
+                    pivots[idx] = center
+        return pivots
+
+    pivot_high = _pivot_series(high_vals, is_high=True)
+    pivot_low = _pivot_series(low_vals, is_high=False)
+
+    pivot_high_idx = np.where(np.isfinite(pivot_high))[0]
+    pivot_high_px = pivot_high[pivot_high_idx]
+    pivot_low_idx = np.where(np.isfinite(pivot_low))[0]
+    pivot_low_px = pivot_low[pivot_low_idx]
 
     support_dist = np.zeros(n, dtype=np.float32)
     resistance_dist = np.zeros(n, dtype=np.float32)
     support_price = np.zeros(n, dtype=np.float32)
     resistance_price = np.zeros(n, dtype=np.float32)
 
-    for i in range(n):
-        start = max(0, i - lookback + 1)
-        end = i
-        close_price = float(close_vals[i])
-        supp_d, supp_p = _nearest_level_distance(
-            close_price, start, end, low_idx, low_ext, price_tolerance, is_low=True
-        )
-        res_d, res_p = _nearest_level_distance(
-            close_price, start, end, high_idx, high_ext, price_tolerance, is_low=False
-        )
-        support_dist[i] = supp_d
-        resistance_dist[i] = res_d
-        support_price[i] = supp_p
-        resistance_price[i] = res_p
+    for bar_idx in range(n):
+        close_price = float(close_vals[bar_idx])
+        if not np.isfinite(close_price) or close_price <= 0:
+            continue
+
+        max_offset = min(lookback - 1, max(0, bar_idx - 1))
+        window_start = max(0, bar_idx - max_offset)
+
+        hi_lo = bisect_left(pivot_high_idx, window_start)
+        hi_hi = bisect_right(pivot_high_idx, bar_idx)
+        lo_lo = bisect_left(pivot_low_idx, window_start)
+        lo_hi = bisect_right(pivot_low_idx, bar_idx)
+
+        kept_hi_idx: List[int] = []
+        kept_hi_px: List[float] = []
+        kept_lo_idx: List[int] = []
+        kept_lo_px: List[float] = []
+        found_high = 0
+        found_low = 0
+
+        hi_ptr = hi_hi - 1
+        lo_ptr = lo_hi - 1
+        max_allowed = close_price * (1.0 + max_pct)
+        min_allowed = close_price * (1.0 - max_pct)
+
+        while hi_ptr >= hi_lo or lo_ptr >= lo_lo:
+            next_high_idx = pivot_high_idx[hi_ptr] if hi_ptr >= hi_lo else -1
+            next_low_idx = pivot_low_idx[lo_ptr] if lo_ptr >= lo_lo else -1
+            next_idx = max(next_high_idx, next_low_idx)
+            if next_idx < 0:
+                break
+
+            if next_high_idx == next_idx:
+                price = float(pivot_high_px[hi_ptr])
+                if price > close_price and price <= max_allowed and found_high < max_levels:
+                    merged = False
+                    for j, existing_idx in enumerate(kept_hi_idx):
+                        if abs(next_high_idx - existing_idx) <= cluster_bars:
+                            merged = True
+                            if price > kept_hi_px[j]:
+                                kept_hi_idx[j] = next_high_idx
+                                kept_hi_px[j] = price
+                            break
+                    if not merged:
+                        kept_hi_idx.append(next_high_idx)
+                        kept_hi_px.append(price)
+                    found_high += 1
+                hi_ptr -= 1
+
+            if next_low_idx == next_idx:
+                price = float(pivot_low_px[lo_ptr])
+                if price < close_price and price >= min_allowed and found_low < max_levels:
+                    merged = False
+                    for j, existing_idx in enumerate(kept_lo_idx):
+                        if abs(next_low_idx - existing_idx) <= cluster_bars:
+                            merged = True
+                            if price < kept_lo_px[j]:
+                                kept_lo_idx[j] = next_low_idx
+                                kept_lo_px[j] = price
+                            break
+                    if not merged:
+                        kept_lo_idx.append(next_low_idx)
+                        kept_lo_px.append(price)
+                    found_low += 1
+                lo_ptr -= 1
+
+            if found_high >= max_levels and found_low >= max_levels:
+                break
+
+        if kept_lo_px:
+            diffs = np.abs(np.array(kept_lo_px, dtype=np.float32) - close_price)
+            best_idx = int(np.argmin(diffs))
+            best_price = float(kept_lo_px[best_idx])
+            support_price[bar_idx] = best_price
+            support_dist[bar_idx] = (best_price - close_price) / close_price * 100.0
+
+        if kept_hi_px:
+            diffs = np.abs(np.array(kept_hi_px, dtype=np.float32) - close_price)
+            best_idx = int(np.argmin(diffs))
+            best_price = float(kept_hi_px[best_idx])
+            resistance_price[bar_idx] = best_price
+            resistance_dist[bar_idx] = (best_price - close_price) / close_price * 100.0
 
     candles["support_dist_pct"] = support_dist
     candles["resistance_dist_pct"] = resistance_dist

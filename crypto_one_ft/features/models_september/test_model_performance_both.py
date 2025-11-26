@@ -3020,6 +3020,10 @@ def _evaluate_grid_combo(
     trimmed_mean_roi = float(trimmed(returns, 0.10))
     median_roi = float(np.nanmedian(returns))
     positive_rate = float((returns > 0).mean())
+    pos_sum = float(np.nansum(returns[returns > 0]))
+    neg_sum = float(np.nansum(returns[returns < 0]))
+    denom = abs(neg_sum)
+    profit_factor = pos_sum / denom if denom > 0 else (float("inf") if pos_sum > 0 else 0.0)
 
     buy_metrics = _compute_threshold_metrics_from_arrays(buy_scores, buy_labels, buy_thresh)
     sell_metrics = _compute_threshold_metrics_from_arrays(sell_scores, sell_labels, sell_thresh)
@@ -3062,6 +3066,7 @@ def _evaluate_grid_combo(
         "trimmed_mean_roi": trimmed_mean_roi,
         "median_roi": median_roi,
         "positive_rate": positive_rate,
+        "profit_factor": profit_factor,
         "avg_hold_minutes": avg_hold_minutes,
         "avg_win_hold_minutes": avg_win_hold_minutes,
         "avg_loss_hold_minutes": avg_loss_hold_minutes,
@@ -3137,6 +3142,25 @@ def _grid_worker_task(args: Tuple[int, float, float]) -> Tuple[int, Optional[Dic
         sell_labels=state["sell_labels"],
     )
     return idx, row, logs
+
+
+def _df_to_records(df: pd.DataFrame) -> List[Dict[str, Any]]:
+    if df is None or df.empty:
+        return []
+    out_records: List[Dict[str, Any]] = []
+    for rec in df.to_dict(orient="records"):
+        clean = {}
+        for k, v in rec.items():
+            if isinstance(v, pd.Timestamp):
+                clean[k] = v.isoformat()
+            elif isinstance(v, (np.floating, np.integer)):
+                clean[k] = float(v)
+            elif isinstance(v, (np.bool_, bool)):
+                clean[k] = bool(v)
+            else:
+                clean[k] = v
+        out_records.append(clean)
+    return out_records
 
 
 def grid_search(
@@ -5248,6 +5272,12 @@ def parse_args() -> argparse.Namespace:
             "and fall back to --adaptive-summary-lookback/--adaptive-summary-step."
         ),
     )
+    parser.add_argument(
+        "--trade-output",
+        type=Path,
+        default=Path(__file__).resolve().parent / "trade_output.json",
+        help="Write machine-readable results (JSON/JSON.gz) with trades, candles, thresholds, and metrics.",
+    )
     args = parser.parse_args()
     if not (0.0 < args.dataset_percent <= 100.0):
         parser.error("--dataset-percent must be in the (0, 100] range.")
@@ -5517,6 +5547,20 @@ def main() -> None:
         max_workers=args.grid_workers,
     )
 
+    pf_best: Optional[Dict[str, Any]] = None
+    if isinstance(grid, pd.DataFrame) and not grid.empty and "profit_factor" in grid.columns:
+        pf_grid = grid.replace([np.inf, -np.inf], np.nan)
+        pf_grid = pf_grid[np.isfinite(pf_grid["profit_factor"])]
+        if not pf_grid.empty:
+            max_total_roi = float(np.nanmax(pf_grid["total_roi"]))
+            roi_floor = 0.70 * max_total_roi
+            pf_grid = pf_grid[pf_grid["total_roi"] >= roi_floor]
+            if not pf_grid.empty:
+                pf_best = pf_grid.sort_values(
+                    ["profit_factor", "total_roi"],
+                    ascending=[False, False],
+                ).iloc[0].to_dict()
+
     stage.update(ratio=STACKED_START, detail="stacked grid search")
 
     def _stacked_progress(done: int, total: int) -> None:
@@ -5630,6 +5674,35 @@ def main() -> None:
         summary["threshold_closed_hits"] = summary["trades"]
         summary["threshold_suppressed_hits"] = suppressed
     print_summary(summary, buy_thresh, sell_thresh)
+
+    # Profit-factor-optimal thresholds (from grid)
+    if pf_best is not None:
+        pf_buy = float(pf_best.get("buy_threshold", buy_thresh))
+        pf_sell = float(pf_best.get("sell_threshold", sell_thresh))
+        pf_df, pf_open = _simulate_trades(pred_df, pf_buy, pf_sell)
+        if pf_df.empty:
+            print(header("Profit Factor-Optimal Trade Summary"))
+            print("  ⚠️ Profit-factor grid winner produced no completed trades in this window.")
+        else:
+            pf_summary = summarize_trades(
+                pf_df,
+                buy_aligned=buy_aligned,
+                buy_threshold=pf_buy,
+                sell_aligned=sell_aligned,
+                sell_threshold=pf_sell,
+            )
+            print_summary(pf_summary, pf_buy, pf_sell, title="Profit Factor-Optimal Trade Summary")
+            if pf_open:
+                pf_ts = format_timestamp(pf_open["buy_timestamp"])
+                print(
+                    "  • Open trade pending since {ts} | entry {price:.4f} | hold {hold:.1f} min".format(
+                        ts=pf_ts,
+                        price=pf_open["entry_price"],
+                        hold=pf_open["hold_minutes"],
+                    )
+                )
+    else:
+        pf_summary = None
 
     # If explicit CLI thresholds were provided, always show their trade summary
     # even when the operating thresholds come from grid search.
@@ -5802,6 +5875,35 @@ def main() -> None:
         args.stacked_debug_log.parent.mkdir(parents=True, exist_ok=True)
         pd.DataFrame(stacked_debug_events).to_csv(args.stacked_debug_log, index=False)
         print(f"Stacked debug log written to {args.stacked_debug_log}")
+
+    # Optional machine-readable export
+    if args.trade_output:
+        output_path = Path(args.trade_output)
+        payload: Dict[str, Any] = {
+            "thresholds": {
+                "buy": buy_thresh,
+                "sell": sell_thresh,
+                "source": threshold_source,
+            },
+            "summary": summary,
+            "profit_factor_optimal": pf_summary,
+            "grid_best": best,
+            "grid_profit_factor_best": pf_best,
+            "trades": _df_to_records(trade_df),
+            "candles": _df_to_records(pred_df),
+        }
+        try:
+            if str(output_path).endswith(".gz"):
+                import gzip
+
+                with gzip.open(output_path, "wt", encoding="utf-8") as f:
+                    json.dump(payload, f)
+            else:
+                with open(output_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False)
+            print(f"\nSaved trade output to {output_path}")
+        except Exception as exc:  # noqa: BLE001
+            print(c(f"⚠️ Failed to write trade output to {output_path}: {exc}", YELLOW))
 
     print_top_table(grid, title="Threshold Grid Top Picks")
     print_recall_leader_summary(grid, title="Recall-Focused Threshold Leaders")

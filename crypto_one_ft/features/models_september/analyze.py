@@ -4,6 +4,7 @@
 import os
 import json
 import math
+from bisect import bisect_left, bisect_right
 from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -482,6 +483,127 @@ def time_cyc_features(ts):
         "time_hour": dt.dt.hour.astype(int),
     })
 
+
+def compute_filtered_sr_levels(
+    high: np.ndarray,
+    low: np.ndarray,
+    close: np.ndarray,
+    *,
+    target_idx: Optional[int] = None,
+    lookback: int = 5000,
+    left_bars: int = 3,
+    right_bars: int = 3,
+    cluster_bars: int = 30,
+    max_levels: int = 20,
+    max_pct: float = 0.10,
+) -> List[Dict[str, float]]:
+    """Replicate the provided Pine pivot script to obtain clustered highs/lows near the last bar."""
+    high_arr = np.asarray(high, dtype=np.float64)
+    low_arr = np.asarray(low, dtype=np.float64)
+    close_arr = np.asarray(close, dtype=np.float64)
+    n = len(high_arr)
+    if n == 0:
+        return []
+    if target_idx is None:
+        target_idx = n - 1
+    if target_idx < 0 or target_idx >= n:
+        return []
+
+    pivot_high = np.full(n, np.nan, dtype=np.float64)
+    pivot_low = np.full(n, np.nan, dtype=np.float64)
+    for idx in range(left_bars, n - right_bars):
+        if np.all(np.isfinite(high_arr[idx - left_bars : idx + right_bars + 1])):
+            center = high_arr[idx]
+            left_slice = high_arr[idx - left_bars : idx]
+            right_slice = high_arr[idx + 1 : idx + right_bars + 1]
+            if center > left_slice.max() and center > right_slice.max():
+                pivot_high[idx] = center
+        if np.all(np.isfinite(low_arr[idx - left_bars : idx + right_bars + 1])):
+            center = low_arr[idx]
+            left_slice = low_arr[idx - left_bars : idx]
+            right_slice = low_arr[idx + 1 : idx + right_bars + 1]
+            if center < left_slice.min() and center < right_slice.min():
+                pivot_low[idx] = center
+
+    pivot_high_idx = np.where(np.isfinite(pivot_high))[0]
+    pivot_high_px = pivot_high[pivot_high_idx]
+    pivot_low_idx = np.where(np.isfinite(pivot_low))[0]
+    pivot_low_px = pivot_low[pivot_low_idx]
+
+    close_price = float(close_arr[target_idx])
+    if not math.isfinite(close_price) or close_price <= 0:
+        return []
+
+    max_offset = min(lookback - 1, max(0, target_idx - 1))
+    window_start = max(0, target_idx - max_offset)
+    hi_lo = bisect_left(pivot_high_idx, window_start)
+    hi_hi = bisect_right(pivot_high_idx, target_idx)
+    lo_lo = bisect_left(pivot_low_idx, window_start)
+    lo_hi = bisect_right(pivot_low_idx, target_idx)
+
+    kept_hi_idx: List[int] = []
+    kept_hi_px: List[float] = []
+    kept_lo_idx: List[int] = []
+    kept_lo_px: List[float] = []
+    found_high = 0
+    found_low = 0
+
+    hi_ptr = hi_hi - 1
+    lo_ptr = lo_hi - 1
+    max_allowed = close_price * (1.0 + max_pct)
+    min_allowed = close_price * (1.0 - max_pct)
+
+    while hi_ptr >= hi_lo or lo_ptr >= lo_lo:
+        next_high_idx = pivot_high_idx[hi_ptr] if hi_ptr >= hi_lo else -1
+        next_low_idx = pivot_low_idx[lo_ptr] if lo_ptr >= lo_lo else -1
+        next_idx = max(next_high_idx, next_low_idx)
+        if next_idx < 0:
+            break
+
+        if next_high_idx == next_idx:
+            price = float(pivot_high_px[hi_ptr])
+            if price > close_price and price <= max_allowed and found_high < max_levels:
+                merged = False
+                for j, existing_idx in enumerate(kept_hi_idx):
+                    if abs(next_high_idx - existing_idx) <= cluster_bars:
+                        merged = True
+                        if price > kept_hi_px[j]:
+                            kept_hi_idx[j] = next_high_idx
+                            kept_hi_px[j] = price
+                        break
+                if not merged:
+                    kept_hi_idx.append(next_high_idx)
+                    kept_hi_px.append(price)
+                found_high += 1
+            hi_ptr -= 1
+
+        if next_low_idx == next_idx:
+            price = float(pivot_low_px[lo_ptr])
+            if price < close_price and price >= min_allowed and found_low < max_levels:
+                merged = False
+                for j, existing_idx in enumerate(kept_lo_idx):
+                    if abs(next_low_idx - existing_idx) <= cluster_bars:
+                        merged = True
+                        if price < kept_lo_px[j]:
+                            kept_lo_idx[j] = next_low_idx
+                            kept_lo_px[j] = price
+                        break
+                if not merged:
+                    kept_lo_idx.append(next_low_idx)
+                    kept_lo_px.append(price)
+                found_low += 1
+            lo_ptr -= 1
+
+        if found_high >= max_levels and found_low >= max_levels:
+            break
+
+    levels: List[Dict[str, float]] = []
+    for idx, price in zip(kept_hi_idx, kept_hi_px):
+        levels.append({"start_idx": int(idx), "price": float(price), "side": "res"})
+    for idx, price in zip(kept_lo_idx, kept_lo_px):
+        levels.append({"start_idx": int(idx), "price": float(price), "side": "sup"})
+    return sorted(levels, key=lambda x: x["start_idx"])
+
 def engineer_features(df, cfg=None):
     if cfg is None:
         cfg = {}
@@ -669,10 +791,11 @@ class BarRecord:
     markers: List[Tuple[int, str]] = field(default_factory=list)
 
 class FeatureChart:
-    def __init__(self, records, legend_lines, trade_segments=None, trade_index_list=None):
+    def __init__(self, records, legend_lines, trade_segments=None, trade_index_list=None, sr_levels=None):
         self.records = records
         self.legend_lines = list(legend_lines or [])
         self.trade_segments = trade_segments or []
+        self.sr_levels = sr_levels or []
         self.mode = "candles"
         self.w, self.h = 1280, 900
         self.left, self.right = 80, 120
@@ -724,14 +847,21 @@ class FeatureChart:
             self.legend_lines.append(f"{key}: toggle {item['label']}")
         self.legend_lines.append("LL markers: blue=buy low, orange=sell low")
         self.legend_lines.append("Support/Res markers: teal=nearest support, magenta=nearest resistance")
+        self.legend_lines.append("SR lines: dashed blue = clustered highs, dashed purple = clustered lows")
         self.show_low_markers = True
         self.show_sr_markers = True
+        self.show_sr_lines = True
 
     def _current_trade_index(self) -> Optional[int]:
         if not self.trade_indices:
             return None
         self.current_trade_ptr %= len(self.trade_indices)
         return self.trade_indices[self.current_trade_ptr]
+
+    def _compute_sr_levels(self, i0: int, i1: int):
+        if not self.sr_levels:
+            return []
+        return [lvl for lvl in self.sr_levels if lvl.get("start_idx", 0) < i1]
 
     def _nudge_trade(self, delta: int) -> None:
         if not self.trade_indices:
@@ -919,6 +1049,23 @@ class FeatureChart:
         import pygame
 
         width = max(1, int((self.w - self.left - self.right) / max(1, (i1 - i0)) * 0.7))
+        # Persistent dashed SR lines computed with pivot clustering (similar to Pine example)
+        if self.show_sr_lines:
+            levels = self._compute_sr_levels(i0, i1)
+            x_end = self.w - self.right
+            for level in levels:
+                y = self._py_from_price(level["price"], lo, hi)
+                color = (70, 120, 255) if level["side"] == "res" else (170, 110, 240)
+                x0 = self._px_from_index(level["start_idx"], i0, i1)
+                for dash_x in np.arange(x0, x_end, 10):
+                    pygame.draw.line(
+                        surf,
+                        color,
+                        (dash_x, y),
+                        (min(dash_x + 5, x_end), y),
+                        width=2,
+                    )
+
         for idx in range(i0, i1):
             rec = self.records[idx]
             if not all(math.isfinite(val) for val in (rec.open, rec.close, rec.high, rec.low)):
@@ -1065,52 +1212,52 @@ class FeatureChart:
                 ]
                 pygame.draw.polygon(surf, (23, 190, 207), pts)
                 pygame.draw.polygon(surf, (11, 58, 64), pts, 1)
-            if self.show_overlay and rec.sfp_dn:
-                pts = [
-                    (int(x), int(low_y) + 12),
-                    (int(x) - 8, int(low_y)),
-                    (int(x) + 8, int(low_y)),
-                ]
-                pygame.draw.polygon(surf, (255, 152, 150), pts)
-                pygame.draw.polygon(surf, (87, 33, 31), pts, 1)
-            buy_markers = [m for m in rec.markers if m[1] == "buy" and (allowed_trades is None or m[0] in allowed_trades)]
-            sell_markers = [m for m in rec.markers if m[1] == "sell" and (allowed_trades is None or m[0] in allowed_trades)]
-            if buy_markers:
-                pts = [
-                    (int(x), int(low_y) + 22),
-                    (int(x) - 7, int(low_y) + 4),
-                    (int(x) + 7, int(low_y) + 4),
-                ]
-                pygame.draw.polygon(surf, (60, 200, 120), pts)
-                pygame.draw.polygon(surf, (18, 60, 36), pts, 1)
-                if self.show_low_markers and math.isfinite(rec.recent_low_price):
-                    low_ref_y = self._py_from_price(rec.recent_low_price, lo, hi)
-                    self._draw_low_marker(surf, x, low_ref_y, (40, 120, 255), "LL")
-                if self.show_sr_markers:
-                    if math.isfinite(rec.support_price):
-                        supp_y = self._py_from_price(rec.support_price, lo, hi)
-                        self._draw_sr_marker(surf, x, supp_y, (10, 190, 190), "SUP")
-                    if math.isfinite(rec.resistance_price):
-                        res_y = self._py_from_price(rec.resistance_price, lo, hi)
-                        self._draw_sr_marker(surf, x, res_y, (220, 120, 220), "RES")
-            if sell_markers:
-                pts = [
-                    (int(x), int(high_y) - 22),
-                    (int(x) - 7, int(high_y) - 4),
-                    (int(x) + 7, int(high_y) - 4),
-                ]
-                pygame.draw.polygon(surf, (220, 90, 90), pts)
-                pygame.draw.polygon(surf, (70, 28, 28), pts, 1)
-                if self.show_low_markers and math.isfinite(rec.recent_low_price):
-                    low_ref_y = self._py_from_price(rec.recent_low_price, lo, hi)
-                    self._draw_low_marker(surf, x, low_ref_y, (240, 140, 60), "LL")
-                if self.show_sr_markers:
-                    if math.isfinite(rec.support_price):
-                        supp_y = self._py_from_price(rec.support_price, lo, hi)
-                        self._draw_sr_marker(surf, x, supp_y, (10, 190, 190), "SUP")
-                    if math.isfinite(rec.resistance_price):
-                        res_y = self._py_from_price(rec.resistance_price, lo, hi)
-                        self._draw_sr_marker(surf, x, res_y, (220, 120, 220), "RES")
+        if self.show_overlay and rec.sfp_dn:
+            pts = [
+                (int(x), int(low_y) + 12),
+                (int(x) - 8, int(low_y)),
+                (int(x) + 8, int(low_y)),
+            ]
+            pygame.draw.polygon(surf, (255, 152, 150), pts)
+            pygame.draw.polygon(surf, (87, 33, 31), pts, 1)
+        buy_markers = [m for m in rec.markers if m[1] == "buy" and (allowed_trades is None or m[0] in allowed_trades)]
+        sell_markers = [m for m in rec.markers if m[1] == "sell" and (allowed_trades is None or m[0] in allowed_trades)]
+        if buy_markers:
+            pts = [
+                (int(x), int(low_y) + 22),
+                (int(x) - 7, int(low_y) + 4),
+                (int(x) + 7, int(low_y) + 4),
+            ]
+            pygame.draw.polygon(surf, (60, 200, 120), pts)
+            pygame.draw.polygon(surf, (18, 60, 36), pts, 1)
+            if self.show_low_markers and math.isfinite(rec.recent_low_price):
+                low_ref_y = self._py_from_price(rec.recent_low_price, lo, hi)
+                self._draw_low_marker(surf, x, low_ref_y, (40, 120, 255), "LL")
+            if self.show_sr_markers:
+                if math.isfinite(rec.support_price):
+                    supp_y = self._py_from_price(rec.support_price, lo, hi)
+                    self._draw_sr_marker(surf, x, supp_y, (10, 190, 190), "SUP")
+                if math.isfinite(rec.resistance_price):
+                    res_y = self._py_from_price(rec.resistance_price, lo, hi)
+                    self._draw_sr_marker(surf, x, res_y, (220, 120, 220), "RES")
+        if sell_markers:
+            pts = [
+                (int(x), int(high_y) - 22),
+                (int(x) - 7, int(high_y) - 4),
+                (int(x) + 7, int(high_y) - 4),
+            ]
+            pygame.draw.polygon(surf, (220, 90, 90), pts)
+            pygame.draw.polygon(surf, (70, 28, 28), pts, 1)
+            if self.show_low_markers and math.isfinite(rec.recent_low_price):
+                low_ref_y = self._py_from_price(rec.recent_low_price, lo, hi)
+                self._draw_low_marker(surf, x, low_ref_y, (240, 140, 60), "LL")
+            if self.show_sr_markers:
+                if math.isfinite(rec.support_price):
+                    supp_y = self._py_from_price(rec.support_price, lo, hi)
+                    self._draw_sr_marker(surf, x, supp_y, (10, 190, 190), "SUP")
+                if math.isfinite(rec.resistance_price):
+                    res_y = self._py_from_price(rec.resistance_price, lo, hi)
+                    self._draw_sr_marker(surf, x, res_y, (220, 120, 220), "RES")
 
     def draw_volume_panel(self, surf, i0, i1):
         import pygame
@@ -1414,6 +1561,17 @@ def launch_pygame_viewer(price_df, feature_df, legend_lines, marker_df=None):
     feature_df = feature_df.reset_index(drop=True)
     price_df = price_df.reset_index(drop=True)
 
+    try:
+        sr_levels = compute_filtered_sr_levels(
+            price_df["high"].to_numpy(),
+            price_df["low"].to_numpy(),
+            price_df["close"].to_numpy(),
+        )
+        debug(f"Computed {len(sr_levels)} clustered SR levels for viewer")
+    except Exception as exc:  # noqa: BLE001
+        debug(f"Failed to compute SR levels: {exc}")
+        sr_levels = []
+
     def to_float(val):
         try:
             fval = float(val)
@@ -1528,7 +1686,7 @@ def launch_pygame_viewer(price_df, feature_df, legend_lines, marker_df=None):
             )
 
     try:
-        chart = FeatureChart(records, legend_lines, trade_segments, trade_index_list)
+        chart = FeatureChart(records, legend_lines, trade_segments, trade_index_list, sr_levels)
         chart.run()
     except RuntimeError as exc:
         print(str(exc))
