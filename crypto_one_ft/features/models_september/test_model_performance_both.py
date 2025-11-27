@@ -92,6 +92,21 @@ ADAPTIVE_PERIOD_GRID_DEFAULT = (
     (1500, 300),
 )
 
+# Features observed as zero in the provided reference snippet; handy for targeted zero-out testing.
+SNIPPET_ZERO_FEATURES = [
+    "number_of_trades",
+    "taker_buy_base_asset_volume",
+    "taker_buy_quote_asset_volume",
+    "setup_cont_vol_atr_50",
+    "setup_cont_ema_dev_5",
+    "setup_cont_ema_dev_10",
+    "setup_cont_ema_dev_20",
+    "setup_cont_mom_macd_hist",
+    "setup_cont_pos_vs_bb_mid",
+    "setup_cont_pos_vs_kelt_mid",
+    "setup_cont_pos_vs_ema20",
+]
+
 _GRID_SEARCH_WORKER_STATE: Dict[str, Any] = {}
 
 
@@ -683,6 +698,50 @@ def _predict_with_zeroed_features(
                 dtype=dtype,
             )
     return _build_predictions_from_bundle(temp_bundle, outputs)
+
+
+def _force_zero_features_by_name(
+    mode: str,
+    predictions: Predictions,
+    model: Optional[torch.nn.Module],
+    feature_names: Iterable[str],
+    device: torch.device,
+    batch_size: int,
+    *,
+    dtype: torch.dtype = torch.float32,
+) -> Tuple[Predictions, List[str], List[str]]:
+    """Zero specific feature columns by name and re-run inference.
+
+    Returns updated predictions along with the lists of applied and missing feature names.
+    """
+
+    if model is None:
+        return predictions, [], list(feature_names)
+
+    available = _feature_names_for_mode(mode, predictions)
+    name_to_idx = {name: idx for idx, name in enumerate(available)}
+    indices: List[int] = []
+    applied: List[str] = []
+    missing: List[str] = []
+    for name in feature_names:
+        if name in name_to_idx:
+            applied.append(name)
+            indices.append(name_to_idx[name])
+        else:
+            missing.append(name)
+
+    if not indices:
+        return predictions, applied, missing
+
+    updated = _predict_with_zeroed_features(
+        predictions,
+        model,
+        indices,
+        device,
+        batch_size,
+        dtype=dtype,
+    )
+    return updated, applied, missing
 
 
 def _feature_names_for_mode(mode: str, predictions: Predictions) -> List[str]:
@@ -3163,6 +3222,33 @@ def _df_to_records(df: pd.DataFrame) -> List[Dict[str, Any]]:
     return out_records
 
 
+def _frame_with_features(
+    frame: pd.DataFrame,
+    buy_features: np.ndarray,
+    sell_features: np.ndarray,
+    buy_names: List[str],
+    sell_names: List[str],
+) -> List[Dict[str, Any]]:
+    records: List[Dict[str, Any]] = []
+    for i, rec in enumerate(frame.to_dict(orient="records")):
+        clean: Dict[str, Any] = {}
+        for k, v in rec.items():
+            if isinstance(v, pd.Timestamp):
+                clean[k] = v.isoformat()
+            elif isinstance(v, (np.floating, np.integer)):
+                clean[k] = float(v)
+            elif isinstance(v, (np.bool_, bool)):
+                clean[k] = bool(v)
+            else:
+                clean[k] = v
+        if 0 <= i < buy_features.shape[0]:
+            clean["buy_features"] = {n: float(v) for n, v in zip(buy_names, buy_features[i].tolist())}
+        if 0 <= i < sell_features.shape[0]:
+            clean["sell_features"] = {n: float(v) for n, v in zip(sell_names, sell_features[i].tolist())}
+        records.append(clean)
+    return records
+
+
 def grid_search(
     buy: Predictions,
     sell: Predictions,
@@ -5193,6 +5279,14 @@ def parse_args() -> argparse.Namespace:
         help="Hard cap on number of feature-zero combos to evaluate when using powerset mode (default: 2048).",
     )
     parser.add_argument(
+        "--zero-snippet-features",
+        action="store_true",
+        help=(
+            "Force to zero the subset of features that were zero in the reference snippet "
+            "(e.g. taker volumes, ATR50, MACD hist, BB/Kelt offsets) before evaluation."
+        ),
+    )
+    parser.add_argument(
         "--markers-path",
         type=Path,
         default=Path("trade_markers.parquet"),
@@ -5315,6 +5409,7 @@ def main() -> None:
     buy_model_ref: Optional[torch.nn.Module] = None
     sell_model_ref: Optional[torch.nn.Module] = None
     feature_zero_report: Optional[Dict[str, Any]] = None
+    forced_zero_features: Optional[Dict[str, Any]] = None
     precision_dtype = _precision_to_dtype(getattr(args, "precision", "fp32"))
 
     if args.unseen_inference:
@@ -5512,6 +5607,48 @@ def main() -> None:
             if line.strip().startswith("⚠️"):
                 print(f"    {line}")
         stage_idx += 1
+
+    if args.zero_snippet_features:
+        print(header("Snippet Zero Override"))
+        buy_preds, applied_buy_zeroes, missing_buy_zeroes = _force_zero_features_by_name(
+            "buy",
+            buy_preds,
+            buy_model_ref,
+            SNIPPET_ZERO_FEATURES,
+            device,
+            args.batch_size,
+            dtype=precision_dtype,
+        )
+        sell_preds, applied_sell_zeroes, missing_sell_zeroes = _force_zero_features_by_name(
+            "sell",
+            sell_preds,
+            sell_model_ref,
+            SNIPPET_ZERO_FEATURES,
+            device,
+            args.batch_size,
+            dtype=precision_dtype,
+        )
+        forced_zero_features = {
+            "requested": SNIPPET_ZERO_FEATURES,
+            "applied": {"buy": applied_buy_zeroes, "sell": applied_sell_zeroes},
+            "missing": {"buy": missing_buy_zeroes, "sell": missing_sell_zeroes},
+        }
+        print(
+            "  • Buy zeroed: "
+            + (", ".join(applied_buy_zeroes) if applied_buy_zeroes else "none")
+        )
+        print(
+            "  • Sell zeroed: "
+            + (", ".join(applied_sell_zeroes) if applied_sell_zeroes else "none")
+        )
+        if missing_buy_zeroes or missing_sell_zeroes:
+            print(
+                c(
+                    "  • Missing features: buy [" + ", ".join(missing_buy_zeroes or []) + "] | "
+                    "sell [" + ", ".join(missing_sell_zeroes or []) + "]",
+                    YELLOW,
+                )
+            )
 
     stage = ProgressStage(stage_idx, total_steps, "Grid search & thresholds")
     stage.start("aligning predictions")
@@ -6019,6 +6156,52 @@ def main() -> None:
             )
         )
 
+    # Optional machine-readable export with per-candle features + outputs
+    if args.trade_output:
+        output_path = Path(args.trade_output)
+        try:
+            buy_feat_names = _feature_names_for_mode("buy", buy_aligned)
+            sell_feat_names = _feature_names_for_mode("sell", sell_aligned)
+            buy_feat = buy_aligned.bundle.X[:, -1, 0, :]
+            sell_feat = sell_aligned.bundle.X[:, -1, 0, :]
+            frames = _frame_with_features(
+                pred_df,
+                buy_feat,
+                sell_feat,
+                buy_feat_names,
+                sell_feat_names,
+            )
+            payload_export: Dict[str, Any] = {
+                "thresholds": {
+                    "buy": buy_thresh,
+                    "sell": sell_thresh,
+                    "source": threshold_source,
+                },
+                "best": {
+                    "total_roi": best,
+                    "profit_factor_filtered": pf_best,
+                },
+                "summaries": {
+                    "operating": summary,
+                    "profit_factor_optimal": pf_summary,
+                    "stacked": stacked_summary if "stacked_summary" in locals() else None,
+                    "balanced": balanced_summary if "balanced_summary" in locals() else None,
+                },
+                "trades": _df_to_records(trade_df),
+                "frames": frames,
+            }
+            if str(output_path).endswith(".gz"):
+                import gzip
+
+                with gzip.open(output_path, "wt", encoding="utf-8") as f:
+                    json.dump(payload_export, f, default=str)
+            else:
+                with open(output_path, "w", encoding="utf-8") as f:
+                    json.dump(payload_export, f, ensure_ascii=False, default=str)
+            print(f"\nSaved trade output to {output_path}")
+        except Exception as exc:  # noqa: BLE001
+            print(c(f"⚠️ Failed to write trade output to {output_path}: {exc}", YELLOW))
+
     marker_path = export_trade_markers(pred_df, trade_df, args.markers_path)
     if marker_path:
         print(header("Marker Export"))
@@ -6092,6 +6275,7 @@ def main() -> None:
         "defaults": default_thresholds,
         "adaptive_summary": _serialize_adaptive_report(adaptive_report),
         "feature_zero_scan": feature_zero_report,
+        "forced_zero_features": forced_zero_features,
     }
     with args.output.open("w", encoding="utf-8") as fh:
         json.dump(payload, fh, indent=2, default=str)
