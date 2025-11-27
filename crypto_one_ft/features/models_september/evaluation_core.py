@@ -19,6 +19,7 @@ import json
 import numpy as np
 import pandas as pd
 import torch
+import os
 
 BUY_PREFIX = "sequence_features_15m_buy"
 SELL_PREFIX = "sequence_features_15m_sell"
@@ -318,6 +319,9 @@ def run_inference(
     batch_size: int = 256,
     progress_fn: Optional[Callable[[int, int], None]] = None,
     dtype: torch.dtype = torch.float32,
+    *,
+    sell_tp_weight: float = None,
+    sell_hazard_weight: float = None,
 ) -> Dict[str, np.ndarray]:
     logits_key = "roi_entry_confidence" if mode == "buy" else "roi_exit_confidence"
 
@@ -331,9 +335,18 @@ def run_inference(
         "setup_cont": "setup_cont",
         "quantiles": "roi_quantiles",
         "hazard_logits": "hazard_logits_30m",
+        "tp_logits": "tp_exit_logits",
+        "tp_probs": "tp_exit_probs",
+        "exit_probs": "exit_step_probs",
+        "hazard_probs": "hazard_probs_30m",
     }
 
     total = len(X)
+    tp_w = float(os.environ.get("SELL_TP_WEIGHT", 0.7)) if sell_tp_weight is None else float(sell_tp_weight)
+    hz_w = float(os.environ.get("SELL_HAZARD_WEIGHT", 0.3)) if sell_hazard_weight is None else float(sell_hazard_weight)
+    denom = max(tp_w + hz_w, 1e-6)
+    tp_w = tp_w / denom
+    hz_w = hz_w / denom
 
     with torch.no_grad():
         for start in range(0, total, batch_size):
@@ -343,7 +356,30 @@ def run_inference(
             out = model(seq, attention_weights=att)
             preds = out["predictions"]
 
-            outputs["logits"].append(preds[logits_key].cpu().numpy())
+            if mode == "sell":
+                base_exit = preds.get(logits_key, preds.get("tp_exit_confidence"))
+                base_prob = torch.sigmoid(base_exit).cpu().numpy() if base_exit is not None else np.zeros((len(seq),), dtype=np.float32)
+
+                tp_logit = preds.get("tp_exit_confidence", base_exit)
+                tp_prob = torch.sigmoid(tp_logit).cpu().numpy() if tp_logit is not None else base_prob
+
+                if "hazard_probs_30m" in preds:
+                    hz_prob = (1.0 - preds["hazard_probs_30m"][:, 0]).cpu().numpy()
+                elif "hazard_5m" in preds:
+                    hz_prob = preds["hazard_5m"].cpu().numpy()
+                else:
+                    hz_prob = np.zeros((len(seq),), dtype=np.float32)
+
+                combined = np.clip(tp_w * tp_prob + hz_w * hz_prob, 1e-6, 1 - 1e-6)
+                combined_logit = np.log(combined / (1.0 - combined))
+
+                outputs["logits"].append(combined_logit)
+                outputs.setdefault("tp_prob", []).append(tp_prob)
+                outputs.setdefault("hazard_prob", []).append(hz_prob)
+                outputs.setdefault("exit_prob", []).append(base_prob)
+                outputs.setdefault("combined_prob", []).append(combined)
+            else:
+                outputs["logits"].append(preds[logits_key].cpu().numpy())
             outputs["expected_roi"].append(preds["roi_expected_return"].cpu().numpy())
             outputs["risk_logit"].append(preds["roi_risk_probability"].cpu().numpy())
 

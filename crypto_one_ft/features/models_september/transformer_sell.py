@@ -411,6 +411,14 @@ class ROIOptimizedHead(nn.Module):
             nn.Dropout(0.05),
             nn.Linear(hidden_dim, self.exit_classes)
         )
+
+        # Take-profit head (Option A) -> logits over [censor, steps]
+        self.take_profit_head = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Dropout(0.05),
+            nn.Linear(hidden_dim, self.exit_classes)
+        )
         
         # Per-step positive mask logits (probability that ROI exceeds threshold)
         self.exit_positive_head = nn.Sequential(
@@ -472,6 +480,9 @@ class ROIOptimizedHead(nn.Module):
         exit_logits = self.exit_timing_head(u)                     # [B, exit_classes]
         exit_probs = F.softmax(exit_logits, dim=-1)
         positive_logits = self.exit_positive_head(u)               # [B, num_exit_steps]
+
+        tp_exit_logits = self.take_profit_head(u)                  # [B, exit_classes]
+        tp_exit_probs = F.softmax(tp_exit_logits, dim=-1)
         
         raw_roi = self.expected_roi_head(u).squeeze(-1)
         expected_roi = self.roi_scale * raw_roi + self.roi_bias
@@ -481,12 +492,18 @@ class ROIOptimizedHead(nn.Module):
         # Aggregate probability of exiting within horizon (class > 0)
         exit_within_prob = torch.clamp(1.0 - exit_probs[:, 0], 1e-6, 1.0 - 1e-6)
         exit_confidence_logit = torch.log(exit_within_prob) - torch.log(1.0 - exit_within_prob)
+
+        tp_within_prob = torch.clamp(1.0 - tp_exit_probs[:, 0], 1e-6, 1.0 - 1e-6)
+        tp_confidence_logit = torch.log(tp_within_prob) - torch.log(1.0 - tp_within_prob)
         
         return {
             'exit_step_logits': exit_logits,
             'exit_step_probs': exit_probs,
             'exit_step_positive_logits': positive_logits,
             'exit_confidence': exit_confidence_logit,
+            'tp_exit_logits': tp_exit_logits,
+            'tp_exit_probs': tp_exit_probs,
+            'tp_exit_confidence': tp_confidence_logit,
             'expected_roi': expected_roi,
             'risk_probability': risk_prob,
             'prediction_confidence': prediction_confidence

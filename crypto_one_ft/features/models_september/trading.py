@@ -3541,6 +3541,9 @@ class LiveTradingSession:
         self.args = args
         self.device = ensure_device(args.device)
         LOGGER.info("Using device %s", self.device)
+        self.sell_tp_weight = float(getattr(args, "sell_tp_weight", 0.7))
+        self.sell_hazard_weight = float(getattr(args, "sell_hazard_weight", 0.3))
+        LOGGER.info("SELL confidence blend → tp_weight=%.3f | hazard_weight=%.3f", self.sell_tp_weight, self.sell_hazard_weight)
 
         self.private_key = getattr(args, "private_key", None)
         self.live_mode_requires_testflight = bool(self.private_key)
@@ -4645,7 +4648,16 @@ class LiveTradingSession:
             _tmp_sell = build_model(self.sell_bundle, self.device)
             try:
                 run_inference("buy", _tmp_buy, self.buy_bundle.X[:1], self.buy_bundle.A[:1], self.device, batch_size=1)
-                run_inference("sell", _tmp_sell, self.sell_bundle.X[:1], self.sell_bundle.A[:1], self.device, batch_size=1)
+                run_inference(
+                    "sell",
+                    _tmp_sell,
+                    self.sell_bundle.X[:1],
+                    self.sell_bundle.A[:1],
+                    self.device,
+                    batch_size=1,
+                    sell_tp_weight=self.sell_tp_weight,
+                    sell_hazard_weight=self.sell_hazard_weight,
+                )
             except Exception:
                 pass
             after = torch.cuda.memory_reserved(self.device)
@@ -4668,7 +4680,16 @@ class LiveTradingSession:
             _tmp_sell = build_model(self.sell_bundle, self.device)
             try:
                 run_inference("buy", _tmp_buy, self.buy_bundle.X[:1], self.buy_bundle.A[:1], self.device, batch_size=1)
-                run_inference("sell", _tmp_sell, self.sell_bundle.X[:1], self.sell_bundle.A[:1], self.device, batch_size=1)
+                run_inference(
+                    "sell",
+                    _tmp_sell,
+                    self.sell_bundle.X[:1],
+                    self.sell_bundle.A[:1],
+                    self.device,
+                    batch_size=1,
+                    sell_tp_weight=self.sell_tp_weight,
+                    sell_hazard_weight=self.sell_hazard_weight,
+                )
             except Exception:
                 pass
             after = proc.memory_info().rss
@@ -5398,7 +5419,16 @@ class LiveTradingSession:
         X_sell, A_sell = sell_seq
         inf_start = time.perf_counter()
         buy_preds = run_inference("buy", self.buy_model, X_buy, A_buy, self.device, batch_size=1)
-        sell_preds = run_inference("sell", self.sell_model, X_sell, A_sell, self.device, batch_size=1)
+        sell_preds = run_inference(
+            "sell",
+            self.sell_model,
+            X_sell,
+            A_sell,
+            self.device,
+            batch_size=1,
+            sell_tp_weight=self.sell_tp_weight,
+            sell_hazard_weight=self.sell_hazard_weight,
+        )
         _log_timing(
             "Inference (buy+sell)",
             time.perf_counter() - inf_start,
@@ -5408,6 +5438,9 @@ class LiveTradingSession:
 
         buy_conf = float(torch.sigmoid(torch.from_numpy(buy_preds["logits"])).cpu().numpy().squeeze())
         sell_conf = float(torch.sigmoid(torch.from_numpy(sell_preds["logits"])).cpu().numpy().squeeze())
+        tp_prob = float(np.squeeze(sell_preds.get("tp_prob", np.array([sell_conf]))))
+        hazard_prob = float(np.squeeze(sell_preds.get("hazard_prob", np.array([0.0]))))
+        combined_prob = float(np.squeeze(sell_preds.get("combined_prob", np.array([sell_conf]))))
 
         buy_fill = float(meta_buy.get("entry_price", float("nan")))
         if not np.isfinite(buy_fill):
@@ -5436,6 +5469,11 @@ class LiveTradingSession:
                 "entry_price_source": meta_buy.get("entry_price_source", "close"),
                 "exit_price": sell_fill,
                 "exit_price_source": meta_sell.get("entry_price_source", "close"),
+                "sell_tp_prob": tp_prob,
+                "sell_hazard_prob": hazard_prob,
+                "sell_combined_prob": combined_prob,
+                "sell_tp_weight": self.sell_tp_weight,
+                "sell_hazard_weight": self.sell_hazard_weight,
             },
         )
         buy_dump = meta_buy.get("_feature_dump") if hasattr(meta_buy, "get") else None
@@ -6708,6 +6746,18 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
         type=float,
         default=None,
         help="Override the sell confidence threshold used for exits (0-1 range).",
+    )
+    parser.add_argument(
+        "--sell-tp-weight",
+        type=float,
+        default=0.7,
+        help="Blend weight for the take-profit head in SELL confidence (default: 0.7).",
+    )
+    parser.add_argument(
+        "--sell-hazard-weight",
+        type=float,
+        default=0.3,
+        help="Blend weight for the hazard head in SELL confidence (default: 0.3).",
     )
     parser.add_argument(
         "--thresholds-path",

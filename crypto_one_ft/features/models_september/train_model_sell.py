@@ -14,7 +14,7 @@ import argparse
 import torch, torch.nn as nn, torch.nn.functional as F, torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 import numpy as np, pandas as pd, math, json
-from typing import Dict
+from typing import Dict, Tuple
 from pathlib import Path
 import warnings; warnings.filterwarnings('ignore')
 from concurrent.futures import ThreadPoolExecutor
@@ -42,6 +42,12 @@ DOCS_DIR_CANDIDATES = [
 ]
 
 _PRECISION_CHOICES = ("fp16", "fp32", "fp64")
+
+# Take-profit shaping (Option A)
+TP_ALPHA_PROFIT = 1.0
+TP_BETA_REGRET = 0.001
+TP_GAMMA_TIME = 0.0005
+TP_TAU = 1.0
 
 
 def _env_precision_default(env_key: str, fallback: str = "fp32") -> str:
@@ -117,6 +123,64 @@ def create_ranking_for_horizon(metadata, horizon):
 
     stats = dict(n_total=n, n_winsorized=int(((raw < p1) | (raw > p99)).sum()))
     return pct, stats
+
+
+def _equal_profit_delay(roi_path: np.ndarray, start_idx: int, bar_minutes: int) -> float:
+    cur = float(roi_path[start_idx])
+    for j in range(start_idx + 1, len(roi_path)):
+        if roi_path[j] >= cur - 1e-9:
+            return float((j - start_idx) * bar_minutes)
+    return float((len(roi_path) - start_idx) * bar_minutes)
+
+
+def build_take_profit_distribution(
+    roi_path: np.ndarray,
+    should_exit: bool,
+    *,
+    bar_minutes: int = STEP_MINUTES,
+    alpha: float = TP_ALPHA_PROFIT,
+    beta: float = TP_BETA_REGRET,
+    gamma: float = TP_GAMMA_TIME,
+    tau: float = TP_TAU,
+) -> Tuple[np.ndarray, int, float]:
+    """
+    Compute Option-A take-profit soft targets.
+
+    Returns:
+      dist: [num_steps+1] with index 0=censor, 1..H=step probabilities
+      best_step: int step index (1-based, 0=censor)
+      best_score: float score of best step
+    """
+    num_steps = int(len(roi_path))
+    dist = np.zeros(num_steps + 1, dtype=np.float32)
+    if num_steps == 0:
+        dist[0] = 1.0
+        return dist, 0, 0.0
+
+    roi_clean = np.nan_to_num(roi_path.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0)
+    if not should_exit:
+        dist[0] = 1.0
+        return dist, 0, 0.0
+
+    scores = np.zeros(num_steps, dtype=np.float32)
+    for k in range(num_steps):
+        regret = _equal_profit_delay(roi_clean, k, bar_minutes)
+        time_term = (k + 1) * bar_minutes
+        scores[k] = alpha * roi_clean[k] - beta * regret - gamma * time_term
+
+    scores = scores - scores.max()
+    probs = np.exp(scores / max(tau, 1e-6))
+    denom = probs.sum()
+    if denom <= 0:
+        probs = np.full_like(probs, fill_value=1.0 / len(probs))
+    else:
+        probs = probs / denom
+
+    dist[1 : num_steps + 1] = probs
+    dist[0] = 0.0
+    best_step = int(np.argmax(probs) + 1)
+    best_score = float(scores[np.argmax(probs)])
+    return dist, best_step, best_score
 
 
 # ---------- Dataset ----------
@@ -366,6 +430,25 @@ class CryptoSequenceDataset(Dataset):
         # Positive mask = drawdown breach at each step
         positive_mask = (step_returns <= -self.profit_threshold).astype(np.float32)
 
+        # Take-profit soft targets (Option A)
+        tp_distributions = np.zeros((total_samples, step_returns.shape[1] + 1), dtype=np.float32)
+        tp_best_steps = np.zeros(total_samples, dtype=np.int64)
+        tp_best_scores = np.zeros(total_samples, dtype=np.float32)
+        bar_minutes = int(step_gcd) if step_gcd > 0 else STEP_MINUTES
+        for i in range(total_samples):
+            dist, best_step, best_score = build_take_profit_distribution(
+                step_returns[i],
+                bool(should_exit[i]) if i < len(should_exit) else True,
+                bar_minutes=bar_minutes,
+                alpha=TP_ALPHA_PROFIT,
+                beta=TP_BETA_REGRET,
+                gamma=TP_GAMMA_TIME,
+                tau=TP_TAU,
+            )
+            tp_distributions[i, : dist.shape[0]] = dist
+            tp_best_steps[i] = best_step
+            tp_best_scores[i] = best_score
+
         # Store arrays for loader
         self.best_exit_minutes = minutes_series
         self.exit_step_classes = exit_classes
@@ -373,6 +456,11 @@ class CryptoSequenceDataset(Dataset):
         self.exit_step_minutes_gcd = step_gcd
         self.step_return_matrix = step_returns
         self.step_positive_matrix = positive_mask
+        self.tp_distributions = tp_distributions
+        self.tp_best_steps = tp_best_steps
+        self.tp_best_scores = tp_best_scores
+        self.M["tp_best_step"] = tp_best_steps
+        self.M["tp_best_minutes"] = tp_best_steps * bar_minutes
 
         # First-10-bar forward returns for weighted pairwise ranking
         first10 = min(10, step_returns.shape[1])
@@ -474,6 +562,9 @@ class CryptoSequenceDataset(Dataset):
         targets['best_exit_minutes'] = torch.tensor(float(self.best_exit_minutes[idx]), dtype=torch.float32)
         targets['first10_returns'] = torch.tensor(self.first10_returns[idx], dtype=torch.float32)
         targets['timestamp_idx'] = torch.tensor([self.timestamp_idx[idx]], dtype=torch.float32)
+        if hasattr(self, 'tp_distributions'):
+            targets['tp_distribution'] = torch.tensor(self.tp_distributions[idx], dtype=torch.float32)
+            targets['tp_best_step'] = torch.tensor(int(self.tp_best_steps[idx]), dtype=torch.long)
 
         # ROI targets
         for key, arr in getattr(self, 'roi_targets', {}).items():
@@ -606,6 +697,7 @@ class ROIOptimizedLoss(nn.Module):
         roi_horizon=1,
         w_roi=2.0,
         w_entry=0.3,
+        w_take_profit=1.0,
         w_exit_conf=0.4,
         w_early=0.6,
         w_return_policy=0.8,
@@ -636,6 +728,7 @@ class ROIOptimizedLoss(nn.Module):
 
         self.base_w_roi = w_roi
         self.base_w_exit = w_entry
+        self.base_w_take_profit = w_take_profit
         self.base_w_exit_conf = w_exit_conf
         self.base_w_early_penalty = w_early
         self.base_w_return_policy = w_return_policy
@@ -796,11 +889,12 @@ class ROIOptimizedLoss(nn.Module):
         parts: Dict[str, float] = {}
 
         if self.phase == "setup":
-            w_roi = w_exit = w_exit_conf = w_early = w_return_policy = w_risk = w_conf = w_qr = w_positive = w_timing = w_pair = 0.0
+            w_roi = w_exit = w_exit_conf = w_early = w_return_policy = w_risk = w_conf = w_qr = w_positive = w_timing = w_pair = w_tp = 0.0
             w_setup = self.base_w_setup
         else:
             w_roi = self.base_w_roi
             w_exit = self.base_w_exit
+            w_tp = self.base_w_take_profit
             w_exit_conf = self.base_w_exit_conf
             w_early = self.base_w_early_penalty
             w_return_policy = self.base_w_return_policy
@@ -812,7 +906,7 @@ class ROIOptimizedLoss(nn.Module):
             w_timing = self.base_w_timing
             w_setup = self.base_w_setup * self.setup_scale
 
-        has_roi_predictions = any(key in predictions for key in ['roi_expected_return', 'roi_exit_confidence', 'roi_risk_probability', 'roi_prediction_confidence'])
+        has_roi_predictions = any(key in predictions for key in ['roi_expected_return', 'roi_exit_confidence', 'roi_risk_probability', 'roi_prediction_confidence', 'tp_exit_logits'])
         if not has_roi_predictions:
             fallback_loss = TradingLoss(horizons=self.horizons, hazard_horizon=self.hazard_horizon,
                                         w_hazard=0.02, w_rank=0.2, w_ret=0.05).to(device)
@@ -862,6 +956,16 @@ class ROIOptimizedLoss(nn.Module):
                     timing_penalty = (expected_minutes[mask] - target_minutes[mask]).pow(2).mean()
                     total = total + w_timing * timing_penalty
                     parts['exit_timing_penalty'] = float(timing_penalty.item())
+
+        tp_probs = None
+        if (w_tp > 0 and 'tp_exit_logits' in predictions and 'tp_distribution' in targets):
+            tp_logits = predictions['tp_exit_logits']
+            tp_target = targets['tp_distribution'].to(tp_logits.device, tp_logits.dtype)
+            log_probs = torch.log_softmax(tp_logits, dim=-1)
+            tp_loss = -(tp_target * log_probs).sum(dim=1).mean()
+            total = total + w_tp * tp_loss
+            parts['tp_take_profit'] = float(tp_loss.item())
+            tp_probs = torch.softmax(tp_logits, dim=-1)
 
         if (w_exit_conf > 0 and 'roi_exit_confidence' in predictions and 'should_exit' in targets):
             exit_conf = predictions['roi_exit_confidence']
@@ -1283,6 +1387,10 @@ class TrainingManager:
                 targets['roi_step_positive'] = batch_targets['roi_step_positive'].to(self.device, dtype=model_dtype)
             if 'best_exit_minutes' in batch_targets:
                 targets['best_exit_minutes'] = batch_targets['best_exit_minutes'].to(self.device, dtype=model_dtype)
+            if 'tp_distribution' in batch_targets:
+                targets['tp_distribution'] = batch_targets['tp_distribution'].to(self.device, dtype=model_dtype)
+            if 'tp_best_step' in batch_targets:
+                targets['tp_best_step'] = batch_targets['tp_best_step'].to(self.device)
 
             self.optimizer.zero_grad()
             out = self.model(seq, attention_weights=att, token_ids=ids)
@@ -1354,6 +1462,10 @@ class TrainingManager:
                     targets['roi_step_positive'] = batch_targets['roi_step_positive'].to(self.device, dtype=model_dtype)
                 if 'best_exit_minutes' in batch_targets:
                     targets['best_exit_minutes'] = batch_targets['best_exit_minutes'].to(self.device, dtype=model_dtype)
+                if 'tp_distribution' in batch_targets:
+                    targets['tp_distribution'] = batch_targets['tp_distribution'].to(self.device, dtype=model_dtype)
+                if 'tp_best_step' in batch_targets:
+                    targets['tp_best_step'] = batch_targets['tp_best_step'].to(self.device)
 
                 out = self.model(seq, attention_weights=att, token_ids=ids)
                 loss, _ = self.loss_fn(out['predictions'], targets, batch, epoch=0)
@@ -1428,7 +1540,14 @@ class TrainingManager:
                     metrics['policy_precision'] = 0.0
 
             prec_10_permil = metrics.get('prec@10permil', 0.0)
-            score = 0.6 * roi_corr + 0.4 * prec_10_permil - 0.05 * np.sqrt(max(roi_mse, 1e-12))
+            policy_prec = metrics.get('policy_precision', 0.0)
+            pr_auc = metrics.get('pr_auc', 0.0)
+            score = (
+                0.5 * policy_prec
+                + 0.3 * pr_auc
+                + 0.2 * roi_corr
+                - 0.05 * np.sqrt(max(roi_mse, 1e-12))
+            )
             metrics['val_score'] = float(score)
         else:
             p1 = np.concatenate(p1_list); y1 = np.concatenate(y1_list)
@@ -1455,12 +1574,15 @@ class TrainingManager:
                 print(
                     f"[Epoch {e+1}] train_loss={tl:.4f} val_loss={vl:.4f} "
                     f"roi_corr={m.get('roi_correlation',0):.4f} roi_mse={m.get('roi_mse',0):.4f} "
-                    f"exit_acc={m.get('exit_accuracy',0):.4f} score={sc:.4f} lr={lr:.2e}"
+                    f"exit_acc={m.get('exit_accuracy',0):.4f} pr_auc={m.get('pr_auc',0):.4f} "
+                    f"policy_prec={m.get('policy_precision',0):.4f} score={sc:.4f} lr={lr:.2e}"
                 )
             else:
                 print(f"[Epoch {e+1}] train_loss={tl:.4f} val_loss={vl:.4f} score={sc:.4f} lr={lr:.2e}")
 
             torch.save(self.model.state_dict(), 'last_model_sell.pt')
+            ckpt_path = Path(f"checkpoint_epoch_{e+1:03d}.pt")
+            torch.save(self.model.state_dict(), ckpt_path)
 
             elog_std = m.get('exit_logit_std', 0.0)
             entropy = m.get('entropy', 0.0)

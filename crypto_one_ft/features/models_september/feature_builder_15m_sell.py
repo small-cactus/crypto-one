@@ -110,6 +110,12 @@ EXIT_STABILITY_STEPS = 12             # lookahead bars to confirm "no bounce"
 EXIT_STABILITY_EPSILON = 0.0005       # ~5 bps wiggle tolerance
 EXIT_TIME_STOP_STEPS = 24             # fallback if no stability found
 
+# Take‑profit target shaping (Option A)
+TP_ALPHA_PROFIT = 1.0
+TP_BETA_REGRET = 0.001
+TP_GAMMA_TIME = 0.0005
+TP_TAU = 1.0
+
 SETUP_BIN_BASE_COLS = [
     "pat_doji",
     "pat_hammer",
@@ -191,6 +197,49 @@ def _attach_predictive_features(
     generator = predictive_generator or PredictiveFeatureGenerator()
     enriched, _ = generator.generate(df)
     return _ensure_predictive_columns(enriched)
+
+
+def _equal_profit_delay(roi_path: List[float], start_idx: int, bar_minutes: int) -> float:
+    """Minutes until the same ROI reappears at or above the current level."""
+    cur = roi_path[start_idx]
+    for j in range(start_idx + 1, len(roi_path)):
+        if roi_path[j] >= cur - 1e-9:
+            return float((j - start_idx) * bar_minutes)
+    return float((len(roi_path) - start_idx) * bar_minutes)
+
+
+def compute_take_profit_scores(
+    roi_path: List[float],
+    bar_minutes: int = 15,
+    alpha: float = TP_ALPHA_PROFIT,
+    beta: float = TP_BETA_REGRET,
+    gamma: float = TP_GAMMA_TIME,
+    tau: float = TP_TAU,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Compute per-step soft take-profit targets:
+      - roi_path: list of forward ROIs (percent) per future candle
+      - returns (scores, probabilities) where probabilities are softmax over scores
+    """
+    if not roi_path:
+        return np.zeros(0, dtype=np.float32), np.zeros(0, dtype=np.float32)
+
+    scores: List[float] = []
+    for k, roi_k in enumerate(roi_path):
+        regret = _equal_profit_delay(roi_path, k, bar_minutes)
+        time_term = (k + 1) * bar_minutes  # k starts at 0 => first future candle = 1 step
+        score = alpha * roi_k - beta * regret - gamma * time_term
+        scores.append(score)
+
+    scores_np = np.asarray(scores, dtype=np.float32)
+    scores_np = scores_np - np.max(scores_np)  # stability
+    probs = np.exp(scores_np / max(tau, 1e-6))
+    denom = probs.sum()
+    if denom <= 0:
+        probs = np.full_like(probs, fill_value=1.0 / len(probs))
+    else:
+        probs = probs / denom
+    return scores_np, probs.astype(np.float32)
 
 
 def detect_dataset_format(df: pd.DataFrame) -> str:
@@ -815,6 +864,21 @@ def extract_sequences_from_new_kline(
 
         future_returns_np = np.array(future_returns, dtype=np.float32) if future_returns else np.zeros(0, dtype=np.float32)
 
+        # Take-profit scoring (price path only)
+        tp_scores, tp_probs = compute_take_profit_scores(future_returns, bar_minutes=step_minutes)
+        if tp_probs.size > 0:
+            tp_best_idx = int(np.argmax(tp_probs))
+            tp_best_minutes = int((tp_best_idx + 1) * step_minutes)
+            tp_best_return = float(future_returns[tp_best_idx])
+            tp_best_delay = float(_equal_profit_delay(future_returns, tp_best_idx, step_minutes))
+            tp_entropy = float(-(tp_probs * np.log(tp_probs + 1e-9)).sum())
+        else:
+            tp_best_idx = 0
+            tp_best_minutes = 0
+            tp_best_return = 0.0
+            tp_best_delay = 0.0
+            tp_entropy = 0.0
+
         # Fallback stability: time stop
         if stability_step is None:
             fallback_step = min(EXIT_TIME_STOP_STEPS, len(future_prices))
@@ -909,6 +973,12 @@ def extract_sequences_from_new_kline(
 
             "future_volume_sum": float(np.nansum(future_volume)),
             "setup_target_horizon": 1,
+
+            # Take-profit annotations (for Option A head)
+            "tp_best_exit_minutes": int(tp_best_minutes),
+            "tp_best_exit_return_pct": float(tp_best_return),
+            "tp_best_equal_profit_delay_min": float(tp_best_delay),
+            "tp_target_entropy": float(tp_entropy),
         }
 
         for key, value in returns_dict.items():
