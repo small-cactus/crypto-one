@@ -555,6 +555,9 @@ def infer(
     log: Optional[Callable[[str], None]] = None,
     progress: Optional[Callable[[int, int], None]] = None,
     dtype: torch.dtype = torch.float32,
+    sell_tp_weight: Optional[float] = None,
+    sell_hazard_weight: Optional[float] = None,
+    checkpoint_override: Optional[Path] = None,
 ) -> Tuple[Predictions, Dict[str, Any], torch.nn.Module]:
     captured_logs: List[str] = []
 
@@ -567,7 +570,7 @@ def infer(
             print(message)
 
     bundle = bundle_override or load_bundle(mode, variant="base")
-    checkpoint = _resolve_best_checkpoint(mode)
+    checkpoint = Path(checkpoint_override) if checkpoint_override is not None else _resolve_best_checkpoint(mode)
     _log(f"Checkpoint: {checkpoint}")
     callback = _log if (quiet or log is not None) else None
     model = build_model(
@@ -596,6 +599,8 @@ def infer(
         batch_size=batch_size,
         progress_fn=progress,
         dtype=dtype,
+        sell_tp_weight=sell_tp_weight if mode == "sell" else None,
+        sell_hazard_weight=sell_hazard_weight if mode == "sell" else None,
     )
 
     predictions = _build_predictions_from_bundle(bundle, inference_outputs)
@@ -742,6 +747,109 @@ def _force_zero_features_by_name(
         dtype=dtype,
     )
     return updated, applied, missing
+
+
+# ---------- Ranking recent SELL checkpoints ----------
+def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+    """Rebuild features, score recent sell checkpoints on same data as main run, pick best total ROI."""
+    device = ensure_device(args.device)
+    precision_tag = args.precision
+    if precision_tag == "auto":
+        precision_tag = "fp16" if torch.cuda.is_available() else "fp32"
+    dtype = _precision_to_dtype(precision_tag)
+
+    # Gather checkpoints
+    pattern = "checkpoint_epoch_*.pt"
+    all_ckpts = sorted(Path(".").glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not all_ckpts:
+        print(c("⚠️ No checkpoint_epoch_*.pt files found to rank.", YELLOW))
+        return None, None
+    horizon = float(args.rank_window_hours)
+    newest_mtime = all_ckpts[0].stat().st_mtime
+    checkpoints = [p for p in all_ckpts if newest_mtime - p.stat().st_mtime <= horizon * 3600]
+    if not checkpoints:
+        checkpoints = all_ckpts[:1]
+    print(header(f"Ranking {len(checkpoints)} SELL checkpoints (window {horizon}h)"))
+
+    # Build features (same path as main)
+    import feature_builder_15m_buy as fb_buy  # noqa: WPF001
+    import feature_builder_15m_sell as fb_sell  # noqa: WPF001
+
+    raw_df, dataset_meta = load_full_dataset(args.data)
+    rows_total = dataset_meta["rows"]
+    pct = float(args.dataset_percent)
+    rows_used = max(1, int(math.ceil(rows_total * pct / 100.0))) if pct < 100.0 else rows_total
+    raw_df = raw_df.tail(rows_used).reset_index(drop=True)
+
+    print(f"  • Building BUY features on {len(raw_df):,} rows")
+    buy_bundle, _, _ = build_mode_bundle(raw_df, fb_buy, "buy")
+    print(f"  • Building SELL features on {len(raw_df):,} rows")
+    sell_bundle, _, _ = build_mode_bundle(raw_df, fb_sell, "sell")
+
+    print("  • Running BUY inference once")
+    buy_preds, _, _ = infer(
+        "buy",
+        device,
+        args.batch_size,
+        bundle_override=buy_bundle,
+        dtype=dtype,
+        quiet=True,
+    )
+
+    best_ckpt = None
+    best_roi = -1e9
+    best_record = None
+    best_sell_preds = None
+
+    for idx, ckpt in enumerate(checkpoints, start=1):
+        print(f"    [{idx}/{len(checkpoints)}] {ckpt.name} → sell inference + grid")
+        sell_preds, _, _ = infer(
+            "sell",
+            device,
+            args.batch_size,
+            bundle_override=sell_bundle,
+            dtype=dtype,
+            sell_tp_weight=args.sell_tp_weight,
+            sell_hazard_weight=args.sell_hazard_weight,
+            checkpoint_override=ckpt,
+            quiet=True,
+        )
+        buy_aligned, sell_aligned = align_buy_sell(buy_preds, sell_preds)
+        if buy_aligned.metadata.empty:
+            print(c("      ⚠️ No aligned sequences; skipping", YELLOW))
+            continue
+        pred_df = _prepare_prediction_frame(buy_aligned, sell_aligned)
+        best, _ = grid_search(
+            buy_aligned,
+            sell_aligned,
+            pred_df,
+            use_absolute_levels=bool(args.unseen),
+            max_workers=1,
+        )
+        roi = float(best.get("total_roi", 0.0)) if best else float("-inf")
+        print(f"      total_roi={roi:.4f}")
+        if roi > best_roi:
+            best_roi = roi
+            best_ckpt = ckpt
+            best_record = best
+            best_sell_preds = sell_preds
+
+    if best_ckpt is None:
+        print(c("⚠️ No valid checkpoints produced ROI results.", YELLOW))
+        return None, None
+
+    shutil.copy2(best_ckpt, Path("best_model_sell.pt"))
+    print(c(f"\n🏁 Best SELL checkpoint: {best_ckpt.name} total_roi={best_roi:.4f}", GREEN))
+    if best_record:
+        print(f"  Buy thr {best_record.get('buy_threshold'):.4f} | Sell thr {best_record.get('sell_threshold'):.4f}")
+
+    payload = {
+        "buy_preds": buy_preds,
+        "sell_preds": best_sell_preds,
+        "buy_bundle": buy_bundle,
+        "sell_bundle": sell_bundle,
+    }
+    return best_ckpt, payload
 
 
 def _feature_names_for_mode(mode: str, predictions: Predictions) -> List[str]:
@@ -1538,6 +1646,9 @@ def _prepare_prediction_frame(
                 "buy_confidence",
                 "sell_expected_roi",
                 "sell_confidence",
+                "sell_tp_confidence",
+                "sell_hazard_confidence",
+                "sell_combined_confidence",
             ]
         )
 
@@ -1589,6 +1700,32 @@ def _prepare_prediction_frame(
     buy_confidence = np.asarray(buy.confidence, dtype=np.float32)
     sell_expected_roi = np.asarray(sell.expected_roi, dtype=np.float32)
     sell_confidence = np.asarray(sell.confidence, dtype=np.float32)
+    tp_confidence = None
+    hazard_confidence = None
+    combined_confidence = None
+
+    if sell.extras:
+        if "tp_prob" in sell.extras:
+            tp_confidence = np.asarray(sell.extras["tp_prob"], dtype=np.float32).squeeze()
+        if "hazard_prob" in sell.extras:
+            hazard_confidence = np.asarray(sell.extras["hazard_prob"], dtype=np.float32).squeeze()
+        elif "hazard_probs" in sell.extras:
+            hz = np.asarray(sell.extras["hazard_probs"], dtype=np.float32)
+            if hz.ndim == 2 and hz.shape[1] >= 1:
+                hazard_confidence = (1.0 - hz[:, 0]).astype(np.float32)
+        if "combined_prob" in sell.extras:
+            combined_confidence = np.asarray(sell.extras["combined_prob"], dtype=np.float32).squeeze()
+
+    def _safe_conf(arr, fallback):
+        if arr is None:
+            return np.asarray(fallback, dtype=np.float32)
+        if arr.shape != fallback.shape:
+            return np.asarray(fallback, dtype=np.float32)
+        return arr.astype(np.float32)
+
+    tp_confidence = _safe_conf(tp_confidence, sell_confidence)
+    hazard_confidence = _safe_conf(hazard_confidence, np.zeros_like(sell_confidence))
+    combined_confidence = _safe_conf(combined_confidence, sell_confidence)
 
     data = {
         "timestamp": timestamps,
@@ -1603,6 +1740,9 @@ def _prepare_prediction_frame(
         "buy_confidence": pd.Series(buy_confidence),
         "sell_expected_roi": pd.Series(sell_expected_roi),
         "sell_confidence": pd.Series(sell_confidence),
+        "sell_tp_confidence": pd.Series(tp_confidence),
+        "sell_hazard_confidence": pd.Series(hazard_confidence),
+        "sell_combined_confidence": pd.Series(combined_confidence),
     }
 
     step += 1
@@ -1932,6 +2072,9 @@ def _simulate_trades(
         exit_price_source = row.get("exit_price_source", "unknown")
         buy_score = float(row["buy_confidence"])
         sell_conf = float(row["sell_confidence"])
+        sell_tp_conf = float(row.get("sell_tp_confidence", np.nan))
+        sell_hz_conf = float(row.get("sell_hazard_confidence", np.nan))
+        sell_comb_conf = float(row.get("sell_combined_confidence", np.nan))
         base_row_id = row.get("base_row_id")
         exit_base_row_id = row.get("exit_base_row_id", base_row_id)
         mint = row.get("mint", "SOL-USD")
@@ -1978,6 +2121,9 @@ def _simulate_trades(
                     "exit_price": exit_price,
                     "buy_confidence": entry["buy_conf"],
                     "sell_confidence": sell_conf,
+                    "sell_tp_confidence": sell_tp_conf,
+                    "sell_hazard_confidence": sell_hz_conf,
+                    "sell_combined_confidence": sell_comb_conf,
                     "buy_expected_roi": entry["buy_roi"],
                     "sell_expected_roi": float(row["sell_expected_roi"]),
                     "net_return": net_return,
@@ -2089,6 +2235,9 @@ def _simulate_trades_stacked(
         exit_ts: pd.Timestamp,
         exit_price: float,
         sell_conf_val: float,
+        sell_tp_conf_val: float,
+        sell_hz_conf_val: float,
+        sell_comb_conf_val: float,
         sell_expected_roi_val: float,
         exit_price_source_val: str,
         exit_base_row_id_val: Any,
@@ -2115,6 +2264,9 @@ def _simulate_trades_stacked(
             "exit_price": effective_exit_price,
             "buy_confidence": entry["buy_conf"],
             "sell_confidence": sell_conf_val,
+            "sell_tp_confidence": sell_tp_conf_val,
+            "sell_hazard_confidence": sell_hz_conf_val,
+            "sell_combined_confidence": sell_comb_conf_val,
             "buy_expected_roi": entry["buy_roi"],
             "sell_expected_roi": sell_expected_roi_val,
             "net_return": net_return,
@@ -2246,6 +2398,9 @@ def _simulate_trades_stacked(
                 exit_ts=ts,
                 exit_price=exit_price,
                 sell_conf_val=sell_conf,
+                sell_tp_conf_val=sell_tp_conf,
+                sell_hz_conf_val=sell_hz_conf,
+                sell_comb_conf_val=sell_comb_conf,
                 sell_expected_roi_val=float(row["sell_expected_roi"]),
                 exit_price_source_val=exit_price_source,
                 exit_base_row_id_val=exit_base_row_id,
@@ -2925,6 +3080,137 @@ def summarize_trades(
     elif returns.size == 1:
         boot_low = boot_high = float(returns[0])
 
+    # ---------- Extended metrics ----------
+    def _pct(arr: np.ndarray, q: float) -> float:
+        arr = arr[np.isfinite(arr)]
+        return float(np.percentile(arr, q)) if arr.size else float("nan")
+
+    mean_roi_pct = raw_mean
+    median_roi_pct = median_val
+    win_rate = float(wins / returns.size) if returns.size else float("nan")
+    num_trades = int(len(df))
+
+    p95_hold_minutes = _pct(hold_minutes, 95) if hold_minutes.size else float("nan")
+    max_hold_minutes_obs = float(np.nanmax(hold_minutes)) if hold_minutes.size else float("nan")
+    win_hold = hold_minutes[win_mask] if hold_minutes.size else np.array([])
+    avg_winner_duration = float(np.nanmean(win_hold)) if win_hold.size else float("nan")
+    median_winner_duration = float(np.nanmedian(win_hold)) if win_hold.size else float("nan")
+    p90_winner_duration = _pct(win_hold, 90) if win_hold.size else float("nan")
+    p95_winner_duration = _pct(win_hold, 95) if win_hold.size else float("nan")
+    max_winner_duration = float(np.nanmax(win_hold)) if win_hold.size else float("nan")
+
+    def _series(name: str) -> Optional[np.ndarray]:
+        if name in df:
+            return pd.to_numeric(df[name], errors="coerce").to_numpy(dtype=np.float32)
+        return None
+
+    gap_series = _series("peak_minus_exit_roi_pct")
+    if gap_series is None:
+        gap_series = _series("sell_peak_minus_exit_roi_pct")
+    eq_delay_series = (
+        _series("equal_profit_delay_min")
+        or _series("sell_equal_profit_delay_min")
+        or _series("equal_profit_delay_minutes")
+    )
+
+    def _summ_stats(arr: Optional[np.ndarray], mask: Optional[np.ndarray] = None) -> Dict[str, float]:
+        if arr is None:
+            return {k: float("nan") for k in ["mean", "median", "p90", "p95", "p99", "max"]}
+        if mask is not None:
+            arr = arr[mask]
+        arr = arr[np.isfinite(arr)]
+        if not arr.size:
+            return {k: float("nan") for k in ["mean", "median", "p90", "p95", "p99", "max"]}
+        return {
+            "mean": float(np.mean(arr)),
+            "median": float(np.median(arr)),
+            "p90": _pct(arr, 90),
+            "p95": _pct(arr, 95),
+            "p99": _pct(arr, 99),
+            "max": float(np.max(arr)),
+        }
+
+    gap_win = _summ_stats(gap_series, mask=win_mask) if gap_series is not None else {k: float("nan") for k in ["mean","median","p90","p95","p99","max"]}
+    delay_all = _summ_stats(eq_delay_series)
+    delay_win = _summ_stats(eq_delay_series, mask=win_mask) if eq_delay_series is not None else {k: float("nan") for k in ["mean","median","p90","p95","p99","max"]}
+
+    LONG_THRESH = 2000.0
+    long_mask = (hold_minutes >= LONG_THRESH) & np.isfinite(hold_minutes) if hold_minutes.size else np.array([], dtype=bool)
+    long_count = int(np.sum(long_mask)) if long_mask.size else 0
+    long_share = float(long_count / num_trades) if num_trades else float("nan")
+    long_durations = hold_minutes[long_mask] if long_mask.size else np.array([])
+    long_delay = eq_delay_series[long_mask] if (eq_delay_series is not None and long_mask.size) else np.array([])
+    long_gap = gap_series[long_mask] if (gap_series is not None and long_mask.size) else np.array([])
+
+    def _safe_stat(arr, fn, default=float("nan")):
+        arr = arr[np.isfinite(arr)]
+        return fn(arr) if arr.size else default
+
+    long_mean_dur = _safe_stat(long_durations, np.mean)
+    long_median_dur = _safe_stat(long_durations, np.median)
+    long_max_dur = _safe_stat(long_durations, np.max)
+    long_mean_delay = _safe_stat(long_delay, np.mean)
+    long_median_delay = _safe_stat(long_delay, np.median)
+    long_max_delay = _safe_stat(long_delay, np.max)
+    long_mean_gap = _safe_stat(long_gap, np.mean)
+    long_median_gap = _safe_stat(long_gap, np.median)
+    long_p90_gap = _safe_stat(long_gap, lambda a: _pct(a, 90))
+
+    regret_peak_thr = 0.5
+    regret_peak = gap_series + returns if gap_series is not None else None
+    if regret_peak is not None:
+        regret_mask = (regret_peak > regret_peak_thr) & (returns <= 0)
+        regret_count = int(np.sum(regret_mask))
+        regret_share = float(regret_count / num_trades) if num_trades else float("nan")
+        regret_peak_vals = regret_peak[regret_mask]
+        regret_exit_vals = returns[regret_mask]
+        regret_delay = eq_delay_series[regret_mask] if eq_delay_series is not None else np.array([])
+    else:
+        regret_count = 0
+        regret_share = float("nan")
+        regret_peak_vals = np.array([])
+        regret_exit_vals = np.array([])
+        regret_delay = np.array([])
+    regret_delay_p90 = _safe_stat(regret_delay, lambda a: _pct(a, 90))
+
+    bad_gap_thr = 1.0
+    bad_delay_thr = 240.0
+    bad_mask = (gap_series >= bad_gap_thr) & (eq_delay_series >= bad_delay_thr) & win_mask if (gap_series is not None and eq_delay_series is not None) else np.array([], dtype=bool)
+    bad_count = int(np.sum(bad_mask)) if bad_mask.size else 0
+    bad_share = float(bad_count / max(1, wins)) if wins else float("nan")
+    bad_gap_vals = gap_series[bad_mask] if bad_mask.size else np.array([])
+    bad_delay_vals = eq_delay_series[bad_mask] if bad_mask.size else np.array([])
+
+    sell_conf_series = pd.to_numeric(df["sell_confidence"], errors="coerce") if "sell_confidence" in df else pd.Series(dtype=float)
+    def _frac_below(thr: float) -> float:
+        if sell_conf_series.empty:
+            return float("nan")
+        return float((sell_conf_series < thr).mean())
+    frac_below_050 = _frac_below(0.50)
+    frac_below_055 = _frac_below(0.55)
+    frac_below_060 = _frac_below(0.60)
+    frac_below_070 = _frac_below(0.70)
+
+    def _mean_median(series: pd.Series) -> Tuple[float, float]:
+        if series.empty:
+            return float("nan"), float("nan")
+        arr = series.to_numpy(dtype=np.float32)
+        arr = arr[np.isfinite(arr)]
+        if not arr.size:
+            return float("nan"), float("nan")
+        return float(np.mean(arr)), float(np.median(arr))
+
+    tp_conf = pd.to_numeric(df.get("sell_tp_confidence", pd.Series(dtype=float)), errors="coerce")
+    hz_conf = pd.to_numeric(df.get("sell_hazard_confidence", pd.Series(dtype=float)), errors="coerce")
+    comb_conf = pd.to_numeric(df.get("sell_combined_confidence", pd.Series(dtype=float)), errors="coerce")
+    tp_mean, tp_median = _mean_median(tp_conf)
+    hz_mean, hz_median = _mean_median(hz_conf)
+    comb_mean, comb_median = _mean_median(comb_conf)
+    long_idx = pd.Series(long_mask, index=df.index).fillna(False) if hold_minutes.size == len(df) else pd.Series(False, index=df.index)
+    tp_long_mean, tp_long_median = _mean_median(tp_conf[long_idx]) if not tp_conf.empty and long_idx.any() else (float("nan"), float("nan"))
+    hz_long_mean, hz_long_median = _mean_median(hz_conf[long_idx]) if not hz_conf.empty and long_idx.any() else (float("nan"), float("nan"))
+    comb_long_mean, comb_long_median = _mean_median(comb_conf[long_idx]) if not comb_conf.empty and long_idx.any() else (float("nan"), float("nan"))
+
     summary = {
         "trades": int(len(df)),
         "raw_mean": raw_mean,
@@ -2969,6 +3255,90 @@ def summarize_trades(
         "boot_mean_roi_high": boot_high,
         "period_start": period_start,
         "period_end": period_end,
+
+        "mean_roi_pct": mean_roi_pct,
+        "median_roi_pct": median_roi_pct,
+        "num_trades": num_trades,
+
+        "avg_trade_duration_min": avg_hold_minutes,
+        "median_trade_duration_min": median_hold_minutes,
+        "p90_trade_duration_min": p90_hold_minutes,
+        "p95_trade_duration_min": p95_hold_minutes,
+        "max_trade_duration_min": max_hold_minutes_obs,
+        "avg_winner_duration_min": avg_winner_duration,
+        "median_winner_duration_min": median_winner_duration,
+        "p90_winner_duration_min": p90_winner_duration,
+        "p95_winner_duration_min": p95_winner_duration,
+        "max_winner_duration_min": max_winner_duration,
+
+        "mean_peak_minus_exit_roi_pct": gap_win.get("mean", float("nan")),
+        "median_peak_minus_exit_roi_pct": gap_win.get("median", float("nan")),
+        "p90_peak_minus_exit_roi_pct": gap_win.get("p90", float("nan")),
+        "p95_peak_minus_exit_roi_pct": gap_win.get("p95", float("nan")),
+        "p99_peak_minus_exit_roi_pct": gap_win.get("p99", float("nan")),
+        "max_peak_minus_exit_roi_pct": gap_win.get("max", float("nan")),
+
+        "mean_equal_profit_delay_min_all": delay_all.get("mean", float("nan")),
+        "median_equal_profit_delay_min_all": delay_all.get("median", float("nan")),
+        "p90_equal_profit_delay_min_all": delay_all.get("p90", float("nan")),
+        "p95_equal_profit_delay_min_all": delay_all.get("p95", float("nan")),
+        "p99_equal_profit_delay_min_all": delay_all.get("p99", float("nan")),
+        "max_equal_profit_delay_min_all": delay_all.get("max", float("nan")),
+
+        "mean_equal_profit_delay_min_winners": delay_win.get("mean", float("nan")),
+        "median_equal_profit_delay_min_winners": delay_win.get("median", float("nan")),
+        "p90_equal_profit_delay_min_winners": delay_win.get("p90", float("nan")),
+        "p95_equal_profit_delay_min_winners": delay_win.get("p95", float("nan")),
+        "p99_equal_profit_delay_min_winners": delay_win.get("p99", float("nan")),
+        "max_equal_profit_delay_min_winners": delay_win.get("max", float("nan")),
+
+        "num_long_trades": long_count,
+        "share_long_trades": long_share,
+        "mean_long_trade_duration_min": long_mean_dur,
+        "median_long_trade_duration_min": long_median_dur,
+        "max_long_trade_duration_min": long_max_dur,
+        "mean_long_trade_equal_profit_delay_min": long_mean_delay,
+        "median_long_trade_equal_profit_delay_min": long_median_delay,
+        "max_long_trade_equal_profit_delay_min": long_max_delay,
+        "mean_long_trade_peak_minus_exit_roi_pct": long_mean_gap,
+        "median_long_trade_peak_minus_exit_roi_pct": long_median_gap,
+        "p90_long_trade_peak_minus_exit_roi_pct": long_p90_gap,
+
+        "num_regret_trades": regret_count,
+        "share_regret_trades": regret_share,
+        "mean_regret_peak_roi_pct": _safe_stat(regret_peak_vals, np.mean),
+        "median_regret_peak_roi_pct": _safe_stat(regret_peak_vals, np.median),
+        "mean_regret_exit_roi_pct": _safe_stat(regret_exit_vals, np.mean),
+        "median_regret_exit_roi_pct": _safe_stat(regret_exit_vals, np.median),
+        "mean_regret_delay_from_peak_to_exit_min": _safe_stat(regret_delay, np.mean),
+        "median_regret_delay_from_peak_to_exit_min": _safe_stat(regret_delay, np.median),
+        "p90_regret_delay_from_peak_to_exit_min": regret_delay_p90,
+
+        "num_bad_offender_winners": bad_count,
+        "share_bad_offender_winners": bad_share,
+        "mean_bad_offender_gap_pct": _safe_stat(bad_gap_vals, np.mean),
+        "median_bad_offender_gap_pct": _safe_stat(bad_gap_vals, np.median),
+        "mean_bad_offender_equal_profit_delay_min": _safe_stat(bad_delay_vals, np.mean),
+        "median_bad_offender_equal_profit_delay_min": _safe_stat(bad_delay_vals, np.median),
+        "max_bad_offender_equal_profit_delay_min": _safe_stat(bad_delay_vals, np.max),
+
+        "frac_trades_max_sell_conf_below_050": frac_below_050,
+        "frac_trades_max_sell_conf_below_055": frac_below_055,
+        "frac_trades_max_sell_conf_below_060": frac_below_060,
+        "frac_trades_max_sell_conf_below_070": frac_below_070,
+
+        "mean_sell_tp_conf_at_exit": tp_mean,
+        "median_sell_tp_conf_at_exit": tp_median,
+        "mean_sell_hazard_conf_at_exit": hz_mean,
+        "median_sell_hazard_conf_at_exit": hz_median,
+        "mean_sell_combined_conf_at_exit": comb_mean,
+        "median_sell_combined_conf_at_exit": comb_median,
+        "mean_sell_tp_conf_at_exit_long_trades": tp_long_mean,
+        "median_sell_tp_conf_at_exit_long_trades": tp_long_median,
+        "mean_sell_hazard_conf_at_exit_long_trades": hz_long_mean,
+        "median_sell_hazard_conf_at_exit_long_trades": hz_long_median,
+        "mean_sell_combined_conf_at_exit_long_trades": comb_long_mean,
+        "median_sell_combined_conf_at_exit_long_trades": comb_long_median,
     }
     if buy_aligned is not None and buy_threshold is not None:
         threshold_hits = int(np.sum(np.asarray(buy_aligned.confidence >= buy_threshold)))
@@ -4728,6 +5098,99 @@ def print_summary(
     avg_gap = summary.get("avg_interval_minutes", float("nan"))
     if np.isfinite(avg_gap):
         print(f"  • Avg gap between trades: {format_minutes(avg_gap)}")
+
+    def _fmt(name: str, suffix: str = "%") -> str:
+        return format_number(summary.get(name, float("nan")), suffix=suffix)
+
+    if "mean_peak_minus_exit_roi_pct" in summary:
+        print(
+            "  • Peak→Exit gap (winners): mean {m} | median {md} | p90 {p90} | p95 {p95} | p99 {p99} | max {mx}".format(
+                m=_fmt("mean_peak_minus_exit_roi_pct"),
+                md=_fmt("median_peak_minus_exit_roi_pct"),
+                p90=_fmt("p90_peak_minus_exit_roi_pct"),
+                p95=_fmt("p95_peak_minus_exit_roi_pct"),
+                p99=_fmt("p99_peak_minus_exit_roi_pct"),
+                mx=_fmt("max_peak_minus_exit_roi_pct"),
+            )
+        )
+    if "mean_equal_profit_delay_min_all" in summary:
+        print(
+            "  • Equal-profit delay (all): mean {m} | median {md} | p90 {p90} | p95 {p95} | p99 {p99} | max {mx}".format(
+                m=format_minutes(summary.get("mean_equal_profit_delay_min_all", float("nan"))),
+                md=format_minutes(summary.get("median_equal_profit_delay_min_all", float("nan"))),
+                p90=format_minutes(summary.get("p90_equal_profit_delay_min_all", float("nan"))),
+                p95=format_minutes(summary.get("p95_equal_profit_delay_min_all", float("nan"))),
+                p99=format_minutes(summary.get("p99_equal_profit_delay_min_all", float("nan"))),
+                mx=format_minutes(summary.get("max_equal_profit_delay_min_all", float("nan"))),
+            )
+        )
+    if "mean_equal_profit_delay_min_winners" in summary:
+        print(
+            "  • Equal-profit delay (winners): mean {m} | median {md} | p90 {p90} | p95 {p95} | p99 {p99} | max {mx}".format(
+                m=format_minutes(summary.get("mean_equal_profit_delay_min_winners", float("nan"))),
+                md=format_minutes(summary.get("median_equal_profit_delay_min_winners", float("nan"))),
+                p90=format_minutes(summary.get("p90_equal_profit_delay_min_winners", float("nan"))),
+                p95=format_minutes(summary.get("p95_equal_profit_delay_min_winners", float("nan"))),
+                p99=format_minutes(summary.get("p99_equal_profit_delay_min_winners", float("nan"))),
+                mx=format_minutes(summary.get("max_equal_profit_delay_min_winners", float("nan"))),
+            )
+        )
+    if "num_long_trades" in summary:
+        print(
+            "  • Long trades (≥2000m): count {n} ({share:.2%}) | mean dur {m} | median {md} | max {mx}".format(
+                n=summary.get("num_long_trades", 0),
+                share=summary.get("share_long_trades", float("nan")),
+                m=format_minutes(summary.get("mean_long_trade_duration_min", float("nan"))),
+                md=format_minutes(summary.get("median_long_trade_duration_min", float("nan"))),
+                mx=format_minutes(summary.get("max_long_trade_duration_min", float("nan"))),
+            )
+        )
+        print(
+            "    ↳ Equal-profit delay mean {m} | median {md} | max {mx} | gap mean {g} | median {gmd} | p90 {gp90}".format(
+                m=format_minutes(summary.get("mean_long_trade_equal_profit_delay_min", float("nan"))),
+                md=format_minutes(summary.get("median_long_trade_equal_profit_delay_min", float("nan"))),
+                mx=format_minutes(summary.get("max_long_trade_equal_profit_delay_min", float("nan"))),
+                g=_fmt("mean_long_trade_peak_minus_exit_roi_pct"),
+                gmd=_fmt("median_long_trade_peak_minus_exit_roi_pct"),
+                gp90=_fmt("p90_long_trade_peak_minus_exit_roi_pct"),
+            )
+        )
+    if "num_regret_trades" in summary:
+        print(
+            "  • Regret trades (peak>0.5%, exit≤0): count {n} ({share:.2%}) | peak mean {pm} | exit mean {em} | delay p90 {d}".format(
+                n=summary.get("num_regret_trades", 0),
+                share=summary.get("share_regret_trades", float("nan")),
+                pm=_fmt("mean_regret_peak_roi_pct"),
+                em=_fmt("mean_regret_exit_roi_pct"),
+                d=format_minutes(summary.get("p90_regret_delay_from_peak_to_exit_min", float("nan"))),
+            )
+        )
+    if "num_bad_offender_winners" in summary:
+        print(
+            "  • Bad-offender winners (gap≥1%, delay≥240m): count {n} ({share:.2%}) | gap mean {gm} | delay mean {dm} | max delay {dmax}".format(
+                n=summary.get("num_bad_offender_winners", 0),
+                share=summary.get("share_bad_offender_winners", float("nan")),
+                gm=_fmt("mean_bad_offender_gap_pct"),
+                dm=format_minutes(summary.get("mean_bad_offender_equal_profit_delay_min", float("nan"))),
+                dmax=format_minutes(summary.get("max_bad_offender_equal_profit_delay_min", float("nan"))),
+            )
+        )
+    if "mean_sell_tp_conf_at_exit" in summary:
+        print(
+            "  • Exit confidences: TP μ {tp} | Hazard μ {hz} | Combined μ {cb}".format(
+                tp=_fmt("mean_sell_tp_conf_at_exit", suffix=""),
+                hz=_fmt("mean_sell_hazard_conf_at_exit", suffix=""),
+                cb=_fmt("mean_sell_combined_conf_at_exit", suffix=""),
+            )
+        )
+    if "mean_sell_tp_conf_at_exit_long_trades" in summary:
+        print(
+            "    ↳ Long trades: TP μ {tp} | Hazard μ {hz} | Combined μ {cb}".format(
+                tp=_fmt("mean_sell_tp_conf_at_exit_long_trades", suffix=""),
+                hz=_fmt("mean_sell_hazard_conf_at_exit_long_trades", suffix=""),
+                cb=_fmt("mean_sell_combined_conf_at_exit_long_trades", suffix=""),
+            )
+        )
     if summary.get("target_available"):
         target_trades = summary.get("target_trades", 0.0)
         coverage = (summary["trades"] / target_trades * 100.0) if target_trades else float("nan")
@@ -5236,6 +5699,35 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Manually override the sell confidence threshold (0-1 range).",
     )
+    parser.add_argument(
+        "--sell-tp-weight",
+        type=float,
+        default=0.7,
+        help="Blend weight for the take-profit head in SELL confidence (default: 0.7).",
+    )
+    parser.add_argument(
+        "--sell-hazard-weight",
+        type=float,
+        default=0.3,
+        help="Blend weight for the hazard head in SELL confidence (default: 0.3).",
+    )
+    parser.add_argument(
+        "--rank-sell-checkpoints",
+        action="store_true",
+        help="Evaluate recent sell checkpoints, pick best by total ROI, copy to best_model_sell.pt, and continue with that model.",
+    )
+    parser.add_argument(
+        "--rank-window-hours",
+        type=float,
+        default=24.0,
+        help="Window (hours) from newest checkpoint to include in ranking (default: 24h).",
+    )
+    parser.add_argument(
+        "--rank-workers",
+        type=int,
+        default=1,
+        help="Concurrent sell checkpoint evaluations (default: 1; CUDA force=1).",
+    )
     parser.add_argument("--chart-count", type=int, default=5, help="How many trade overlays to render.")
     parser.add_argument(
         "--open-images",
@@ -5412,8 +5904,34 @@ def main() -> None:
     forced_zero_features: Optional[Dict[str, Any]] = None
     precision_dtype = _precision_to_dtype(getattr(args, "precision", "fp32"))
 
+    if args.rank_sell_checkpoints:
+        best_ckpt, payload = rank_sell_checkpoints(args)
+        if best_ckpt is None or payload is None:
+            return
+        args.sell_checkpoint_override = best_ckpt
+        args.rank_payload = payload
+        print(c(f"Continuing full evaluation using ranked best checkpoint {best_ckpt}", GREEN))
+
     if args.unseen_inference:
         run_unseen_inference(args, device, precision_dtype)
+        return
+
+    if getattr(args, "rank_payload", None):
+        payload = args.rank_payload
+        buy_preds = payload["buy_preds"]
+        sell_preds = payload["sell_preds"]
+        buy_model_ref = sell_model_ref = None
+        candles_override = None
+        proceed_with_predictions(
+            args,
+            device,
+            precision_dtype,
+            buy_preds,
+            sell_preds,
+            buy_model_ref,
+            sell_model_ref,
+            candles_override,
+        )
         return
 
     if args.unseen:
