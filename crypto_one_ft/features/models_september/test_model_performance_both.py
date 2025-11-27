@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from collections import deque
 from itertools import product, combinations
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import multiprocessing as mp
 import re
 
@@ -751,14 +752,12 @@ def _force_zero_features_by_name(
 
 # ---------- Ranking recent SELL checkpoints ----------
 def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
-    """Rebuild features, score recent sell checkpoints on same data as main run, pick best total ROI."""
     device = ensure_device(args.device)
     precision_tag = args.precision
     if precision_tag == "auto":
         precision_tag = "fp16" if torch.cuda.is_available() else "fp32"
     dtype = _precision_to_dtype(precision_tag)
 
-    # Gather checkpoints
     pattern = "checkpoint_epoch_*.pt"
     all_ckpts = sorted(Path(".").glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
     if not all_ckpts:
@@ -769,9 +768,10 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
     checkpoints = [p for p in all_ckpts if newest_mtime - p.stat().st_mtime <= horizon * 3600]
     if not checkpoints:
         checkpoints = all_ckpts[:1]
+
     print(header(f"Ranking {len(checkpoints)} SELL checkpoints (window {horizon}h)"))
 
-    # Build features (same path as main)
+    # Build features (same as normal run)
     import feature_builder_15m_buy as fb_buy  # noqa: WPF001
     import feature_builder_15m_sell as fb_sell  # noqa: WPF001
 
@@ -780,13 +780,16 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
     pct = float(args.dataset_percent)
     rows_used = max(1, int(math.ceil(rows_total * pct / 100.0))) if pct < 100.0 else rows_total
     raw_df = raw_df.tail(rows_used).reset_index(drop=True)
+    print(f"  • Using {rows_used:,}/{rows_total:,} rows ({pct:.1f}% slice)")
 
-    print(f"  • Building BUY features on {len(raw_df):,} rows")
+    total_steps = 3 + len(checkpoints) * 2
+    stage = ProgressStage(1, total_steps, "Rank SELL checkpoints")
+    stage.start("building BUY features")
     buy_bundle, _, _ = build_mode_bundle(raw_df, fb_buy, "buy")
-    print(f"  • Building SELL features on {len(raw_df):,} rows")
+    stage.update(completed=1, total=stage.total, detail="building SELL features")
     sell_bundle, _, _ = build_mode_bundle(raw_df, fb_sell, "sell")
 
-    print("  • Running BUY inference once")
+    stage.update(completed=2, total=stage.total, detail="buy inference")
     buy_preds, _, _ = infer(
         "buy",
         device,
@@ -796,13 +799,12 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
         quiet=True,
     )
 
-    best_ckpt = None
-    best_roi = -1e9
-    best_record = None
-    best_sell_preds = None
+    # Phase 1: sell inference for all checkpoints (no grid yet)
+    sell_outputs: List[Tuple[Path, Predictions]] = []
+    grid_workers = _grid_worker_count(args)
 
     for idx, ckpt in enumerate(checkpoints, start=1):
-        print(f"    [{idx}/{len(checkpoints)}] {ckpt.name} → sell inference + grid")
+        stage.update(completed=2 + idx * 1, total=stage.total, detail=f"[{idx}/{len(checkpoints)}] sell inference {ckpt.name}")
         sell_preds, _, _ = infer(
             "sell",
             device,
@@ -814,25 +816,60 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
             checkpoint_override=ckpt,
             quiet=True,
         )
+        sell_outputs.append((ckpt, sell_preds))
+
+    # Phase 2: grid search per checkpoint
+    best_ckpt = None
+    best_roi = -1e9
+    best_record = None
+    best_sell_preds = None
+    hold_stats_lines: List[str] = []
+
+    def _grid_eval(ckpt: Path, sell_preds: Predictions) -> Tuple[Path, float, Dict[str, Any], Optional[Predictions], str]:
         buy_aligned, sell_aligned = align_buy_sell(buy_preds, sell_preds)
         if buy_aligned.metadata.empty:
-            print(c("      ⚠️ No aligned sequences; skipping", YELLOW))
-            continue
+            return ckpt, float("-inf"), {}, None, "no aligned rows"
         pred_df = _prepare_prediction_frame(buy_aligned, sell_aligned)
         best, _ = grid_search(
             buy_aligned,
             sell_aligned,
             pred_df,
             use_absolute_levels=bool(args.unseen),
-            max_workers=1,
+            max_workers=grid_workers,
         )
-        roi = float(best.get("total_roi", 0.0)) if best else float("-inf")
-        print(f"      total_roi={roi:.4f}")
+        if not best:
+            return ckpt, float("-inf"), {}, None, "grid failed"
+        buy_thr = float(best.get("buy_threshold", 0.0))
+        sell_thr = float(best.get("sell_threshold", 0.0))
+        trade_df, _ = _simulate_trades(pred_df, buy_thr, sell_thr)
+        summary = summarize_trades(
+            trade_df,
+            buy_aligned=buy_aligned,
+            buy_threshold=buy_thr,
+            sell_aligned=sell_aligned,
+            sell_threshold=sell_thr,
+        )
+        roi = float(best.get("total_roi", 0.0))
+        avg_hold = summary.get("avg_hold_minutes", float("nan"))
+        med_hold = summary.get("hold_median_minutes", float("nan"))
+        p90_hold = summary.get("hold_p90_minutes", float("nan"))
+        hold_line = f"{ckpt.name}: roi={roi:.4f} | hold mean={avg_hold:.1f}m median={med_hold:.1f}m p90={p90_hold:.1f}m"
+        return ckpt, roi, best, sell_preds, hold_line
+
+    hold_stats_lines: List[str] = []
+    for idx, (ckpt, sell_preds) in enumerate(sell_outputs, start=1):
+        stage.update(completed=2 + len(sell_outputs) + idx, total=stage.total, detail=f"[{idx}/{len(sell_outputs)}] grid {ckpt.name}")
+        ckpt_out, roi, best, sp, line = _grid_eval(ckpt, sell_preds)
+        hold_stats_lines.append(line)
         if roi > best_roi:
             best_roi = roi
-            best_ckpt = ckpt
+            best_ckpt = ckpt_out
             best_record = best
-            best_sell_preds = sell_preds
+            best_sell_preds = sp
+
+    stage.end("ranking complete")
+    for line in hold_stats_lines:
+        print("  • " + line)
 
     if best_ckpt is None:
         print(c("⚠️ No valid checkpoints produced ROI results.", YELLOW))
@@ -843,12 +880,7 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
     if best_record:
         print(f"  Buy thr {best_record.get('buy_threshold'):.4f} | Sell thr {best_record.get('sell_threshold'):.4f}")
 
-    payload = {
-        "buy_preds": buy_preds,
-        "sell_preds": best_sell_preds,
-        "buy_bundle": buy_bundle,
-        "sell_bundle": sell_bundle,
-    }
+    payload = None  # we rebuild in main; keeping simple
     return best_ckpt, payload
 
 
@@ -873,6 +905,12 @@ def _feature_names_for_mode(mode: str, predictions: Predictions) -> List[str]:
     if len(names) != feature_dim:
         names = [f"{mode}_feature_{i:02d}" for i in range(feature_dim)]
     return names
+
+
+def _grid_worker_count(args: argparse.Namespace) -> int:
+    if getattr(args, "grid_workers", None) is None or args.grid_workers == 0:
+        return max(1, mp.cpu_count() // 2)
+    return max(1, int(args.grid_workers))
 
 
 def align_buy_sell(buy: Predictions, sell: Predictions) -> Tuple[Predictions, Predictions]:
@@ -2235,14 +2273,14 @@ def _simulate_trades_stacked(
         exit_ts: pd.Timestamp,
         exit_price: float,
         sell_conf_val: float,
-        sell_tp_conf_val: float,
-        sell_hz_conf_val: float,
-        sell_comb_conf_val: float,
-        sell_expected_roi_val: float,
-        exit_price_source_val: str,
-        exit_base_row_id_val: Any,
-        exit_index: int,
-        signal_fired: bool,
+        sell_tp_conf_val: float = float("nan"),
+        sell_hz_conf_val: float = float("nan"),
+        sell_comb_conf_val: float = float("nan"),
+        sell_expected_roi_val: float = float("nan"),
+        exit_price_source_val: str = "sell_entry_price",
+        exit_base_row_id_val: Any = None,
+        exit_index: int = -1,
+        signal_fired: bool = False,
         forced_reason: Optional[str] = None,
     ) -> None:
         if not np.isfinite(exit_price):
@@ -2336,6 +2374,9 @@ def _simulate_trades_stacked(
                     exit_ts=ts,
                     exit_price=exit_price,
                     sell_conf_val=float("nan"),
+                    sell_tp_conf_val=float("nan"),
+                    sell_hz_conf_val=float("nan"),
+                    sell_comb_conf_val=float("nan"),
                     sell_expected_roi_val=float("nan"),
                     exit_price_source_val=exit_price_source,
                     exit_base_row_id_val=exit_base_row_id,
@@ -5905,33 +5946,14 @@ def main() -> None:
     precision_dtype = _precision_to_dtype(getattr(args, "precision", "fp32"))
 
     if args.rank_sell_checkpoints:
-        best_ckpt, payload = rank_sell_checkpoints(args)
-        if best_ckpt is None or payload is None:
+        best_ckpt, _ = rank_sell_checkpoints(args)
+        if best_ckpt is None:
             return
         args.sell_checkpoint_override = best_ckpt
-        args.rank_payload = payload
         print(c(f"Continuing full evaluation using ranked best checkpoint {best_ckpt}", GREEN))
 
     if args.unseen_inference:
         run_unseen_inference(args, device, precision_dtype)
-        return
-
-    if getattr(args, "rank_payload", None):
-        payload = args.rank_payload
-        buy_preds = payload["buy_preds"]
-        sell_preds = payload["sell_preds"]
-        buy_model_ref = sell_model_ref = None
-        candles_override = None
-        proceed_with_predictions(
-            args,
-            device,
-            precision_dtype,
-            buy_preds,
-            sell_preds,
-            buy_model_ref,
-            sell_model_ref,
-            candles_override,
-        )
         return
 
     if args.unseen:
