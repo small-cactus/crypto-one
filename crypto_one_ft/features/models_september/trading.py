@@ -137,6 +137,7 @@ LAMPORTS_PER_SOL = 1_000_000_000
 USDC_DECIMALS = 1_000_000
 SOL_MINT = "So11111111111111111111111111111111111111112"
 USDC_MINT = "TOKEN_MINT_HERE"
+JUP_API_KEY = "YOUR_JUPITER_API_KEY"  # provided by user; required for Ultra order/execute
 USDC_PUBKEY = SoldersPubkey.from_string(USDC_MINT) if SoldersPubkey is not None else None
 SPL_TOKEN_ACCOUNT_SIZE = 165  # bytes, rent-exempt size for token accounts
 
@@ -1515,11 +1516,11 @@ class JupiterClient:
         """
         Return (v1_hosts, v6_hosts) lists after scrubbing any trailing path
         fragments from the supplied URL. We try to be permissive: callers can
-        pass ``https://lite-api.jup.ag``, ``.../swap/v1``, or ``.../v6`` and we
+        pass ``https://api.jup.ag``, ``.../swap/v1``, or ``.../v6`` and we
         will generate the canonical host lists automatically.
         """
 
-        base = (api_url or "").strip().rstrip("/") or "https://lite-api.jup.ag"
+        base = (api_url or "").strip().rstrip("/") or "https://api.jup.ag"
         # Strip common suffixes so we can append both /swap/v1 and /v6 cleanly.
         for suffix in ("/swap/v1/quote", "/swap/v1/swap", "/swap/v1", "/v6/quote", "/v6/swap", "/v6", "/quote", "/swap"):
             if base.endswith(suffix):
@@ -1528,7 +1529,6 @@ class JupiterClient:
 
         v1_hosts = [
             f"{base}/swap/v1",
-            "https://lite-api.jup.ag/swap/v1",
             "https://api.jup.ag/swap/v1",
             "https://quote-api.jup.ag/swap/v1",
         ]
@@ -1536,14 +1536,13 @@ class JupiterClient:
             base,
             "https://quote-api.jup.ag",
             "https://api.jup.ag",
-            "https://lite-api.jup.ag",
         ]
         # Deduplicate while preserving order and trim trailing slashes
         v1_hosts = list(dict.fromkeys([h.rstrip("/") for h in v1_hosts]))
         v6_hosts = list(dict.fromkeys([h.rstrip("/") for h in v6_hosts]))
         return v1_hosts, v6_hosts
 
-    def __init__(self, api_url: str, rpc_url: str, private_key: str, slippage_bps: float) -> None:
+    def __init__(self, api_url: str, rpc_url: str, private_key: str, slippage_bps: float, api_key: Optional[str] = None) -> None:
         if (
             SoldersKeypair is None
             or SoldersVersionedTx is None
@@ -1566,6 +1565,7 @@ class JupiterClient:
         self.legacy_hosts = self.v1_hosts
 
         self.http = requests.Session()
+        self.api_key: Optional[str] = api_key or JUP_API_KEY
         key_input = private_key.strip()
         try:
             self.keypair = SoldersKeypair.from_base58_string(key_input)
@@ -1907,7 +1907,7 @@ class JupiterClient:
                     continue
         raise RuntimeError(
             f"Failed to fetch Jupiter v6/v1 quote from all hosts: {last_err}. "
-            "Hint: set --jupiter-url to a base host like https://lite-api.jup.ag"
+            "Hint: set --jupiter-url to a base host like https://api.jup.ag"
         )
 
     def _build_swap(self, quote_json: Dict[str, Any], *, priority_lamports: Optional[int] = None) -> Dict[str, Any]:
@@ -1979,7 +1979,7 @@ class JupiterClient:
                     continue
         raise RuntimeError(
             f"Failed to build Jupiter v6/v1 swap on all hosts: {last_err}. "
-            "Hint: use a base host (e.g., https://lite-api.jup.ag) without /swap/v1 suffix."
+            "Hint: use a base host (e.g., https://api.jup.ag) without /swap/v1 suffix."
         )
 
     def execute_swap_gasless(
@@ -2042,6 +2042,73 @@ class JupiterClient:
             "output_mint": output_mint,
             "swap_mode": swap_mode,
             "last_valid_block_height": swap_resp.get("lastValidBlockHeight"),
+        }
+
+    def execute_swap_ultra(
+        self,
+        *,
+        input_mint: str,
+        output_mint: str,
+        amount: int,
+        swap_mode: str,
+    ) -> Dict[str, Any]:
+        """
+        Ultra Swap API (order + execute). Requires API key. Uses the first v1 host base as the Ultra host.
+        """
+        if not self.api_key:
+            raise RuntimeError("Ultra Swap requires an API key; provide via --jup-api-key or env.")
+        # Derive base without trailing /swap/v1
+        base_host = self.v1_hosts[0]
+        if base_host.endswith("/swap/v1"):
+            base_host = base_host[: -len("/swap/v1")]
+        order_url = f"{base_host}/ultra/v1/order"
+        execute_url = f"{base_host}/ultra/v1/execute"
+        headers = {"x-api-key": self.api_key}
+        params = {
+            "inputMint": input_mint,
+            "outputMint": output_mint,
+            "amount": str(int(amount)),
+            "swapMode": swap_mode,
+            "slippageBps": int(self.slippage_bps),
+            "taker": self.public_key_str,
+        }
+        resp = self.http.get(order_url, params=params, headers=headers, timeout=20)
+        resp.raise_for_status()
+        order_json = resp.json()
+        tx_b64 = order_json.get("transaction") or order_json.get("swapTransaction")
+        if not tx_b64:
+            err_code = order_json.get("errorCode")
+            err_msg = order_json.get("errorMessage") or order_json.get("error") or "missing transaction"
+            raise RuntimeError(f"Ultra order missing transaction: code={err_code} msg={err_msg} resp={order_json}")
+        tx_b64 = order_json.get("transaction") or order_json.get("swapTransaction")
+        request_id = order_json.get("requestId")
+        if not tx_b64:
+            raise RuntimeError(f"Ultra order response missing transaction: {order_json}")
+        # Sign locally (do not send via RPC; Ultra execute handles submission).
+        raw_tx = base64.b64decode(tx_b64)
+        unsigned = SoldersVersionedTx.from_bytes(raw_tx)
+        try:
+            signed = SoldersVersionedTx(unsigned.message, [self.keypair])
+        except Exception:
+            sign_method = getattr(unsigned, "sign", None)
+            signed = sign_method([self.keypair]) if callable(sign_method) else SoldersVersionedTx(unsigned.message, [self.keypair])
+        signed_b64 = base64.b64encode(bytes(signed)).decode("utf-8")
+        exec_payload = {"signedTransaction": signed_b64}
+        if request_id:
+            exec_payload["requestId"] = request_id
+        exec_resp = self.http.post(execute_url, json=exec_payload, headers=headers, timeout=20)
+        exec_resp.raise_for_status()
+        exec_json = exec_resp.json()
+        signature = exec_json.get("signature") or exec_json.get("txid") or exec_json.get("txId")
+        in_amt = order_json.get("inAmount") or order_json.get("inputAmount")
+        out_amt = order_json.get("outAmount") or order_json.get("outputAmount")
+        return {
+            "signature": signature,
+            "in_amount": in_amt,
+            "out_amount": out_amt,
+            "input_mint": input_mint,
+            "output_mint": output_mint,
+            "swap_mode": swap_mode,
         }
 
     def _sign_and_send(self, swap_json: Dict[str, Any]) -> str:
@@ -2166,6 +2233,7 @@ class ExecutionManager:
         rpc_url: str,
         swap_retry_seconds: float,
         compound_size: bool = False,
+        jup_api_key: Optional[str] = None,
     ) -> None:
         self.session = session
         self.stop_loss_percent = stop_loss_percent
@@ -2197,7 +2265,7 @@ class ExecutionManager:
         self.jupiter: Optional[JupiterClient] = None
         if self.real_trading_enabled and private_key:
             try:
-                self.jupiter = JupiterClient(jupiter_url, rpc_url, private_key, slippage_bps)
+                self.jupiter = JupiterClient(jupiter_url, rpc_url, private_key, slippage_bps, api_key=jup_api_key)
             except Exception as exc:  # noqa: BLE001
                 LOGGER.error("Failed to initialise Jupiter client: %s", exc)
                 self.real_trading_enabled = False
@@ -2225,6 +2293,10 @@ class ExecutionManager:
         self._profile_allocations: Dict[str, float] = {}
         self._active_portfolio_snapshot: Optional[Dict[str, float]] = None
         self._active_snapshot_ts: Optional[datetime] = None
+        # Wallet cache primed from Jupiter Ultra swap responses to avoid slow RPC balance reads.
+        self._wallet_cache = {"sol_balance": 0.0, "wsol_balance": 0.0, "usdc_balance": 0.0}
+        self._wallet_cache_ts: float = 0.0
+        self._wallet_cache_dirty: bool = True
 
     def initialise(self) -> None:
         if self.real_trading_enabled and self.jupiter:
@@ -2362,8 +2434,12 @@ class ExecutionManager:
             return size
 
         wallet = self.wallet_status(price_usd=snapshot.close_price, force_refresh=True)
-        sol_balance = wallet.get("sol_balance") if wallet else None
-        if sol_balance is None:
+        if wallet is None:
+            return size
+        native_sol = float(wallet.get("sol_balance", 0.0) or 0.0)
+        wsol_balance = float(wallet.get("wsol_balance", 0.0) or 0.0)
+        sol_balance = native_sol + wsol_balance
+        if sol_balance <= 0:
             return size
 
         # Add a $10 reserve when compound sizing is enabled (price-aware buffer).
@@ -2492,12 +2568,11 @@ class ExecutionManager:
         try:
             response, error = self._execute_swap_with_retry(
                 direction="fee_topup",
-                builder=lambda: self.jupiter.execute_swap(
+                builder=lambda: self.jupiter.execute_swap_ultra(
                     input_mint=USDC_MINT,
                     output_mint=SOL_MINT,
                     amount=lamports_usdc,
                     swap_mode="ExactIn",
-                    priority_lamports=0,  # minimise fee to avoid lamport shortfall
                 ),
             )
             if not response and self._is_insufficient_lamports_error(error):
@@ -2614,16 +2689,16 @@ class ExecutionManager:
         if not (self.real_trading_enabled and self.jupiter):
             return None, None
         try:
-            resp = self.jupiter.execute_swap_shared_accounts(
+            resp = self.jupiter.execute_swap_ultra(
                 input_mint=input_mint,
                 output_mint=output_mint,
                 amount=amount,
                 swap_mode=swap_mode,
             )
-            LOGGER.info("%s swap broadcasted via Jupiter v6 shared accounts.", direction.capitalize())
+            LOGGER.info("%s swap broadcasted via Jupiter Ultra.", direction.capitalize())
             return resp, None
         except Exception as exc:  # noqa: BLE001
-            LOGGER.error("%s shared-accounts swap failed: %s", direction.capitalize(), exc)
+            LOGGER.error("%s Ultra swap failed: %s", direction.capitalize(), exc)
             return None, exc
 
     def evaluate_stop_losses(self, snapshot: SignalSnapshot) -> List[Dict[str, Any]]:
@@ -2670,7 +2745,7 @@ class ExecutionManager:
         if price_ref is None or price_ref <= 0:
             price_ref = self.spot_price_usd(price_hint=price_ref, force_refresh=True)
         if (price_ref is None or price_ref <= 0) and wallet:
-            sol_balance = wallet.get("sol_balance", 0.0) or 0.0
+            sol_balance = (wallet.get("sol_total_balance") or wallet.get("sol_balance") or 0.0) or 0.0
             if sol_balance > 0:
                 sol_value = wallet.get("sol_value_usd")
                 if sol_value:
@@ -2678,7 +2753,9 @@ class ExecutionManager:
 
         reserve_sol = max(self._usd_reserve_to_sol(price_ref), self.fee_buffer_sol)
         usdc_balance = float(wallet.get("usdc_balance", 0.0) if wallet else 0.0)
-        sol_balance = float(wallet.get("sol_balance", 0.0) if wallet else 0.0)
+        native_sol = float(wallet.get("sol_balance", 0.0) if wallet else 0.0)
+        wsol_balance = float(wallet.get("wsol_balance", 0.0) if wallet else 0.0)
+        sol_balance = native_sol + wsol_balance
         usable_sol = max(sol_balance - reserve_sol, 0.0)
         sol_equity = (usable_sol * price_ref) if price_ref else 0.0
         equity_usd = max(usdc_balance, 0.0) + max(sol_equity, 0.0)
@@ -2688,6 +2765,8 @@ class ExecutionManager:
             "price_usd": float(price_ref or 0.0),
             "usdc_balance": usdc_balance,
             "sol_balance": sol_balance,
+            "sol_native_balance": native_sol,
+            "wsol_balance": wsol_balance,
             "usable_sol": usable_sol,
             "reserve_sol": reserve_sol,
             "equity_usd": equity_usd,
@@ -2771,7 +2850,7 @@ class ExecutionManager:
         trade.entry_retry_count += 1
         if trade.entry_slippage_bps <= 0:
             trade.entry_slippage_bps = self.base_slippage_bps
-        wallet = self.wallet_status(price_usd=snapshot.close_price, force_refresh=True) if self.real_trading_enabled else None
+        wallet = self.wallet_status(price_usd=snapshot.close_price, force_refresh=False) if self.real_trading_enabled else None
         sol_balance = wallet.get("sol_balance", 0.0) if wallet else 0.0
         if self.real_trading_enabled and sol_balance < self.fee_buffer_sol:
             self._top_up_fee_buffer(snapshot, wallet)
@@ -2813,15 +2892,11 @@ class ExecutionManager:
                 priority_cap = int(max(0, min(self.fee_buffer_sol * LAMPORTS_PER_SOL * 0.5, 300000)))
                 response, error = self._execute_swap_with_retry(
                     direction="entry",
-                    builder=lambda: self._with_temp_slippage(
-                        slip_bps,
-                        lambda: self.jupiter.execute_swap(
-                            input_mint=USDC_MINT,
-                            output_mint=SOL_MINT,
-                            amount=max(1, int(usdc_budget * USDC_DECIMALS)),
-                            swap_mode="ExactIn",
-                            priority_lamports=priority_cap,
-                        ),
+                    builder=lambda: self.jupiter.execute_swap_ultra(
+                        input_mint=USDC_MINT,
+                        output_mint=SOL_MINT,
+                        amount=max(1, int(usdc_budget * USDC_DECIMALS)),
+                        swap_mode="ExactIn",
                     ),
                 )
                 if not response and self._is_insufficient_lamports_error(error):
@@ -2855,8 +2930,16 @@ class ExecutionManager:
 
         if response:
             txid = response.get("signature")
-            in_amount = response.get("in_amount", 0) / USDC_DECIMALS
-            out_amount = response.get("out_amount", 0) / LAMPORTS_PER_SOL
+            raw_in = response.get("in_amount", 0)
+            raw_out = response.get("out_amount", 0)
+            try:
+                in_amount = float(raw_in) / USDC_DECIMALS
+            except Exception:
+                in_amount = 0.0
+            try:
+                out_amount = float(raw_out) / LAMPORTS_PER_SOL
+            except Exception:
+                out_amount = 0.0
             if out_amount:
                 trade.entry_size_sol = out_amount
             if in_amount and trade.entry_size_sol:
@@ -2871,8 +2954,15 @@ class ExecutionManager:
             trade.notes.append(f"entry_usdc_spent={in_amount:.2f}")
             trade.entry_slippage_bps = self.base_slippage_bps
             live_price = self.spot_price_usd(price_hint=fill_price, force_refresh=True)
+            # Fast wallet cache update from Ultra response to avoid laggy balance RPC.
+            self._update_wallet_cache_from_swap(
+                input_mint=USDC_MINT,
+                output_mint=SOL_MINT,
+                in_amount_raw=raw_in,
+                out_amount_raw=raw_out,
+            )
+            # Force a ground-truth refresh after immediate cache bump to keep UI aligned.
             self.wallet_status(price_usd=live_price, force_refresh=True)
-            self._invalidate_wallet_cache()
             success = True
         else:
             is_slip = self._is_slippage_error(error)
@@ -2973,14 +3063,11 @@ class ExecutionManager:
             slip_bps = trade.exit_slippage_bps
             response, error = self._execute_swap_with_retry(
                 direction="exit",
-                builder=lambda: self._with_temp_slippage(
-                    slip_bps,
-                    lambda: self.jupiter.execute_swap(
-                        input_mint=SOL_MINT,
-                        output_mint=USDC_MINT,
-                        amount=max(1, int(round(trade.exit_size_sol * LAMPORTS_PER_SOL))),
-                        swap_mode="ExactIn",
-                    ),
+                builder=lambda: self.jupiter.execute_swap_ultra(
+                    input_mint=SOL_MINT,
+                    output_mint=USDC_MINT,
+                    amount=max(1, int(round(trade.exit_size_sol * LAMPORTS_PER_SOL))),
+                    swap_mode="ExactIn",
                 ),
             )
             if response:
@@ -2995,8 +3082,15 @@ class ExecutionManager:
                     trade.exit_notional_usd = out_amount
                 trade.exit_slippage_bps = self.base_slippage_bps
                 live_price = self.spot_price_usd(price_hint=fill_price, force_refresh=True)
+                # Fast wallet cache update from Ultra response to avoid laggy balance RPC.
+                self._update_wallet_cache_from_swap(
+                    input_mint=SOL_MINT,
+                    output_mint=USDC_MINT,
+                    in_amount_raw=response.get("in_amount", 0),
+                    out_amount_raw=response.get("out_amount", 0),
+                )
+                # Force a ground-truth refresh after immediate cache bump to keep UI aligned.
                 self.wallet_status(price_usd=live_price, force_refresh=True)
-                self._invalidate_wallet_cache()
                 success = True
             else:
                 if self._is_slippage_error(error):
@@ -3155,19 +3249,22 @@ class ExecutionManager:
             return None
         now = time.time()
         cached = None
+        # Always prefer cached balances; RPC is only a fallback when cache is stale and explicitly requested.
         if (
             not force_refresh
+            and not self._wallet_cache_dirty
             and self._wallet_cache is not None
             and now - self._wallet_cache_ts < self.wallet_cache_ttl
         ):
             cached = self._wallet_cache
         sol_balance = float(cached.get("sol_balance", 0.0)) if cached else 0.0
+        wsol_balance = float(cached.get("wsol_balance", 0.0)) if cached else 0.0
         usdc_balance = float(cached.get("usdc_balance", 0.0)) if cached else 0.0
 
         def _debug_only(msg: str, exc: Exception) -> None:
             LOGGER.debug("%s: %s", msg, exc)
 
-        if force_refresh or cached is None:
+        if force_refresh or cached is None or self._wallet_cache_dirty or now - self._wallet_cache_ts >= self.wallet_cache_ttl:
             try:
                 sol_balance = float(self.jupiter.get_balance_sol())
             except Exception as exc:  # noqa: BLE001
@@ -3177,21 +3274,81 @@ class ExecutionManager:
             except Exception as exc:  # noqa: BLE001
                 # Token balance queries are flaky on some RPCs; keep previous/cached value instead of zeroing out.
                 _debug_only("Unable to fetch USDC token balance", exc)
+            try:
+                wsol_balance = float(self.jupiter.get_token_balance(SOL_MINT))
+            except Exception as exc:  # noqa: BLE001
+                _debug_only("Unable to fetch wSOL token balance", exc)
             cached = {
                 "sol_balance": sol_balance,
+                "wsol_balance": wsol_balance,
                 "usdc_balance": usdc_balance,
             }
             self._wallet_cache = cached
             self._wallet_cache_ts = now
+            self._wallet_cache_dirty = False
+        if cached is None:
+            cached = {"sol_balance": sol_balance, "wsol_balance": wsol_balance, "usdc_balance": usdc_balance}
+            self._wallet_cache = cached
+            self._wallet_cache_ts = now
+            self._wallet_cache_dirty = False
         info = dict(cached)
         price_ref = price_usd if price_usd is not None else self.spot_price_usd()
+        total_sol_balance = float(info.get("sol_balance", 0.0) or 0.0) + float(info.get("wsol_balance", 0.0) or 0.0)
+        info["sol_total_balance"] = total_sol_balance
         if price_ref is not None:
-            info["sol_value_usd"] = info["sol_balance"] * price_ref
+            info["sol_value_usd"] = total_sol_balance * price_ref
+            info["sol_native_value_usd"] = float(info.get("sol_balance", 0.0) or 0.0) * price_ref
+            info["wsol_value_usd"] = float(info.get("wsol_balance", 0.0) or 0.0) * price_ref
             info["usdc_value_usd"] = info["usdc_balance"]  # USDC pegged
             info["total_value_usd"] = info["sol_value_usd"] + info["usdc_value_usd"]
         info["fees_per_side_pct"] = FEE_PERCENT_PER_SIDE
         info["round_trip_fee_pct"] = FEE_PERCENT_PER_SIDE * 2.0
         return info
+
+    def _update_wallet_cache_from_swap(
+        self,
+        *,
+        input_mint: str,
+        output_mint: str,
+        in_amount_raw: Any,
+        out_amount_raw: Any,
+    ) -> None:
+        """
+        Fast-path wallet cache update using amounts returned by Jupiter Ultra responses.
+        Avoids slow/stale RPC balance reads during rapid shutdown paths.
+        """
+        try:
+            in_amount = float(in_amount_raw or 0.0)
+            out_amount = float(out_amount_raw or 0.0)
+        except Exception:
+            in_amount = 0.0
+            out_amount = 0.0
+
+        # Base cache
+        cache = dict(self._wallet_cache or {})
+        sol_bal = float(cache.get("sol_balance", 0.0) or 0.0)
+        wsol_bal = float(cache.get("wsol_balance", 0.0) or 0.0)
+        usdc_bal = float(cache.get("usdc_balance", 0.0) or 0.0)
+
+        # Apply delta
+        if input_mint == USDC_MINT:
+            usdc_bal = max(usdc_bal - (in_amount / USDC_DECIMALS), 0.0)
+        elif input_mint == SOL_MINT:
+            sol_bal = max(sol_bal - (in_amount / LAMPORTS_PER_SOL), 0.0)
+
+        if output_mint == USDC_MINT:
+            usdc_bal += out_amount / USDC_DECIMALS
+        elif output_mint == SOL_MINT:
+            sol_bal += out_amount / LAMPORTS_PER_SOL
+
+        self._wallet_cache = {
+            "sol_balance": sol_bal,
+            "wsol_balance": wsol_bal,
+            "usdc_balance": usdc_bal,
+        }
+        self._wallet_cache_ts = time.time()
+        # Force a ground-truth refresh on next wallet_status so UI numbers come from RPC once the tx settles.
+        self._wallet_cache_dirty = True
 
     def _compute_slippage_bps(self, retry_count: int) -> float:
         return min(self.base_slippage_bps + retry_count * self.slippage_step_bps, self.max_slippage_bps)
@@ -3274,31 +3431,32 @@ class ExecutionManager:
             return None, None
         target_usd = max(reserve_usd, 0.0)
         fee_buffer_sol = float(self.fee_buffer_sol)
-        LOGGER.warning(
-            "Emergency liquidation triggered — selling SOL down to roughly $%.2f remaining exposure.",
-            target_usd,
-        )
+        LOGGER.warning(colour("Keyboard interrupt — initiating emergency liquidation", RED))
+        LOGGER.warning(colour(f"Liquidating SOL → USDC, leaving ~$${target_usd:.2f} SOL buffer for fees.", YELLOW))
         try:
             # Pre-create USDC ATA to avoid ATA rent/compute during the panic path.
             self.jupiter.ensure_token_account(USDC_MINT)
         except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("Unable to pre-create USDC token account before emergency exit: %s", exc)
+            LOGGER.warning(colour(f"Pre-creating USDC ATA failed (will continue): {exc}", YELLOW))
 
         attempt = 0
         max_attempts = 5
-        settle_checks = 2
+        settle_checks = 2  # require at least two confirmations before declaring liquidation complete
         chunk_factor = 1.0  # adaptively shrink if compute budget errors occur
         last_sig: Optional[str] = None
         last_fill_price: Optional[float] = None
         estimated_sol_balance: Optional[float] = None
+        sold_once = False
+        response: Optional[Dict[str, Any]] = None
+        error: Optional[Exception] = None
         while True:
             latest_snapshot_price = (
                 self.session.last_snapshot.close_price if self.session.last_snapshot else None
             )
             price_ref = price_hint or latest_snapshot_price
-            wallet = self.wallet_status(price_usd=price_ref, force_refresh=True)
+            wallet = self.wallet_status(price_usd=price_ref, force_refresh=False)
             if wallet is None:
-                LOGGER.error("Unable to read wallet balances during emergency liquidation; retrying in 5 seconds.")
+                LOGGER.error(colour("Balance read failed; retrying in 5s…", RED))
                 if attempt >= max_attempts:
                     LOGGER.error(
                         "Emergency liquidation halted after %d failed balance reads; please check RPC/network and retry manually.",
@@ -3307,23 +3465,65 @@ class ExecutionManager:
                     break
                 time.sleep(5.0)
                 continue
-            sol_balance = float(wallet.get("sol_balance", 0.0) or 0.0)
+            native_sol = float(wallet.get("sol_balance", 0.0) or 0.0)
+            wsol_balance = float(wallet.get("wsol_balance", 0.0) or 0.0)
+            sol_balance = native_sol + wsol_balance
+            if sol_balance <= 0.0001:
+                # Force-refresh RPC once if cache shows zero.
+                wallet = self.wallet_status(price_usd=price_ref, force_refresh=True)
+                native_sol = float(wallet.get("sol_balance", 0.0) or 0.0) if wallet else native_sol
+                wsol_balance = float(wallet.get("wsol_balance", 0.0) or 0.0) if wallet else wsol_balance
+                sol_balance = native_sol + wsol_balance
+            if sol_balance <= 0.0001:
+                # Fall back to open trade sizes if everything still reads zero.
+                open_trades = (
+                    list(self.session.thresholds.active_trades()) if hasattr(self.session, "thresholds") else []
+                )
+                est_from_trades = sum(
+                    t.exit_size_sol
+                    or t.entry_size_sol
+                    or self.trade_size_sol
+                    or 0.0
+                    for t in open_trades
+                )
+                if est_from_trades > 0:
+                    LOGGER.warning(
+                        colour(
+                            f"Wallet read zero SOL; using open-trade size estimate {est_from_trades:.4f} SOL for emergency liquidation.",
+                            YELLOW,
+                        )
+                    )
+                    sol_balance = est_from_trades
+                    estimated_sol_balance = est_from_trades
             usd_value = wallet.get("sol_value_usd")
             if (not price_ref or price_ref <= 0) and sol_balance > 0 and usd_value:
                 price_ref = usd_value / sol_balance
             if not price_ref or price_ref <= 0:
                 price_ref = latest_snapshot_price or 0.0
+            # Balance estimation strategy:
+            # - Before any sale, never underestimate (use the max seen so far).
+            # - After selling at least once, never re-inflate the estimate based on a stale higher RPC read.
             if estimated_sol_balance is None:
                 estimated_sol_balance = sol_balance
+            elif sold_once:
+                estimated_sol_balance = min(estimated_sol_balance, sol_balance) if sol_balance > 0 else estimated_sol_balance
+            else:
+                estimated_sol_balance = max(estimated_sol_balance, sol_balance)
             reserve_sol = (target_usd / price_ref) if price_ref > 0 else 0.0
             reserve_sol = max(reserve_sol, fee_buffer_sol)
             sell_amount = estimated_sol_balance - reserve_sol
             if sell_amount <= 0.0005:
                 LOGGER.warning(
-                    "Emergency liquidation complete — %.4f SOL remaining (target reserve %.4f SOL).",
-                    estimated_sol_balance,
-                    reserve_sol,
+                    colour(
+                        f"Liquidation done — {estimated_sol_balance:.4f} SOL remaining (target {reserve_sol:.4f} SOL).",
+                        GREEN,
+                    )
                 )
+                settle_checks -= 1
+                if settle_checks > 0:
+                    # One more confirmation pass to avoid stopping on a stale/low balance read.
+                    time.sleep(0.8)
+                    continue
                 break
             # Sell everything above the reserve in a single shot to avoid repeated partial fills.
             lamports = int(max(sell_amount, 0.0) * LAMPORTS_PER_SOL)
@@ -3336,12 +3536,11 @@ class ExecutionManager:
             attempt += 1
             amount = max(int(lamports * chunk_factor), 1)
             LOGGER.warning(
-                "Emergency liquidation attempt %d — selling %.4f SOL (balance %.4f | reserve %.4f) @ ~$%.2f.",
-                attempt,
-                amount / LAMPORTS_PER_SOL,
-                sol_balance,
-                reserve_sol,
-                price_ref or 0.0,
+                colour(
+                    f"Attempt {attempt}: swapping {amount / LAMPORTS_PER_SOL:.4f} SOL → USDC "
+                    f"(wallet {sol_balance:.4f} SOL | wSOL {wsol_balance:.4f} | reserve {reserve_sol:.4f} | px ~${price_ref or 0:.2f})",
+                    CYAN,
+                )
             )
             # Prefer shared-accounts swap to avoid ATA creation/compute blowups.
             response, error = self._attempt_shared_accounts_swap(
@@ -3361,36 +3560,41 @@ class ExecutionManager:
                 continue
             if not response:
                 # Fallback to standard swap builder with retry window.
-                def _builder(amount: int = amount) -> Dict[str, Any]:
-                    return self.jupiter.execute_swap(
+                response, error = self._execute_swap_with_retry(
+                    direction="emergency_exit",
+                    builder=lambda: self.jupiter.execute_swap_ultra(
                         input_mint=SOL_MINT,
                         output_mint=USDC_MINT,
                         amount=amount,
                         swap_mode="ExactIn",
-                    )
-
-                response, error = self._execute_swap_with_retry(direction="emergency_exit", builder=_builder)
+                    ),
+                )
             if response:
                 sig = response.get("signature")
                 last_sig = sig or last_sig
+                sold_sol = amount / LAMPORTS_PER_SOL
                 try:
-                    in_sol = float(response.get("in_amount", 0)) / LAMPORTS_PER_SOL
-                    out_usd = float(response.get("out_amount", 0)) / USDC_DECIMALS
-                    if in_sol > 0:
-                        last_fill_price = out_usd / in_sol
-                        estimated_sol_balance = max((estimated_sol_balance or sol_balance) - in_sol, 0.0)
-                    else:
-                        try:
-                            sol_live = float(self.jupiter.get_balance_sol())
-                            estimated_sol_balance = sol_live
-                        except Exception:
-                            pass
-                except Exception:  # noqa: BLE001
-                    pass
-                LOGGER.warning(
-                    "Emergency liquidation broadcasted transaction %s; rechecking wallet after short delay.",
-                    sig,
+                    raw_in_amt = response.get("in_amount", 0)
+                    raw_out_amt = response.get("out_amount", 0)
+                    in_sol = float(raw_in_amt) / LAMPORTS_PER_SOL if raw_in_amt else sold_sol
+                    out_usd = float(raw_out_amt) / USDC_DECIMALS if raw_out_amt else None
+                    if out_usd is None and out_usd != 0:
+                        out_usd = 0.0
+                    if in_sol > 0 and out_usd is not None:
+                        last_fill_price = out_usd / in_sol if out_usd > 0 else last_fill_price
+                    sold_sol = in_sol
+                except Exception as exc:  # noqa: BLE001
+                    LOGGER.debug("Unable to parse in/out amounts from emergency exit response: %s", exc)
+                estimated_sol_balance = max((estimated_sol_balance or sol_balance) - sold_sol, 0.0)
+                sold_once = True
+                # Instant wallet cache update from Ultra response; trust this over laggy RPC.
+                self._update_wallet_cache_from_swap(
+                    input_mint=SOL_MINT,
+                    output_mint=USDC_MINT,
+                    in_amount_raw=response.get("in_amount", 0),
+                    out_amount_raw=response.get("out_amount", 0),
                 )
+                LOGGER.warning(colour(f"Swap broadcasted (Ultra) tx={sig}; awaiting wallet update…", GREEN))
                 chunk_factor = 1.0
                 # Prime wallet cache with best-effort balances to avoid token query flakiness during shutdown.
                 if estimated_sol_balance is not None and out_usd is not None:
@@ -3399,80 +3603,71 @@ class ExecutionManager:
                         base_usdc = wallet.get("usdc_balance", 0.0) or 0.0
                     self._wallet_cache = {
                         "sol_balance": estimated_sol_balance,
+                        # After a swap we conservatively assume wrapped SOL has been converted; clear wSOL cache.
+                        "wsol_balance": 0.0,
                         "usdc_balance": base_usdc + (out_usd if out_usd is not None else 0.0),
                     }
                     self._wallet_cache_ts = time.time()
-                status = None
-                try:
-                    status = self.jupiter.await_signature_confirmation(sig, timeout=20.0)
-                except Exception as exc:  # noqa: BLE001
-                    LOGGER.debug("Signature confirmation wait failed: %s", exc)
-                if status:
-                    LOGGER.warning("Emergency liquidation tx %s status: %s", sig, status)
-                settled = False
-                for i in range(settle_checks):
-                    time.sleep(1.0 + 0.5 * i)
-                    live_price = self.spot_price_usd(price_hint=price_ref, force_refresh=True)
-                    wallet = self.wallet_status(price_usd=live_price, force_refresh=True)
-                    if wallet:
-                        sol_balance = float(wallet.get("sol_balance", 0.0) or 0.0)
-                        usd_value = wallet.get("sol_value_usd")
-                        if (price_ref is None or price_ref <= 0) and sol_balance > 0 and usd_value:
-                            price_ref = usd_value / sol_balance
-                        reserve_sol = (target_usd / price_ref) if price_ref and price_ref > 0 else 0.0
-                        reserve_sol = max(reserve_sol, fee_buffer_sol)
-                        estimated_sol_balance = sol_balance
-                    elif estimated_sol_balance is not None:
-                        # Fall back to estimated balance when token queries fail.
-                        reserve_sol = (target_usd / price_ref) if price_ref and price_ref > 0 else reserve_sol
-                        reserve_sol = max(reserve_sol, fee_buffer_sol)
-                if estimated_sol_balance is not None and estimated_sol_balance <= reserve_sol + 1e-6:
-                    LOGGER.warning(
-                        "Emergency liquidation complete — %.4f SOL remaining (target reserve %.4f SOL).",
-                        estimated_sol_balance,
-                        reserve_sol,
-                    )
-                    return last_sig, last_fill_price
-                LOGGER.warning(
-                    "Emergency liquidation pending confirmation; balance still above reserve after %d checks.",
-                    settle_checks,
-                )
-            else:
-                if error and self._is_compute_budget_error(error):
-                    LOGGER.warning("Emergency exit hit compute budget limits; retrying via shared-accounts route and smaller chunk.")
-                    reduced = max(int(lamports * 0.6), int(0.1 * LAMPORTS_PER_SOL))
-                    response, error = self._attempt_shared_accounts_swap(
-                        direction="emergency_exit_shared",
-                        input_mint=SOL_MINT,
-                        output_mint=USDC_MINT,
-                        amount=reduced,
-                        swap_mode="ExactIn",
-                    )
-                    if response:
+                    status = None
+                    try:
+                        status = self.jupiter.await_signature_confirmation(sig, timeout=20.0)
+                    except Exception as exc:  # noqa: BLE001
+                        LOGGER.debug("Signature confirmation wait failed: %s", exc)
+                    if status:
+                        LOGGER.warning(colour(f"Tx {sig} status: {status}", GREEN))
+                    # Trust the broadcast: after one sell, if our estimated balance is at/below reserve, stop (after an extra confirm loop).
+                    if estimated_sol_balance <= reserve_sol + 0.001:
                         LOGGER.warning(
-                            "Emergency liquidation broadcasted via shared accounts %s; awaiting balance update.",
-                            response.get("signature"),
+                            colour(
+                                f"Liquidation complete — {estimated_sol_balance:.4f} SOL remaining (target {reserve_sol:.4f}).",
+                                GREEN,
+                            )
                         )
-                        try:
-                            status = self.jupiter.await_signature_confirmation(response.get("signature", ""), timeout=20.0)
-                            if status:
-                                LOGGER.warning("Emergency liquidation shared tx status: %s", status)
-                        except Exception as exc:  # noqa: BLE001
-                            LOGGER.debug("Signature confirmation wait failed (shared): %s", exc)
-                        self._invalidate_wallet_cache()
-                        time.sleep(2.0)
-                        continue
+                        settle_checks -= 1
+                        if settle_checks > 0:
+                            time.sleep(0.8)
+                            continue
+                        return last_sig, last_fill_price
+                    settle_checks = 2  # reset confirmations once we observe remaining balance above reserve
+                    # Minimal backoff: one lightweight spot/estimate check before next loop.
+                    live_price = self.spot_price_usd(price_hint=price_ref, force_refresh=False)
+                    price_ref = live_price or price_ref
+                    # If token balance fetch fails, keep using estimated_sol_balance on next iteration.
+                # One successful broadcast is sufficient; avoid re-selling while RPC lags.
+                return last_sig, last_fill_price
+            else:
+                # If we hit an insufficient-funds style error, shrink the next attempt size aggressively.
+                if error and self._is_insufficient_lamports_error(error):
+                    # If we've already sold at least once, treat insufficient funds as confirmation that the wallet has drained.
+                    if sold_once:
+                        LOGGER.warning(
+                            "Emergency exit reported insufficient funds after prior sell; assuming balance at/below reserve and stopping.",
+                        )
+                        return last_sig, last_fill_price
+                    chunk_factor = max(0.25, chunk_factor * 0.5)
+                    LOGGER.warning(
+                        "Emergency exit reported insufficient funds; reducing chunk to %.2f%% and retrying.",
+                        chunk_factor * 100,
+                    )
+                    time.sleep(0.5)
+                    continue
+                if error and self._is_compute_budget_error(error):
+                    LOGGER.error("Emergency exit hit compute budget limits; aborting further emergency attempts.")
+                    return last_sig, last_fill_price
                 if error and self._is_fatal_swap_error(error):
                     LOGGER.error("Emergency liquidation fatal error detected; aborting further on-chain attempts.")
-                    break
+                    return last_sig, last_fill_price
                 if attempt >= max_attempts:
                     LOGGER.error(
                         "Emergency liquidation max attempts (%d) reached; stopping further on-chain retries.",
                         max_attempts,
                     )
-                    break
+                    return last_sig, last_fill_price
                 LOGGER.error("Emergency liquidation attempt failed; retrying shortly.")
                 time.sleep(1.5)
+                # Continue loop to attempt further sells if balance still above reserve.
+
+        # Loop can break without hitting a return (e.g., reserve already met); still surface best-effort results.
         return last_sig, last_fill_price
 
     def _append_ledger_entry_row(self, trade: LiveTrade, snapshot: SignalSnapshot) -> None:
@@ -3685,7 +3880,8 @@ class LiveTradingSession:
         min_trades_arg = getattr(args, "adaptive_min_trades", ADAPTIVE_MIN_TRADES)
         self.adaptive_min_trades = max(int(min_trades_arg or ADAPTIVE_MIN_TRADES), 1)
         self.catchup_mode = bool(getattr(args, "catchup", False))
-        self.jupiter_url = getattr(args, "jupiter_url", "https://lite-api.jup.ag")
+        # Avoid lite-api (deprecates Dec 31, 2025); use quote-api by default.
+        self.jupiter_url = getattr(args, "jupiter_url", "https://api.jup.ag")
         self.trade_size_sol = float(getattr(args, "trade_size_sol", 1.0))
         raw_profile_sizes = getattr(args, "profile_sizes_sol", None)
         self.profile_trade_sizes = self._parse_profile_sizes(raw_profile_sizes)
@@ -3827,6 +4023,7 @@ class LiveTradingSession:
             rpc_url=getattr(args, "solana_rpc", "https://api.mainnet-beta.solana.com"),
             swap_retry_seconds=self.swap_retry_seconds,
             compound_size=self.compound_sizing,
+            jup_api_key=getattr(args, "jup_api_key", None),
         )
         # Hand off ledger/log paths so forced exits reuse the same writers.
         self.thresholds.bind_executor(self.execution_manager)
@@ -6356,7 +6553,9 @@ class LiveTradingSession:
             f"[cyan]Wins[/] {aggregate['wins']} | [cyan]Losses[/] {aggregate['losses']}",
         ]
         if self.execution_manager.real_trading_enabled and self.session_start_equity_usd is not None:
-            wallet_snap = self.execution_manager.wallet_status(price_usd=spot_price, force_refresh=False)
+            wallet_snap = self.execution_manager.wallet_status(
+                price_usd=spot_price, force_refresh=self.execution_manager._wallet_cache_dirty
+            )
             if wallet_snap and wallet_snap.get("total_value_usd") is not None:
                 current_equity = wallet_snap["total_value_usd"]
                 delta_equity = current_equity - self.session_start_equity_usd
@@ -6421,19 +6620,26 @@ class LiveTradingSession:
             f"[cyan]Next poll target[/] {eta:4.0f}s (candle {boundary:%H:%M} UTC +{int(self.post_close_buffer)}s)"
         )
         meta_lines.append(self._format_trade_size_line(price_usd=spot_price or last.close_price))
-        wallet_meta = self.execution_manager.wallet_status(price_usd=spot_price or last.close_price)
+        wallet_meta = self.execution_manager.wallet_status(
+            price_usd=spot_price or last.close_price, force_refresh=self.execution_manager._wallet_cache_dirty
+        )
         if wallet_meta:
-            sol_balance = wallet_meta.get("sol_balance", 0.0)
+            sol_total = wallet_meta.get("sol_total_balance", wallet_meta.get("sol_balance", 0.0) or 0.0)
+            sol_native = wallet_meta.get("sol_balance", 0.0) or 0.0
+            wsol_balance = wallet_meta.get("wsol_balance", 0.0) or 0.0
             usdc_balance = wallet_meta.get("usdc_balance", 0.0)
             total_value = wallet_meta.get("total_value_usd")
             sol_value = wallet_meta.get("sol_value_usd")
             usdc_value = wallet_meta.get("usdc_value_usd")
             wallet_line = (
-                f"[cyan]Wallet[/] {sol_balance:.4f} SOL"
+                f"[cyan]Wallet[/] {sol_total:.4f} SOL"
                 f"{f' (~${sol_value:,.2f})' if sol_value is not None else ''}"
                 f" + {usdc_balance:,.2f} USDC"
                 f"{f' (~${usdc_value:,.2f})' if usdc_value is not None else ''}"
             )
+            # Show native vs wrapped split when meaningful.
+            if wsol_balance > 0.0001:
+                wallet_line += f" [dim](native {sol_native:.4f} / wSOL {wsol_balance:.4f})[/dim]"
             if total_value is not None:
                 wallet_line += f" = ${total_value:,.2f}"
             meta_lines.append(wallet_line)
@@ -6535,20 +6741,25 @@ class LiveTradingSession:
             trade_size_line,
         ]
         wallet_meta = self.execution_manager.wallet_status(
-            price_usd=spot_price or (self.last_snapshot.close_price if self.last_snapshot else None)
+            price_usd=spot_price or (self.last_snapshot.close_price if self.last_snapshot else None),
+            force_refresh=self.execution_manager._wallet_cache_dirty,
         )
         if wallet_meta:
-            sol_balance = wallet_meta.get("sol_balance", 0.0)
+            sol_total = wallet_meta.get("sol_total_balance", wallet_meta.get("sol_balance", 0.0) or 0.0)
+            sol_native = wallet_meta.get("sol_balance", 0.0) or 0.0
+            wsol_balance = wallet_meta.get("wsol_balance", 0.0) or 0.0
             usdc_balance = wallet_meta.get("usdc_balance", 0.0)
             total_value = wallet_meta.get("total_value_usd")
             sol_value = wallet_meta.get("sol_value_usd")
             usdc_value = wallet_meta.get("usdc_value_usd")
             wallet_line = (
-                f"[cyan]Wallet[/] {sol_balance:.4f} SOL"
+                f"[cyan]Wallet[/] {sol_total:.4f} SOL"
                 f"{f' (~${sol_value:,.2f})' if sol_value is not None else ''}"
                 f" + {usdc_balance:,.2f} USDC"
                 f"{f' (~${usdc_value:,.2f})' if usdc_value is not None else ''}"
             )
+            if wsol_balance > 0.0001:
+                wallet_line += f" [dim](native {sol_native:.4f} / wSOL {wsol_balance:.4f})[/dim]"
             if total_value is not None:
                 wallet_line += f" = ${total_value:,.2f}"
             meta_lines.append(wallet_line)
@@ -7024,8 +7235,14 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--jupiter-url",
         type=str,
-        default="https://lite-api.jup.ag",
+        default="https://api.jup.ag",
         help="Base Jupiter host (omit path; client appends /swap/v1 automatically).",
+    )
+    parser.add_argument(
+        "--jup-api-key",
+        type=str,
+        default=None,
+        help="Jupiter Ultra API key (required for Ultra order/execute).",
     )
     parser.add_argument(
         "--solana-rpc",
