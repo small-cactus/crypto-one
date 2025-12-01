@@ -27,6 +27,7 @@ import random
 import time
 import json
 import hashlib
+import numpy as np
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
 from typing import List, Dict, Tuple, Optional
@@ -348,6 +349,21 @@ def fit_linear_model_ridge(
     best_lambda = 0.0
     best_band_k = 1.0
     best_score = -float("inf")
+    # Filter out any non-finite validation rows to keep band selection stable.
+    def _finite(samples: List[Dict]) -> List[Dict]:
+        out = []
+        for s in samples:
+            feats = s.get("features", [])
+            tgt = s.get("target")
+            if tgt is None or not math.isfinite(tgt):
+                continue
+            if not feats or any(not math.isfinite(v) for v in feats):
+                continue
+            out.append(s)
+        return out
+
+    val_samples = _finite(val_samples)
+
     for lam in lambda_grid:
         w, rstd = fit_linear_model_with_lambda(train_samples, lam)
         if not w or math.isnan(rstd):
@@ -377,25 +393,40 @@ def fit_linear_model_ridge(
 def fit_linear_model_with_lambda(train_samples: List[Dict], lam: float) -> Tuple[List[float], float]:
     if not train_samples:
         return [], float("nan")
-    X = []
-    y = []
+
+    # Drop any rows with non-finite data up front to avoid NaN propagation on large datasets.
+    clean_rows: List[List[float]] = []
+    clean_targets: List[float] = []
     for s in train_samples:
-        X.append([1.0] + s["features"])
-        y.append(s["target"])
-    XtX = [[0.0 for _ in range(len(X[0]))] for _ in range(len(X[0]))]
-    Xty = [0.0 for _ in range(len(X[0]))]
-    for row, target in zip(X, y):
-        for i in range(len(row)):
-            Xty[i] += row[i] * target
-            for j in range(len(row)):
-                XtX[i][j] += row[i] * row[j]
-    for i in range(len(XtX)):
-        XtX[i][i] += lam
-    weights = solve_linear_system(XtX, Xty)
-    preds = [dot(weights, row) for row in X]
-    residuals = [p - t for p, t in zip(preds, y)]
-    resid_std = math.sqrt(sum(r * r for r in residuals) / len(residuals))
-    return weights, resid_std
+        feats = s.get("features", [])
+        tgt = s.get("target")
+        if tgt is None or not math.isfinite(tgt):
+            continue
+        if not feats or any(not math.isfinite(v) for v in feats):
+            continue
+        clean_rows.append([1.0] + feats)
+        clean_targets.append(tgt)
+
+    if not clean_rows:
+        return [], float("nan")
+
+    X = np.asarray(clean_rows, dtype=np.float64)
+    y = np.asarray(clean_targets, dtype=np.float64)
+
+    XtX = X.T @ X
+    XtX[np.diag_indices_from(XtX)] += lam
+    Xty = X.T @ y
+
+    try:
+        weights = np.linalg.solve(XtX, Xty)
+    except np.linalg.LinAlgError:
+        # Fall back to a damped least-squares solution for singular matrices.
+        weights, *_ = np.linalg.lstsq(XtX, Xty, rcond=1e-8)
+
+    preds = X @ weights
+    residuals = preds - y
+    resid_std = float(np.sqrt(np.mean(residuals ** 2)))
+    return weights.tolist(), resid_std
 
 
 def remap_target(samples: List[Dict], target_field: str) -> List[Dict]:

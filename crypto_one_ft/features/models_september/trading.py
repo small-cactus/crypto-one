@@ -417,6 +417,9 @@ class LiveTrade:
     entry_budget_usd: Optional[float] = None
     equity_at_entry_usd: Optional[float] = None
     available_usdc_at_entry: Optional[float] = None
+    entry_notional_usd: Optional[float] = None  # actual USDC spent (post-fee) on entry
+    exit_notional_usd: Optional[float] = None   # actual USDC received (post-fee) on exit
+    realized_pnl_usd: Optional[float] = None
     realized_pnl_pct: Optional[float] = None
     realized_pnl_sol: Optional[float] = None
     simulated_real_diff_pct: Optional[float] = None
@@ -1119,6 +1122,9 @@ class TradeTracker:
         trade.notes.append(f"entry_cancelled:{reason}")
         trade.entry_snapshot = None
         trade.next_entry_retry_ts = None
+        trade.realized_pnl_usd = None
+        trade.realized_pnl_pct = None
+        trade.realized_pnl_sol = None
 
     def reinstate_trade(self, trade: LiveTrade, reason: str) -> None:
         if trade not in self.history:
@@ -1139,6 +1145,7 @@ class TradeTracker:
         trade.exit_fee_pct = None
         trade.holding_minutes = None
         trade.net_return_pct = None
+        trade.realized_pnl_usd = None
         trade.realized_pnl_pct = None
         trade.realized_pnl_sol = None
         trade.simulated_real_diff_pct = None
@@ -1151,10 +1158,15 @@ class TradeTracker:
         open_count = 1 if self.active else 0
         sim_net = [t.net_return_pct for t in closed if t.net_return_pct is not None]
         real_net = [t.realized_pnl_pct for t in closed if t.realized_pnl_pct is not None]
+        real_usd = [t.realized_pnl_usd for t in closed if t.realized_pnl_usd is not None]
+        entry_usd = [t.entry_notional_usd for t in closed if t.entry_notional_usd is not None]
         total_sim = float(np.sum(sim_net)) if sim_net else 0.0
         total_real = float(np.sum(real_net)) if real_net else total_sim
+        total_real_usd = float(np.sum(real_usd)) if real_usd else 0.0
+        total_entry_usd = float(np.sum(entry_usd)) if entry_usd else 0.0
         avg_sim = float(total_sim / len(sim_net)) if sim_net else 0.0
         avg_real = float(total_real / len(real_net)) if real_net else avg_sim
+        return_pct_usd = (total_real_usd / total_entry_usd * 100.0) if total_entry_usd > 0 else 0.0
         hold_minutes = [t.holding_minutes for t in closed if t.holding_minutes is not None]
         avg_hold = float(np.mean(hold_minutes)) if hold_minutes else 0.0
         wins = sum(
@@ -1179,6 +1191,9 @@ class TradeTracker:
             "pnl_sum_pct_sim": total_sim,
             "pnl_avg_pct": avg_real,
             "pnl_avg_pct_sim": avg_sim,
+            "pnl_sum_usd": total_real_usd,
+            "pnl_entry_usd": total_entry_usd,
+            "pnl_return_pct_usd": return_pct_usd,
             "avg_hold_minutes": avg_hold,
         }
 
@@ -1399,6 +1414,9 @@ class ThresholdManager:
             "pnl_sum_pct_sim": 0.0,
             "pnl_avg_pct": 0.0,
             "pnl_avg_pct_sim": 0.0,
+            "pnl_sum_usd": 0.0,
+            "pnl_entry_usd": 0.0,
+            "pnl_return_pct_usd": 0.0,
             "avg_hold_minutes": 0.0,
         }
         per_threshold: List[Dict[str, Any]] = []
@@ -1426,12 +1444,16 @@ class ThresholdManager:
             aggregate["losses"] += stats["losses"]
             aggregate["pnl_sum_pct"] += stats["pnl_sum_pct"]
             aggregate["pnl_sum_pct_sim"] += stats.get("pnl_sum_pct_sim", stats["pnl_sum_pct"])
+            aggregate["pnl_sum_usd"] += stats.get("pnl_sum_usd", 0.0)
+            aggregate["pnl_entry_usd"] += stats.get("pnl_entry_usd", 0.0)
             closed_count += stats["trades_closed"]
             hold_weight += stats["avg_hold_minutes"] * stats["trades_closed"]
         if closed_count:
             aggregate["pnl_avg_pct"] = aggregate["pnl_sum_pct"] / closed_count
             aggregate["pnl_avg_pct_sim"] = aggregate["pnl_sum_pct_sim"] / closed_count
             aggregate["avg_hold_minutes"] = hold_weight / closed_count
+        if aggregate["pnl_entry_usd"] > 0:
+            aggregate["pnl_return_pct_usd"] = (aggregate["pnl_sum_usd"] / aggregate["pnl_entry_usd"]) * 100.0
         return {"aggregate": aggregate, "per_threshold": per_threshold}
 
     def markers_dataframe(self) -> pd.DataFrame:
@@ -2280,9 +2302,12 @@ class ExecutionManager:
                     if trade.holding_minutes is not None:
                         message_parts.append(f"hold {trade.holding_minutes:.1f} min")
                     real_pct = trade.realized_pnl_pct
+                    real_usd = trade.realized_pnl_usd
                     sim_pct = trade.net_return_pct
                     if real_pct is not None:
                         message_parts.append(f"real {real_pct:+.3f}%")
+                    if real_usd is not None:
+                        message_parts.append(f"${real_usd:+.2f}")
                     if sim_pct is not None and (real_pct is None or abs(sim_pct - real_pct) > 1e-9):
                         message_parts.append(f"sim {sim_pct:+.3f}%")
                     base_msg = " | ".join(message_parts)
@@ -2839,8 +2864,10 @@ class ExecutionManager:
             if in_amount:
                 trade.entry_budget_usd = in_amount
                 self._record_allocation(trade, in_amount)
+                trade.entry_notional_usd = in_amount
             elif trade.entry_budget_usd is not None:
                 self._record_allocation(trade, trade.entry_budget_usd)
+                trade.entry_notional_usd = trade.entry_budget_usd
             trade.notes.append(f"entry_usdc_spent={in_amount:.2f}")
             trade.entry_slippage_bps = self.base_slippage_bps
             live_price = self.spot_price_usd(price_hint=fill_price, force_refresh=True)
@@ -2884,6 +2911,9 @@ class ExecutionManager:
         entry_reference = trade.entry_price or snapshot.close_price or 0.0
         if entry_reference > 0:
             trade.entry_slippage_pct = ((fill_price - entry_reference) / entry_reference) * 100.0
+        if trade.entry_notional_usd is None:
+            size = trade.entry_size_sol or self.trade_size_sol or 0.0
+            trade.entry_notional_usd = (trade.entry_fill_price or entry_reference) * size if size else None
         trade.entry_fee_pct = self._estimate_fee_pct(trade.entry_price, fill_price, side="buy")
         trade.entry_live_filled = bool(txid) if self.real_trading_enabled else False
         trade.entry_snapshot = snapshot
@@ -2961,6 +2991,8 @@ class ExecutionManager:
                     trade.exit_size_sol = in_amount
                 if in_amount:
                     fill_price = out_amount / in_amount if in_amount else fill_price
+                if out_amount:
+                    trade.exit_notional_usd = out_amount
                 trade.exit_slippage_bps = self.base_slippage_bps
                 live_price = self.spot_price_usd(price_hint=fill_price, force_refresh=True)
                 self.wallet_status(price_usd=live_price, force_refresh=True)
@@ -3004,6 +3036,9 @@ class ExecutionManager:
         if exit_reference > 0:
             trade.exit_slippage_pct = ((fill_price - exit_reference) / exit_reference) * 100.0
         trade.exit_fee_pct = self._estimate_fee_pct(trade.exit_price or snapshot.close_price, fill_price, side="sell")
+        if trade.exit_notional_usd is None:
+            size = trade.exit_size_sol or trade.entry_size_sol or self.trade_size_sol or 0.0
+            trade.exit_notional_usd = (trade.exit_fill_price or exit_reference) * size if size else None
         trade.realized_pnl_sol, trade.realized_pnl_pct = self._compute_realized(trade)
         if trade.realized_pnl_pct is not None:
             previous_sim = trade.net_return_pct if trade.net_return_pct is not None else 0.0
@@ -3051,6 +3086,18 @@ class ExecutionManager:
         return (diff / model_price) * 100.0
 
     def _compute_realized(self, trade: LiveTrade) -> Tuple[float, float]:
+        entry_notional = trade.entry_notional_usd
+        exit_notional = trade.exit_notional_usd
+        # Preferred: use actual USDC in/out amounts when available.
+        if entry_notional is not None and exit_notional is not None and entry_notional > 0:
+            profit_usd = exit_notional - entry_notional
+            price_ref = trade.exit_fill_price or trade.exit_price or trade.entry_fill_price or trade.entry_price or 0.0
+            profit_sol = profit_usd / price_ref if price_ref > 0 else 0.0
+            pct = (profit_usd / entry_notional) * 100.0
+            trade.realized_pnl_usd = profit_usd
+            trade.realized_pnl_sol = profit_sol
+            return profit_sol, pct
+        # Fallback: derive from prices and size if notional is missing.
         entry_price = trade.entry_fill_price or trade.entry_price or 0.0
         exit_price = trade.exit_fill_price or trade.exit_price or entry_price
         size = trade.exit_size_sol or trade.entry_size_sol or self.trade_size_sol or 0.0
@@ -3059,6 +3106,7 @@ class ExecutionManager:
         profit_usd = (exit_price - entry_price) * size
         profit_sol = profit_usd / exit_price
         pct = (profit_usd / (entry_price * size)) * 100.0 if entry_price * size else 0.0
+        trade.realized_pnl_usd = profit_usd
         trade.realized_pnl_sol = profit_sol
         return profit_sol, pct
 
@@ -3113,17 +3161,22 @@ class ExecutionManager:
             and now - self._wallet_cache_ts < self.wallet_cache_ttl
         ):
             cached = self._wallet_cache
-        if cached is None:
+        sol_balance = float(cached.get("sol_balance", 0.0)) if cached else 0.0
+        usdc_balance = float(cached.get("usdc_balance", 0.0)) if cached else 0.0
+
+        def _debug_only(msg: str, exc: Exception) -> None:
+            LOGGER.debug("%s: %s", msg, exc)
+
+        if force_refresh or cached is None:
             try:
                 sol_balance = float(self.jupiter.get_balance_sol())
             except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("Unable to fetch SOL wallet balance: %s", exc)
-                sol_balance = 0.0
+                _debug_only("Unable to fetch SOL wallet balance", exc)
             try:
                 usdc_balance = float(self.jupiter.get_token_balance(USDC_MINT))
             except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("Unable to fetch USDC wallet balance: %s", exc)
-                usdc_balance = 0.0
+                # Token balance queries are flaky on some RPCs; keep previous/cached value instead of zeroing out.
+                _debug_only("Unable to fetch USDC token balance", exc)
             cached = {
                 "sol_balance": sol_balance,
                 "usdc_balance": usdc_balance,
@@ -3225,11 +3278,19 @@ class ExecutionManager:
             "Emergency liquidation triggered — selling SOL down to roughly $%.2f remaining exposure.",
             target_usd,
         )
+        try:
+            # Pre-create USDC ATA to avoid ATA rent/compute during the panic path.
+            self.jupiter.ensure_token_account(USDC_MINT)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.warning("Unable to pre-create USDC token account before emergency exit: %s", exc)
+
         attempt = 0
-        max_attempts = 6
-        settle_checks = 3
+        max_attempts = 5
+        settle_checks = 2
+        chunk_factor = 1.0  # adaptively shrink if compute budget errors occur
         last_sig: Optional[str] = None
         last_fill_price: Optional[float] = None
+        estimated_sol_balance: Optional[float] = None
         while True:
             latest_snapshot_price = (
                 self.session.last_snapshot.close_price if self.session.last_snapshot else None
@@ -3252,13 +3313,15 @@ class ExecutionManager:
                 price_ref = usd_value / sol_balance
             if not price_ref or price_ref <= 0:
                 price_ref = latest_snapshot_price or 0.0
+            if estimated_sol_balance is None:
+                estimated_sol_balance = sol_balance
             reserve_sol = (target_usd / price_ref) if price_ref > 0 else 0.0
             reserve_sol = max(reserve_sol, fee_buffer_sol)
-            sell_amount = sol_balance - reserve_sol
+            sell_amount = estimated_sol_balance - reserve_sol
             if sell_amount <= 0.0005:
                 LOGGER.warning(
                     "Emergency liquidation complete — %.4f SOL remaining (target reserve %.4f SOL).",
-                    sol_balance,
+                    estimated_sol_balance,
                     reserve_sol,
                 )
                 break
@@ -3271,28 +3334,42 @@ class ExecutionManager:
                 )
                 break
             attempt += 1
+            amount = max(int(lamports * chunk_factor), 1)
             LOGGER.warning(
                 "Emergency liquidation attempt %d — selling %.4f SOL (balance %.4f | reserve %.4f) @ ~$%.2f.",
                 attempt,
-                lamports / LAMPORTS_PER_SOL,
+                amount / LAMPORTS_PER_SOL,
                 sol_balance,
                 reserve_sol,
                 price_ref or 0.0,
             )
-            try:
-                self.jupiter.ensure_token_account(USDC_MINT)
-            except Exception as exc:  # noqa: BLE001
-                LOGGER.warning("Unable to ensure USDC token account before emergency exit: %s", exc)
-
-            def _builder(amount: int = lamports) -> Dict[str, Any]:
-                return self.jupiter.execute_swap(
-                    input_mint=SOL_MINT,
-                    output_mint=USDC_MINT,
-                    amount=amount,
-                    swap_mode="ExactIn",
+            # Prefer shared-accounts swap to avoid ATA creation/compute blowups.
+            response, error = self._attempt_shared_accounts_swap(
+                direction="emergency_exit_shared",
+                input_mint=SOL_MINT,
+                output_mint=USDC_MINT,
+                amount=amount,
+                swap_mode="ExactIn",
+            )
+            if not response and (self._is_compute_budget_error(error) or self._is_insufficient_lamports_error(error)):
+                chunk_factor = max(0.25, chunk_factor * 0.5)
+                LOGGER.warning(
+                    "Emergency exit sizing failure; reducing chunk to %.2f%% and retrying immediately.",
+                    chunk_factor * 100,
                 )
+                time.sleep(0.5)
+                continue
+            if not response:
+                # Fallback to standard swap builder with retry window.
+                def _builder(amount: int = amount) -> Dict[str, Any]:
+                    return self.jupiter.execute_swap(
+                        input_mint=SOL_MINT,
+                        output_mint=USDC_MINT,
+                        amount=amount,
+                        swap_mode="ExactIn",
+                    )
 
-            response, error = self._execute_swap_with_retry(direction="emergency_exit", builder=_builder)
+                response, error = self._execute_swap_with_retry(direction="emergency_exit", builder=_builder)
             if response:
                 sig = response.get("signature")
                 last_sig = sig or last_sig
@@ -3301,13 +3378,30 @@ class ExecutionManager:
                     out_usd = float(response.get("out_amount", 0)) / USDC_DECIMALS
                     if in_sol > 0:
                         last_fill_price = out_usd / in_sol
+                        estimated_sol_balance = max((estimated_sol_balance or sol_balance) - in_sol, 0.0)
+                    else:
+                        try:
+                            sol_live = float(self.jupiter.get_balance_sol())
+                            estimated_sol_balance = sol_live
+                        except Exception:
+                            pass
                 except Exception:  # noqa: BLE001
                     pass
                 LOGGER.warning(
                     "Emergency liquidation broadcasted transaction %s; rechecking wallet after short delay.",
                     sig,
                 )
-                self._invalidate_wallet_cache()
+                chunk_factor = 1.0
+                # Prime wallet cache with best-effort balances to avoid token query flakiness during shutdown.
+                if estimated_sol_balance is not None and out_usd is not None:
+                    base_usdc = 0.0
+                    if wallet:
+                        base_usdc = wallet.get("usdc_balance", 0.0) or 0.0
+                    self._wallet_cache = {
+                        "sol_balance": estimated_sol_balance,
+                        "usdc_balance": base_usdc + (out_usd if out_usd is not None else 0.0),
+                    }
+                    self._wallet_cache_ts = time.time()
                 status = None
                 try:
                     status = self.jupiter.await_signature_confirmation(sig, timeout=20.0)
@@ -3317,7 +3411,7 @@ class ExecutionManager:
                     LOGGER.warning("Emergency liquidation tx %s status: %s", sig, status)
                 settled = False
                 for i in range(settle_checks):
-                    time.sleep(2.0 + i)
+                    time.sleep(1.0 + 0.5 * i)
                     live_price = self.spot_price_usd(price_hint=price_ref, force_refresh=True)
                     wallet = self.wallet_status(price_usd=live_price, force_refresh=True)
                     if wallet:
@@ -3327,10 +3421,15 @@ class ExecutionManager:
                             price_ref = usd_value / sol_balance
                         reserve_sol = (target_usd / price_ref) if price_ref and price_ref > 0 else 0.0
                         reserve_sol = max(reserve_sol, fee_buffer_sol)
-                if sol_balance <= reserve_sol + 1e-6:
+                        estimated_sol_balance = sol_balance
+                    elif estimated_sol_balance is not None:
+                        # Fall back to estimated balance when token queries fail.
+                        reserve_sol = (target_usd / price_ref) if price_ref and price_ref > 0 else reserve_sol
+                        reserve_sol = max(reserve_sol, fee_buffer_sol)
+                if estimated_sol_balance is not None and estimated_sol_balance <= reserve_sol + 1e-6:
                     LOGGER.warning(
                         "Emergency liquidation complete — %.4f SOL remaining (target reserve %.4f SOL).",
-                        sol_balance,
+                        estimated_sol_balance,
                         reserve_sol,
                     )
                     return last_sig, last_fill_price
@@ -3372,8 +3471,8 @@ class ExecutionManager:
                         max_attempts,
                     )
                     break
-                LOGGER.error("Emergency liquidation attempt failed; retrying in 5 seconds.")
-                time.sleep(5.0)
+                LOGGER.error("Emergency liquidation attempt failed; retrying shortly.")
+                time.sleep(1.5)
         return last_sig, last_fill_price
 
     def _append_ledger_entry_row(self, trade: LiveTrade, snapshot: SignalSnapshot) -> None:
@@ -3527,12 +3626,14 @@ class ExecutionManager:
         for idx, rec in enumerate(sorted_records[:limit], start=1):
             marker = "*" if rec.get("is_primary") else "-"
             label = rec.get("profile_label", rec.get("profile_id"))
-            pnl = rec.get("pnl_sum_pct", 0.0)
+            pnl_usd = rec.get("pnl_sum_usd", 0.0)
+            pnl_pct = rec.get("pnl_return_pct_usd", rec.get("pnl_sum_pct", 0.0))
+            pnl_display = f"${pnl_usd:+.2f} ({pnl_pct:+.3f}%)" if pnl_usd or pnl_pct else f"{pnl_pct:+.3f}%"
             trades = rec.get("trades_closed", 0)
             lines.append(
                 f"{idx:02d} {marker} {label}: buy≥{rec.get('buy_threshold', 0.0):.4f} | "
                 f"sell≥{rec.get('sell_threshold', 0.0):.4f} | "
-                f"closed {trades} | PnL {pnl:.3f}%"
+                f"closed {trades} | PnL {pnl_display}"
             )
         return lines
 
@@ -3730,6 +3831,13 @@ class LiveTradingSession:
         # Hand off ledger/log paths so forced exits reuse the same writers.
         self.thresholds.bind_executor(self.execution_manager)
         self.execution_manager.initialise()
+        self.session_start_equity_usd: Optional[float] = None
+        self.session_start_snapshot_ts: Optional[datetime] = None
+        if self.execution_manager.real_trading_enabled:
+            wallet0 = self.execution_manager.wallet_status(force_refresh=True)
+            if wallet0:
+                self.session_start_equity_usd = wallet0.get("total_value_usd")
+                self.session_start_snapshot_ts = datetime.now(timezone.utc)
         if self.execution_manager.real_trading_enabled and self._startup_guard_active:
             LOGGER.info(
                 "Live trading enabled; disabling startup guard so the latest closed candle can be traded immediately."
@@ -3962,15 +4070,17 @@ class LiveTradingSession:
         if not records:
             return []
         lines: List[str] = []
-        for idx, rec in enumerate(sorted(records, key=lambda r: r.get("pnl_sum_pct", 0.0), reverse=True)[:10], start=1):
+        for idx, rec in enumerate(sorted(records, key=lambda r: r.get("pnl_sum_usd", r.get("pnl_sum_pct", 0.0)), reverse=True)[:10], start=1):
             marker = "*" if rec.get("is_primary") else "-"
             label = rec.get("profile_label", rec.get("profile_id"))
-            pnl = rec.get("pnl_sum_pct", 0.0)
+            pnl_usd = rec.get("pnl_sum_usd", 0.0)
+            pnl_pct = rec.get("pnl_return_pct_usd", rec.get("pnl_sum_pct", 0.0))
+            pnl_display = f"${pnl_usd:+.2f} ({pnl_pct:+.3f}%)" if pnl_usd or pnl_pct else f"{pnl_pct:+.3f}%"
             trades = rec.get("trades_closed", 0)
             lines.append(
                 f"{idx:02d} {marker} {label}: buy≥{rec.get('buy_threshold', 0.0):.4f} | "
                 f"sell≥{rec.get('sell_threshold', 0.0):.4f} | "
-                f"closed {trades} | PnL {pnl:.3f}%"
+                f"closed {trades} | PnL {pnl_display}"
             )
         return lines
 
@@ -6239,11 +6349,21 @@ class LiveTradingSession:
         trade_lines = [
             f"[cyan]Profiles[/] {aggregate['profiles']} running",
             f"[cyan]Trades[/] total {aggregate['trades_total']} (closed {aggregate['trades_closed']} / open {aggregate['trades_open']})",
-            f"[cyan]PnL[/] {self._format_percent(aggregate['pnl_sum_pct'])} | "
+            f"[cyan]PnL[/] ${aggregate.get('pnl_sum_usd', 0.0):+.2f} "
+            f"({self._format_percent(aggregate.get('pnl_return_pct_usd', 0.0))}) | "
             f"[cyan]Avg[/] {self._format_percent(aggregate['pnl_avg_pct'])} | "
             f"[cyan]Sim[/] {self._format_percent(aggregate.get('pnl_sum_pct_sim', aggregate['pnl_sum_pct']))}",
             f"[cyan]Wins[/] {aggregate['wins']} | [cyan]Losses[/] {aggregate['losses']}",
         ]
+        if self.execution_manager.real_trading_enabled and self.session_start_equity_usd is not None:
+            wallet_snap = self.execution_manager.wallet_status(price_usd=spot_price, force_refresh=False)
+            if wallet_snap and wallet_snap.get("total_value_usd") is not None:
+                current_equity = wallet_snap["total_value_usd"]
+                delta_equity = current_equity - self.session_start_equity_usd
+                trade_lines.insert(
+                    1,
+                    f"[cyan]Equity[/] ${current_equity:,.2f} (Δ {delta_equity:+.2f} from start)",
+                )
         diff_real_sim = aggregate['pnl_sum_pct'] - aggregate.get('pnl_sum_pct_sim', aggregate['pnl_sum_pct'])
         trade_lines.append(f"[cyan]Δ Real−Sim[/] {self._format_percent(diff_real_sim)}")
         if self.execution_manager.real_trading_enabled:

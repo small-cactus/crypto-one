@@ -213,6 +213,7 @@ class PredictiveFeatureGenerator:
         day_ctx: Dict,
     ) -> Optional[PredictiveArtifacts]:
         samples = mp.build_ml_samples(by_day, list(self.eval_fractions), day_ctx)
+        samples = self._drop_nonfinite_samples(samples)
         if len(samples) < self.min_samples:
             LOGGER.warning(
                 "Predictive features skipped: insufficient ML samples (%s < %s)",
@@ -229,7 +230,18 @@ class PredictiveFeatureGenerator:
 
         train_samples = [s for s in samples if s["day"] in train_days]
         val_samples = [s for s in samples if s["day"] in val_days]
+        train_samples = self._drop_nonfinite_samples(train_samples)
+        val_samples = self._drop_nonfinite_samples(val_samples)
         train_samples_aug = train_samples + mp.augment_samples(train_samples, factor=5, eps=0.02)
+        train_samples_aug = self._drop_nonfinite_samples(train_samples_aug)
+
+        if len(train_samples) < self.min_samples or len(val_samples) == 0:
+            LOGGER.warning(
+                "Predictive features skipped: insufficient clean samples after filtering (train=%s, val=%s)",
+                len(train_samples),
+                len(val_samples),
+            )
+            return None
 
         feature_stats = mp.compute_feature_stats(train_samples)
         train_low = mp.normalize_samples(mp.remap_target(train_samples_aug, "target"), feature_stats)
@@ -517,6 +529,29 @@ class PredictiveFeatureGenerator:
         center = 0.5 * (band_min + band_max)
         radius = max(1e-8, 0.5 * (band_max - band_min))
         return (price_now - center) / radius
+
+    @staticmethod
+    def _drop_nonfinite_samples(samples: List[Dict]) -> List[Dict]:
+        """Remove any sample whose features or targets contain non-finite values."""
+        cleaned: List[Dict] = []
+        dropped = 0
+        for s in samples:
+            feats = s.get("features")
+            tgt = s.get("target")
+            tgt_reb = s.get("target_rebound_h")
+            if feats is None or tgt is None:
+                dropped += 1
+                continue
+            if (not np.isfinite(tgt)) or (tgt_reb is not None and not np.isfinite(tgt_reb)):
+                dropped += 1
+                continue
+            if any((not np.isfinite(f)) for f in feats):
+                dropped += 1
+                continue
+            cleaned.append(s)
+        if dropped and hasattr(LOGGER, "warning"):
+            LOGGER.warning("Filtered %s non-finite ridge samples (kept %s)", dropped, len(cleaned))
+        return cleaned
 
     @staticmethod
     def _dataframe_to_candles(df: pd.DataFrame) -> List[Dict]:
