@@ -2105,6 +2105,8 @@ def _simulate_trades(
     df: pd.DataFrame,
     buy_threshold: float,
     sell_threshold: float,
+    tp_weight: Optional[float] = None,
+    hazard_weight: Optional[float] = None,
 ) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
     if df.empty:
         return pd.DataFrame(), None
@@ -2210,9 +2212,29 @@ def _simulate_trades(
             stats["opened_entries"] += 1
             continue
 
-        if sell_conf >= sell_threshold:
+        # Recompute combined sell confidence if weights provided
+        if tp_weight is not None or hazard_weight is not None:
+            tw = 0.7 if tp_weight is None else float(tp_weight)
+            hw = 0.3 if hazard_weight is None else float(hazard_weight)
+            denom = max(tw + hw, 1e-6)
+            tw /= denom
+            hw /= denom
+            if np.isfinite(sell_tp_conf) and np.isfinite(sell_hz_conf):
+                sell_comb_conf = tw * sell_tp_conf + hw * sell_hz_conf
+            elif np.isfinite(sell_tp_conf):
+                sell_comb_conf = sell_tp_conf
+            elif np.isfinite(sell_hz_conf):
+                sell_comb_conf = sell_hz_conf
+            else:
+                sell_comb_conf = sell_conf
+        else:
+            # fall back to stored combined if present
+            if not np.isfinite(sell_comb_conf):
+                sell_comb_conf = sell_conf
+
+        if sell_comb_conf >= sell_threshold:
             stats["sell_candidates"] += 1
-        if entry is not None and sell_conf >= sell_threshold:
+        if entry is not None and sell_comb_conf >= sell_threshold:
             if not np.isfinite(exit_price):
                 stats["exit_skipped_price"] += 1
                 continue
@@ -2318,6 +2340,8 @@ def _simulate_trades_stacked(
     df: pd.DataFrame,
     buy_threshold: float,
     sell_threshold: float,
+    tp_weight: Optional[float] = None,
+    hazard_weight: Optional[float] = None,
     *,
     debug_events: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[pd.DataFrame, List[Dict[str, Any]]]:
@@ -3565,7 +3589,7 @@ def _format_grid_failure(reason: str, b_thresh: float, s_thresh: float, stats: D
 
 def _evaluate_grid_combo(
     buy_thresh: float,
-    sell_thresh: float,
+    sell_quantile: float,
     *,
     pred_df: pd.DataFrame,
     simulate_fn: Callable[[pd.DataFrame, float, float], Tuple[pd.DataFrame, Any]],
@@ -3573,9 +3597,35 @@ def _evaluate_grid_combo(
     sell_scores: np.ndarray,
     buy_labels: Optional[np.ndarray],
     sell_labels: Optional[np.ndarray],
+    tp_weight: Optional[float] = None,
+    hazard_weight: Optional[float] = None,
 ) -> Tuple[Optional[Dict[str, float]], List[str]]:
     logs: List[str] = []
-    trades, _ = simulate_fn(pred_df, buy_thresh, sell_thresh)
+    # Compute blended sell scores for this weight pair
+    sell_base = pd.to_numeric(pred_df["sell_confidence"], errors="coerce").to_numpy(dtype=np.float32)
+    sell_tp = pd.to_numeric(pred_df.get("sell_tp_confidence"), errors="coerce").to_numpy(dtype=np.float32)
+    sell_hz = pd.to_numeric(pred_df.get("sell_hazard_confidence"), errors="coerce").to_numpy(dtype=np.float32)
+
+    if tp_weight is None and hazard_weight is None:
+        blended = sell_base
+    else:
+        tw = 0.7 if tp_weight is None else float(tp_weight)
+        hw = 0.3 if hazard_weight is None else float(hazard_weight)
+        denom = max(tw + hw, 1e-6)
+        tw /= denom
+        hw /= denom
+        blended = tw * sell_tp + hw * sell_hz
+        blended = np.where(np.isfinite(blended), blended, sell_base)
+
+    sell_thresh = float(np.quantile(blended, float(sell_quantile)))
+
+    trades, _ = simulate_fn(
+        pred_df,
+        buy_thresh,
+        sell_thresh,
+        tp_weight=tp_weight,
+        hazard_weight=hazard_weight,
+    )
     raw_count = len(trades)
     debug_stats = trades.attrs.get("debug_stats", {}) if hasattr(trades, "attrs") else {}
     removed_forced = 0
@@ -3635,7 +3685,7 @@ def _evaluate_grid_combo(
     profit_factor = pos_sum / denom if denom > 0 else (float("inf") if pos_sum > 0 else 0.0)
 
     buy_metrics = _compute_threshold_metrics_from_arrays(buy_scores, buy_labels, buy_thresh)
-    sell_metrics = _compute_threshold_metrics_from_arrays(sell_scores, sell_labels, sell_thresh)
+    sell_metrics = _compute_threshold_metrics_from_arrays(blended, sell_labels, sell_thresh)
 
     if "sell_stability_exit_minutes" in trades.columns:
         hold_series = pd.to_numeric(trades["sell_stability_exit_minutes"], errors="coerce")
@@ -3666,7 +3716,7 @@ def _evaluate_grid_combo(
 
     row = {
         "buy_quantile": float("nan"),
-        "sell_quantile": float("nan"),
+        "sell_quantile": float(sell_quantile),
         "buy_threshold": buy_thresh,
         "sell_threshold": sell_thresh,
         "trades": float(len(trades)),
@@ -3737,18 +3787,20 @@ def _grid_worker_init(
     }
 
 
-def _grid_worker_task(args: Tuple[int, float, float]) -> Tuple[int, Optional[Dict[str, float]], List[str]]:
-    idx, buy_thresh, sell_thresh = args
+def _grid_worker_task(args: Tuple[int, float, float, Optional[float], Optional[float]]) -> Tuple[int, Optional[Dict[str, float]], List[str]]:
+    idx, buy_thresh, sell_quantile, tp_w, hz_w = args
     state = _GRID_SEARCH_WORKER_STATE
     row, logs = _evaluate_grid_combo(
         buy_thresh,
-        sell_thresh,
+        sell_quantile,
         pred_df=state["pred_df"],
         simulate_fn=state["simulate_fn"],
         buy_scores=state["buy_scores"],
         sell_scores=state["sell_scores"],
         buy_labels=state["buy_labels"],
         sell_labels=state["sell_labels"],
+        tp_weight=tp_w,
+        hazard_weight=hz_w,
     )
     return idx, row, logs
 
@@ -3811,6 +3863,9 @@ def grid_search(
     allow_relax: bool = True,
     use_absolute_levels: bool = False,
     max_workers: Optional[int] = None,
+    tp_weights: Iterable[float] | None = None,
+    hazard_weights: Iterable[float] | None = None,
+    stacked: bool = False,
 ) -> Tuple[Dict[str, float], pd.DataFrame]:
     if buy_quantiles is None:
         buy_quantiles = np.linspace(0.80, 0.99, 10)
@@ -3822,16 +3877,24 @@ def grid_search(
 
     buy_conf = np.asarray(buy.confidence, dtype=np.float32)
     sell_conf = np.asarray(sell.confidence, dtype=np.float32)
+    sell_tp_conf = np.asarray(sell.extras.get("tp_prob", np.zeros_like(sell_conf)), dtype=np.float32) if sell.extras else np.zeros_like(sell_conf)
+    if sell.extras and "hazard_prob" in sell.extras:
+        sell_hz_conf = np.asarray(sell.extras["hazard_prob"], dtype=np.float32)
+    elif sell.extras and "hazard_probs" in sell.extras:
+        hz = np.asarray(sell.extras["hazard_probs"], dtype=np.float32)
+        if hz.ndim == 2 and hz.shape[1] >= 1:
+            sell_hz_conf = (1.0 - hz[:, 0]).astype(np.float32)
+        else:
+            sell_hz_conf = np.zeros_like(sell_conf)
+    else:
+        sell_hz_conf = np.zeros_like(sell_conf)
 
     buy_labels, _ = _extract_buy_labels(buy)
     sell_labels, _ = _extract_sell_labels(sell)
 
     buy_thresholds = [float(np.quantile(buy_conf, float(q))) for q in buy_quantiles]
-    sell_thresholds = [float(np.quantile(sell_conf, float(q))) for q in sell_quantiles]
-
     if use_absolute_levels:
         fallback_buy_levels = [0.40, 0.50, 0.60, 0.70, 0.80, 0.85, 0.90]
-        fallback_sell_levels = [0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80]
         if buy_thresholds and min(buy_thresholds) > min(fallback_buy_levels):
             print(
                 c(
@@ -3839,20 +3902,26 @@ def grid_search(
                     CYAN,
                 )
             )
-        if sell_thresholds and min(sell_thresholds) > min(fallback_sell_levels):
-            print(
-                c(
-                    f"ℹ️  Sell confidences tightly clustered (min quantile {min(sell_thresholds):.4f}); adding absolute thresholds down to {min(fallback_sell_levels):.2f}.",
-                    CYAN,
-                )
-            )
         buy_thresholds = sorted({float(np.clip(val, 0.0, 1.0)) for val in (buy_thresholds + fallback_buy_levels)})
-        sell_thresholds = sorted({float(np.clip(val, 0.0, 1.0)) for val in (sell_thresholds + fallback_sell_levels)})
 
-    threshold_pairs: List[Tuple[int, float, float]] = [
-        (idx, buy_thresh, sell_thresh)
-        for idx, (buy_thresh, sell_thresh) in enumerate(product(buy_thresholds, sell_thresholds))
-    ]
+    # Combine threshold pairs and TP/Hazard weights.
+    # If no weights provided, we do NOT add defaults; the user or caller must supply them explicitly.
+    if tp_weights is None or hazard_weights is None:
+        tp_weights = list(tp_weights) if tp_weights is not None else []
+        hazard_weights = list(hazard_weights) if hazard_weights is not None else []
+        if not tp_weights or not hazard_weights:
+            print(c("⚠️  No TP/Hazard weight grid provided; skipping weight sweep.", YELLOW))
+            tp_weights = [None]
+            hazard_weights = [None]
+    else:
+        tp_weights = list(tp_weights)
+        hazard_weights = list(hazard_weights)
+
+    threshold_pairs: List[Tuple[int, float, float, float, float]] = []
+    idx = 0
+    for buy_thresh, sell_q, tp_w, hz_w in product(buy_thresholds, sell_quantiles, tp_weights, hazard_weights):
+        threshold_pairs.append((idx, buy_thresh, float(sell_q), tp_w, hz_w))
+        idx += 1
 
     combo_count = len(threshold_pairs)
     total = max(1, combo_count)
@@ -3924,16 +3993,18 @@ def grid_search(
                 progress_fn(processed, total)
 
     if not use_parallel or parallel_error is not None:
-        for idx, buy_thresh, sell_thresh in threshold_pairs:
+        for idx, buy_thresh, sell_quantile, tp_w, hz_w in threshold_pairs:
             row, logs = _evaluate_grid_combo(
                 buy_thresh,
-                sell_thresh,
+                sell_quantile,
                 pred_df=pred_df,
                 simulate_fn=simulate_fn,
                 buy_scores=buy_conf,
                 sell_scores=sell_conf,
                 buy_labels=buy_labels,
                 sell_labels=sell_labels,
+                tp_weight=tp_w,
+                hazard_weight=hz_w,
             )
             if row is not None:
                 rows.append(row)
@@ -5886,13 +5957,25 @@ def parse_args() -> argparse.Namespace:
         "--sell-tp-weight",
         type=float,
         default=0.7,
-        help="Blend weight for the take-profit head in SELL confidence (default: 0.7).",
+        help="Blend weight for the take-profit head in SELL confidence (default: 0.7). Single value.",
     )
     parser.add_argument(
         "--sell-hazard-weight",
         type=float,
         default=0.3,
-        help="Blend weight for the hazard head in SELL confidence (default: 0.3).",
+        help="Blend weight for the hazard head in SELL confidence (default: 0.3). Single value.",
+    )
+    parser.add_argument(
+        "--grid-sell-tp-weights",
+        type=str,
+        default="",
+        help="Optional: comma-separated TP weights to sweep (default auto grid 0,0.25,0.5,0.75,1).",
+    )
+    parser.add_argument(
+        "--grid-sell-hazard-weights",
+        type=str,
+        default="",
+        help="Optional: comma-separated hazard weights to sweep (default auto grid 0,0.25,0.5,0.75,1).",
     )
     parser.add_argument(
         "--rank-sell-checkpoints",
@@ -6048,6 +6131,21 @@ def parse_args() -> argparse.Namespace:
         help="Write machine-readable results (JSON/JSON.gz) with trades, candles, thresholds, and metrics.",
     )
     args = parser.parse_args()
+    # Parse optional TP/Hazard weight sweeps
+    def _parse_weights(raw: str) -> Optional[List[float]]:
+        if not raw:
+            return None
+        parts = [p.strip() for p in raw.split(",") if p.strip()]
+        out: List[float] = []
+        for p in parts:
+            try:
+                out.append(float(p))
+            except ValueError:
+                continue
+        return out or None
+
+    args.grid_sell_tp_weights = _parse_weights(getattr(args, "grid_sell_tp_weights", ""))
+    args.grid_sell_hazard_weights = _parse_weights(getattr(args, "grid_sell_hazard_weights", ""))
     if not (0.0 < args.dataset_percent <= 100.0):
         parser.error("--dataset-percent must be in the (0, 100] range.")
     if args.unseen and args.unseen_inference:

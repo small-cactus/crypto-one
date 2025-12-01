@@ -790,17 +790,17 @@ class HierarchicalBuySignalTransformer(nn.Module):
     def __init__(
         self,
         input_dim: int = 76,
-        hidden_dim: int = 128,
+        hidden_dim: int = 64,
         num_layers: int = 4,
         num_heads: int = 4,
-        num_groups: int = 128,
+        num_groups: int = 64,
         target_horizons: Optional[List[int]] = None,
         hazard_horizon: int = 60,
         roi_horizon: int = 10,
         use_double_precision: bool = False,
         use_checkpointing: bool = True,
         max_minutes: int = 60,
-        seconds_per_minute: int = 3,        # groups per bar (we only ever use 0..S-1)
+        seconds_per_minute: int = 60,       # embed size; forward() may expand S
         setup_bin_dim: int = 11,
         setup_cont_dim: int = 41,
         quantile_levels: Optional[List[float]] = None,
@@ -971,9 +971,40 @@ class HierarchicalBuySignalTransformer(nn.Module):
         # ---- Factor static setup out of token stream ----
         setup_vec: Optional[torch.Tensor] = None
         dynamic_x = x
-        if self.setup_dim > 0 and n_features >= self.dynamic_dim + self.setup_dim:
-            setup_vec = x[:, 0, 0, -self.setup_dim :].to(self.model_dtype)  # [B, setup_dim]
-            dynamic_x = x[..., : self.dynamic_dim]  # [B, M, S, dynamic_dim]
+        if self.setup_dim > 0:
+            available_setup = n_features - self.dynamic_dim
+            if available_setup >= self.setup_dim:
+                setup_vec = x[:, 0, 0, -self.setup_dim :].to(self.model_dtype)  # [B, setup_dim]
+                dynamic_x = x[..., : self.dynamic_dim]  # [B, M, S, dynamic_dim]
+            elif available_setup > 0:
+                setup_part = x[:, 0, 0, -available_setup:].to(self.model_dtype)
+                pad_setup = torch.zeros(
+                    (B, self.setup_dim - available_setup),
+                    dtype=self.model_dtype,
+                    device=x.device,
+                )
+                setup_vec = torch.cat([pad_setup, setup_part], dim=-1)
+                dyn_len = max(0, n_features - available_setup)
+                dyn_part = x[..., : dyn_len]
+                if dyn_part.shape[-1] < self.dynamic_dim:
+                    pad_dyn = torch.zeros(
+                        (*dyn_part.shape[:3], self.dynamic_dim - dyn_part.shape[-1]),
+                        dtype=self.model_dtype,
+                        device=x.device,
+                    )
+                    dyn_part = torch.cat([dyn_part, pad_dyn], dim=-1)
+                dynamic_x = dyn_part
+            else:
+                setup_vec = torch.zeros((B, self.setup_dim), dtype=self.model_dtype, device=x.device)
+                dyn_part = x
+                if dyn_part.shape[-1] < self.dynamic_dim:
+                    pad_dyn = torch.zeros(
+                        (*dyn_part.shape[:3], self.dynamic_dim - dyn_part.shape[-1]),
+                        dtype=self.model_dtype,
+                        device=x.device,
+                    )
+                    dyn_part = torch.cat([dyn_part, pad_dyn], dim=-1)
+                dynamic_x = dyn_part
 
         # ---- Feature-group tokens: split when S == 1 ----
         if S == 1:
@@ -1079,15 +1110,15 @@ class HierarchicalBuySignalTransformer(nn.Module):
 
 def create_model(
     input_dim: int = 76,
-    hidden_dim: int = 128,
+    hidden_dim: int = 64,
     num_layers: int = 4,
     num_heads: int = 4,
-    num_groups: int = 128,
+    num_groups: int = 64,
     hazard_horizon: int = 60,
     roi_horizon: int = 10,
     use_checkpointing: bool = True,
     max_minutes: int = 60,
-    seconds_per_minute: int = 3,
+    seconds_per_minute: int = 60,
     target_horizons: Optional[List[int]] = None,
     setup_bin_dim: int = 11,
     setup_cont_dim: int = 41,

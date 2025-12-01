@@ -288,8 +288,18 @@ class CryptoSequenceDataset(Dataset):
         # Build ROI and step supervision targets (handles internal rebalancing)
         self._create_roi_targets()
 
-        if self.setup_cont_targets is not None:
-            self._append_setup_features(self.setup_cont_targets)
+        # Append setup features (bin + cont) to the input stream so the model sees
+        # exactly setup_bin_dim + setup_cont_dim as intended.
+        combined_setup = None
+        if self.setup_bin_targets is not None and self.setup_cont_targets is not None:
+            combined_setup = np.concatenate([self.setup_bin_targets, self.setup_cont_targets], axis=1)
+        elif self.setup_cont_targets is not None:
+            combined_setup = self.setup_cont_targets
+        elif self.setup_bin_targets is not None:
+            combined_setup = self.setup_bin_targets
+
+        if combined_setup is not None:
+            self._append_setup_features(combined_setup)
 
         print(f"{split.upper()} dataset: {len(self.X)} sequences")
 

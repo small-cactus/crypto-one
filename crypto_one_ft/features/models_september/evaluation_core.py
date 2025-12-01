@@ -38,10 +38,10 @@ BUY_MODEL_DEFAULTS = {
 }
 
 SELL_MODEL_DEFAULTS = {
-    "hidden_dim": 128,
+    "hidden_dim": 64,
     "num_layers": 4,
     "num_heads": 4,
-    "num_groups": 128,
+    "num_groups": 64,
 }
 
 
@@ -76,30 +76,63 @@ def _load_setup_info(path: Path) -> Dict[str, object]:
 
 
 def _append_setup_features(bundle: Bundle, setup_info: Dict[str, object]) -> None:
-    cont_cols = setup_info.get("cont_columns")
+    """
+    Append setup features to X.
+    - SELL: append bin + cont (both normalised), matching setup_dim = bin+cont.
+    - BUY: append only cont (original behavior), bins stay as targets only.
+    """
+    bin_cols = setup_info.get("bin_columns") or []
+    cont_cols = setup_info.get("cont_columns") or []
     mean = setup_info.get("cont_mean")
     std = setup_info.get("cont_std")
-    if not cont_cols:
+
+    if bundle.mode == "sell":
+        use_bin, use_cont = True, True
+    else:
+        use_bin, use_cont = False, True
+
+    if not cont_cols and (not bin_cols or not use_bin):
         return
 
-    missing = [c for c in cont_cols if c not in bundle.metadata]
+    needed = []
+    if use_bin:
+        needed += bin_cols
+    if use_cont:
+        needed += cont_cols
+    missing = [c for c in needed if c not in bundle.metadata]
     if missing:
-        print(f"⚠️  Missing setup columns for {bundle.mode} bundle: {missing} — filling zeros for compatibility.")
+        print(f"⚠️  Missing setup columns for {bundle.mode} bundle: {missing} — filling zeros.")
         for col in missing:
             bundle.metadata[col] = 0.0
 
-    values = bundle.metadata[cont_cols].copy().fillna(0.0).to_numpy(dtype=np.float64)
+    bin_vals = (
+        bundle.metadata[bin_cols].copy().fillna(0.0).to_numpy(dtype=np.float64)
+        if (use_bin and bin_cols)
+        else None
+    )
+    cont_vals = (
+        bundle.metadata[cont_cols].copy().fillna(0.0).to_numpy(dtype=np.float64)
+        if (use_cont and cont_cols)
+        else None
+    )
 
-    if mean is None or std is None:
-        mean_arr = np.mean(values, axis=0)
-        std_arr = np.std(values, axis=0)
+    if cont_vals is not None:
+        if mean is None or std is None:
+            mean_arr = np.mean(cont_vals, axis=0)
+            std_arr = np.std(cont_vals, axis=0)
+        else:
+            mean_arr = np.asarray(mean, dtype=np.float64)
+            std_arr = np.asarray(std, dtype=np.float64)
+        std_arr = np.where(np.abs(std_arr) < 1e-6, 1.0, std_arr)
+        cont_vals = (cont_vals - mean_arr) / std_arr
+        np.clip(cont_vals, -10.0, 10.0, out=cont_vals)
+
+    if bin_vals is not None and cont_vals is not None:
+        values = np.concatenate([bin_vals, cont_vals], axis=1)
+    elif bin_vals is not None:
+        values = bin_vals
     else:
-        mean_arr = np.asarray(mean, dtype=np.float64)
-        std_arr = np.asarray(std, dtype=np.float64)
-
-    std_arr = np.where(np.abs(std_arr) < 1e-6, 1.0, std_arr)
-    values = (values - mean_arr) / std_arr
-    np.clip(values, -10.0, 10.0, out=values)
+        values = cont_vals
 
     setup_feat = values[:, None, None, :]
     setup_feat = np.repeat(setup_feat, bundle.X.shape[1], axis=1)
@@ -293,6 +326,47 @@ def build_model(
             seconds = int(sec_emb.shape[0])
         if isinstance(min_emb, torch.Tensor):
             arch_config["max_minutes"] = int(min_emb.shape[0])
+
+        # Infer setup/dynamic dims and feature-group dims directly from checkpoint
+        setup_dim_state = state.get("setup_encoder.net.0.weight")
+        fg_dims = []
+        i = 0
+        while f"group_projs.{i}.weight" in state:
+            fg_dims.append(int(state[f"group_projs.{i}.weight"].shape[1]))
+            i += 1
+        inferred_setup_dim = int(setup_dim_state.shape[1]) if isinstance(setup_dim_state, torch.Tensor) and setup_dim_state.ndim >= 2 else len(bundle.bin_columns) + len(bundle.cont_columns)
+        inferred_dynamic_dim = int(sum(fg_dims)) if fg_dims else max(1, X.shape[-1] - inferred_setup_dim)
+        expected_input_dim = inferred_setup_dim + inferred_dynamic_dim
+
+        # Force bundle.X to [dynamic_trim | setup_tail] to match checkpoint
+        dyn_full = bundle.X.shape[-1] - inferred_setup_dim
+        dyn_trim = bundle.X[..., : inferred_dynamic_dim] if dyn_full >= inferred_dynamic_dim else np.pad(
+            bundle.X[..., :dyn_full],
+            ((0, 0), (0, 0), (0, 0), (0, inferred_dynamic_dim - dyn_full)),
+            mode="constant",
+        )
+        setup_tail = bundle.X[..., -inferred_setup_dim:] if inferred_setup_dim > 0 else np.empty((*bundle.X.shape[:3], 0), dtype=bundle.X.dtype)
+        bundle.X = np.concatenate([dyn_trim, setup_tail], axis=-1)
+        X = bundle.X
+
+        # Reorder features: take first dynamic part up to target_dynamic_dim, then last setup_dim as setup.
+        actual_setup_dim = inferred_setup_dim
+        dynamic_full = bundle.X.shape[-1] - actual_setup_dim
+        target_dynamic_dim = inferred_dynamic_dim
+
+        dyn_slice = bundle.X[..., : dynamic_full]
+        setup_slice = bundle.X[..., -actual_setup_dim:] if actual_setup_dim > 0 else np.empty((*bundle.X.shape[:3], 0), dtype=bundle.X.dtype)
+        dyn_trim = dyn_slice[..., :target_dynamic_dim]
+        combined = np.concatenate([dyn_trim, setup_slice], axis=-1)
+
+        # Pad if needed
+        if combined.shape[-1] < expected_input_dim:
+            pad = expected_input_dim - combined.shape[-1]
+            pad_arr = np.zeros((*combined.shape[:3], pad), dtype=combined.dtype)
+            combined = np.concatenate([combined, pad_arr], axis=-1)
+        bundle.X = combined
+        X = bundle.X
+
     kwargs = dict(
         input_dim=expected_input_dim,
         hidden_dim=arch_config["hidden_dim"],
@@ -311,21 +385,22 @@ def build_model(
     )
     if mode == "sell":
         # Infer feature-group dims from checkpoint if present
-        fg_dims = None
+        fg_dims = []
         if isinstance(state, dict):
-            dims = []
             i = 0
             while f"group_projs.{i}.weight" in state:
-                dims.append(int(state[f"group_projs.{i}.weight"].shape[1]))
+                fg_dims.append(int(state[f"group_projs.{i}.weight"].shape[1]))
                 i += 1
-            if dims:
-                fg_dims = dims
-        setup_dim = len(bundle.bin_columns) + len(bundle.cont_columns)
+        setup_dim = int(len(bundle.bin_columns) + len(bundle.cont_columns))
+        if isinstance(state, dict):
+            setup_dim_state = state.get("setup_encoder.net.0.weight")
+            if isinstance(setup_dim_state, torch.Tensor) and setup_dim_state.ndim >= 2:
+                setup_dim = int(setup_dim_state.shape[1])
+        dynamic_dim = expected_input_dim - setup_dim
         kwargs["setup_dim"] = setup_dim
-        kwargs["dynamic_dim"] = expected_input_dim - setup_dim
+        kwargs["dynamic_dim"] = dynamic_dim
         if fg_dims:
             kwargs["feature_group_dims"] = fg_dims
-        # keep seconds_per_minute from bundle (likely 1) to match checkpoint
     if quiet:
         buf = StringIO()
         with redirect_stdout(buf):
