@@ -1196,6 +1196,21 @@ class ThresholdManager:
         self.trackers: Dict[str, TradeTracker] = {}
         self.configs: Dict[str, ThresholdConfig] = {}
         self.order: List[str] = []
+        # Optional back-references injected by LiveTradingSession/ExecutionManager so
+        # emergency exits can reuse the full logging/ledger pipeline.
+        self.session: Optional["LiveTradingSession"] = None
+        self.executor: Optional["ExecutionManager"] = None
+        self.trade_series_path: Optional[Path] = None
+        self.ledger_path: Optional[Path] = None
+
+    def bind_session(self, session: "LiveTradingSession") -> None:
+        self.session = session
+
+    def bind_executor(self, executor: "ExecutionManager") -> None:
+        self.executor = executor
+        # Reuse writer paths from the executor so forced exits persist like normal exits.
+        self.trade_series_path = getattr(executor, "trade_series_path", None)
+        self.ledger_path = getattr(executor, "ledger_path", None)
 
     def bootstrap(self, configs: Iterable[ThresholdConfig]) -> None:
         self.set_thresholds(list(configs))
@@ -1263,58 +1278,6 @@ class ThresholdManager:
             event["forced"] = True
         return event
 
-    def force_close_open_trades(
-        self,
-        *,
-        exit_price: Optional[float] = None,
-        exit_tx: Optional[str] = None,  # kept for signature compatibility
-        reason: str = "shutdown",
-    ) -> int:
-        """
-        Force-close any open trades held by trackers; used during KeyboardInterrupt/shutdown.
-        Does not recurse into ExecutionManager.
-        """
-        now = datetime.now(timezone.utc)
-        closed = 0
-        for tracker in self.trackers.values():
-            trade = tracker.active
-            if trade is None:
-                continue
-            price = exit_price
-            if price is None or not np.isfinite(price):
-                price = trade.entry_price
-            trade.exit_time = now
-            trade.exit_price = price
-            trade.exit_confidence = 0.0
-            trade.exit_expected_roi = 0.0
-            trade.exit_fill_price = price
-            trade.exit_tx_id = exit_tx
-            trade.exit_size_sol = trade.exit_size_sol or trade.entry_size_sol
-            trade.exit_slippage_pct = None
-            trade.exit_fee_pct = None
-            trade.holding_minutes = (trade.exit_time - trade.entry_time).total_seconds() / 60.0
-            gross = (price - trade.entry_price) / trade.entry_price * 100.0 if trade.entry_price else 0.0
-            net = gross - tracker._fees_pct()
-            trade.net_return_pct = net
-            trade.status = "closed"
-            trade.notes.append(f"forced_exit:{reason}")
-            tracker.markers.append(
-                MarkerRecord(
-                    trade_index=trade.index,
-                    profile_id=trade.profile_id,
-                    profile_label=trade.profile_label,
-                    marker_type="sell",
-                    timestamp=trade.exit_time,
-                    price=trade.exit_price,
-                    expected_roi=0.0,
-                    confidence=0.0,
-                    net_return=net,
-                )
-            )
-            tracker.active = None
-            closed += 1
-        return closed
-
     def cancel_trade_entry(self, profile_id: str, trade: LiveTrade, reason: str) -> None:
         tracker = self.trackers.get(profile_id)
         if tracker is None:
@@ -1342,12 +1305,21 @@ class ThresholdManager:
         exit_tx: Optional[str] = None,
         reason: str = "shutdown",
     ) -> int:
-        """Force-close any open trades and persist them to the ledger."""
+        """
+        Force-close any open trades and persist them to the ledger.
+
+        This is invoked during emergency shutdown/KeyboardInterrupt paths. It reuses
+        the ExecutionManager's accounting helpers so the forced exit is indistinguishable
+        from a normal exit in the ledger and trade_series logs.
+        """
         active = list(self.active_trades())
         if not active:
             return 0
         timestamp = datetime.now(timezone.utc)
-        price_fallback = exit_price or (self.session.last_snapshot.close_price if self.session.last_snapshot else 0.0)
+        price_fallback = exit_price
+        if price_fallback is None:
+            last_snap = self.session.last_snapshot if self.session is not None else None
+            price_fallback = last_snap.close_price if last_snap else 0.0
 
         class _Snapshot:
             def __init__(self, ts: datetime, price: float) -> None:
@@ -1355,31 +1327,65 @@ class ThresholdManager:
                 self.close_price = price
 
         snapshot = _Snapshot(timestamp, price_fallback)
-
+        closed = 0
+        exec_mgr = getattr(self, "executor", None)
         for trade in active:
             trade.exit_time = snapshot.timestamp
             trade.exit_price = exit_price or snapshot.close_price or trade.entry_price or 0.0
             trade.exit_fill_price = trade.exit_price
             trade.exit_tx_id = exit_tx or trade.exit_tx_id
-            trade.exit_size_sol = trade.exit_size_sol or trade.entry_size_sol or self.trade_size_sol
+            last_snap = self.session.last_snapshot if self.session is not None else None
+            if last_snap:
+                trade.exit_confidence = getattr(last_snap, "sell_confidence", None)
+                trade.exit_expected_roi = getattr(last_snap, "sell_expected_roi", None)
+            # Keep sizing consistent with the last known allocation.
+            trade.exit_size_sol = trade.exit_size_sol or trade.entry_size_sol
+            if exec_mgr is not None:
+                trade.exit_size_sol = trade.exit_size_sol or getattr(exec_mgr, "trade_size_sol", None)
             trade.holding_minutes = (trade.exit_time - trade.entry_time).total_seconds() / 60.0
             trade.status = "closed"
             trade.notes.append(f"forced_exit:{reason}")
-            trade.realized_pnl_sol, trade.realized_pnl_pct = self._compute_realized(trade)
-            if trade.net_return_pct is None and trade.realized_pnl_pct is not None:
-                trade.net_return_pct = trade.realized_pnl_pct
-            self._write_legal_doc(trade, side="sell", snapshot=snapshot)
-            self._append_ledger_row(trade, snapshot)
+            if exec_mgr is not None:
+                trade.realized_pnl_sol, trade.realized_pnl_pct = exec_mgr._compute_realized(trade)
+                if trade.net_return_pct is None and trade.realized_pnl_pct is not None:
+                    trade.net_return_pct = trade.realized_pnl_pct
+                exec_mgr._write_legal_doc(trade, side="sell", snapshot=snapshot)
+                exec_mgr._append_ledger_row(trade, snapshot)
+                log_path = getattr(exec_mgr, "trade_series_path", None)
+            else:
+                entry_price = trade.entry_price or 0.0
+                exit_ref = trade.exit_price or 0.0
+                trade.realized_pnl_sol = 0.0
+                trade.realized_pnl_pct = ((exit_ref - entry_price) / entry_price * 100.0) if entry_price else 0.0
+                if trade.net_return_pct is None:
+                    trade.net_return_pct = trade.realized_pnl_pct
+                log_path = self.trade_series_path
             tracker = self.trackers.get(trade.profile_id)
             if tracker and tracker.active is trade:
                 tracker.active = None
-            with self.trade_series_path.open("a", encoding="utf-8") as handle:
-                handle.write(
-                    f"{snapshot.timestamp.isoformat()} | FORCED EXIT {trade.profile_label} #{trade.index} | "
-                    f"fill={trade.exit_fill_price:.6f} | size={(trade.exit_size_sol or 0.0):.6f} | "
-                    f"tx={trade.exit_tx_id or exit_tx or 'forced'} | reason={reason}\n"
+                tracker.markers.append(
+                    MarkerRecord(
+                        trade_index=trade.index,
+                        profile_id=trade.profile_id,
+                        profile_label=trade.profile_label,
+                        marker_type="sell",
+                        timestamp=trade.exit_time,
+                        price=trade.exit_price,
+                        expected_roi=trade.exit_expected_roi or 0.0,
+                        confidence=trade.exit_confidence or 0.0,
+                        net_return=trade.net_return_pct or 0.0,
+                    )
                 )
-        return len(active)
+            target_log = log_path or self.trade_series_path
+            if target_log:
+                with target_log.open("a", encoding="utf-8") as handle:
+                    handle.write(
+                        f"{snapshot.timestamp.isoformat()} | FORCED EXIT {trade.profile_label} #{trade.index} | "
+                        f"fill={(trade.exit_fill_price or 0.0):.6f} | size={(trade.exit_size_sol or 0.0):.6f} | "
+                        f"tx={trade.exit_tx_id or exit_tx or 'forced'} | reason={reason}\n"
+                    )
+            closed += 1
+        return closed
 
     def summary(self) -> Dict[str, Any]:
         aggregate: Dict[str, Any] = {
@@ -3541,8 +3547,9 @@ class LiveTradingSession:
         self.args = args
         self.device = ensure_device(args.device)
         LOGGER.info("Using device %s", self.device)
-        self.sell_tp_weight = float(getattr(args, "sell_tp_weight", 0.7))
-        self.sell_hazard_weight = float(getattr(args, "sell_hazard_weight", 0.3))
+        # Default SELL blend: 10% take-profit head, 90% hazard head.
+        self.sell_tp_weight = float(getattr(args, "sell_tp_weight", 0.1))
+        self.sell_hazard_weight = float(getattr(args, "sell_hazard_weight", 0.9))
         LOGGER.info("SELL confidence blend → tp_weight=%.3f | hazard_weight=%.3f", self.sell_tp_weight, self.sell_hazard_weight)
 
         self.private_key = getattr(args, "private_key", None)
@@ -3681,6 +3688,8 @@ class LiveTradingSession:
 
         initial_configs = self._build_initial_threshold_configs(buy_thresh, sell_thresh)
         self.thresholds = ThresholdManager(max_hold_minutes=args.max_hold_minutes)
+        # Allow the threshold manager to reach session state (last_snapshot, etc.)
+        self.thresholds.bind_session(self)
         self.thresholds.bootstrap(initial_configs)
         self.current_threshold_configs = initial_configs
         self.latest_threshold_lines = self._render_threshold_lines()
@@ -3718,6 +3727,8 @@ class LiveTradingSession:
             swap_retry_seconds=self.swap_retry_seconds,
             compound_size=self.compound_sizing,
         )
+        # Hand off ledger/log paths so forced exits reuse the same writers.
+        self.thresholds.bind_executor(self.execution_manager)
         self.execution_manager.initialise()
         if self.execution_manager.real_trading_enabled and self._startup_guard_active:
             LOGGER.info(
@@ -6362,7 +6373,8 @@ class LiveTradingSession:
             }
             base["signals"] = (
                 f"[cyan]Signals[/] buy conf -- (needs ≥{self.buy_threshold:.4f}) ‖ "
-                f"sell conf -- (needs ≥{self.sell_threshold:.4f})"
+                f"sell conf -- (needs ≥{self.sell_threshold:.4f}) "
+                f"(tp -- | hz -- | exit -- | w {self.sell_tp_weight:.2f}/{self.sell_hazard_weight:.2f})"
             )
         base["processed"] = False
         base["now"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
@@ -6378,7 +6390,8 @@ class LiveTradingSession:
         countdown_value = poll_seconds if countdown is None else max(countdown, 0.0)
         countdown_text = f"[cyan]Next check in[/] {countdown_value:4.0f}s"
         thresholds_line = (
-            f"[magenta]Confidence baseline[/] buy≥{self.buy_threshold:.4f} | sell≥{self.sell_threshold:.4f}"
+            f"[magenta]Confidence baseline[/] buy≥{self.buy_threshold:.4f} | sell≥{self.sell_threshold:.4f} "
+            f"(tp {self.sell_tp_weight:.2f} | hz {self.sell_hazard_weight:.2f})"
         )
         buy_min, buy_max, sell_min, sell_max = self.thresholds.threshold_span()
         range_line = (
@@ -6456,10 +6469,16 @@ class LiveTradingSession:
         sell_met = snapshot.sell_confidence >= self.sell_threshold
         buy_status = colour("triggered", GREEN) if buy_met else colour("waiting", YELLOW)
         sell_status = colour("triggered", RED) if sell_met else colour("idle", YELLOW)
+        meta = snapshot.metadata or {}
+        tp_prob = float(meta.get("sell_tp_prob", snapshot.sell_confidence))
+        hz_prob = float(meta.get("sell_hazard_prob", 0.0))
+        combined_prob = float(meta.get("sell_combined_prob", snapshot.sell_confidence))
+        weight_str = f"w {self.sell_tp_weight:.2f}/{self.sell_hazard_weight:.2f}"
         return (
             "[cyan]Signals[/] "
             f"buy conf {buy_conf} (needs ≥{self.buy_threshold:.4f} → {buy_status}) ‖ "
-            f"sell conf {sell_conf} (needs ≥{self.sell_threshold:.4f} → {sell_status})"
+            f"sell conf {sell_conf} (needs ≥{self.sell_threshold:.4f} → {sell_status}) "
+            f"(tp {tp_prob:.3f} | hz {hz_prob:.3f} | exit {combined_prob:.3f} | {weight_str})"
         )
 
     def _format_testflight_lines(self, report: Dict[str, Any]) -> List[str]:
@@ -6750,14 +6769,14 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--sell-tp-weight",
         type=float,
-        default=0.7,
-        help="Blend weight for the take-profit head in SELL confidence (default: 0.7).",
+        default=0.1,
+        help="Blend weight for the take-profit head in SELL confidence (default: 0.1).",
     )
     parser.add_argument(
         "--sell-hazard-weight",
         type=float,
-        default=0.3,
-        help="Blend weight for the hazard head in SELL confidence (default: 0.3).",
+        default=0.9,
+        help="Blend weight for the hazard head in SELL confidence (default: 0.9).",
     )
     parser.add_argument(
         "--thresholds-path",

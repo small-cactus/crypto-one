@@ -1826,8 +1826,8 @@ def main(argv=None):
     train_pos_rate = float(train_ds.M['should_exit'].mean()) * 100.0 if 'should_exit' in train_ds.M.columns else 0.0
     print(f"🔍 SANITY CHECK: Training positive rate: {train_pos_rate:.1f}%")
 
-    train_loader = DataLoader(train_ds, batch_size=256, shuffle=True, num_workers=2, pin_memory=True, persistent_workers=True)
-    val_loader   = DataLoader(val_ds, batch_size=128, shuffle=False, num_workers=2, pin_memory=True, persistent_workers=True)
+    train_loader = DataLoader(train_ds, batch_size=512, shuffle=True, num_workers=2, pin_memory=True, persistent_workers=True)
+    val_loader   = DataLoader(val_ds, batch_size=256, shuffle=False, num_workers=2, pin_memory=True, persistent_workers=True)
 
     n_minutes = train_ds.X.shape[1]
     n_seconds = train_ds.X.shape[2]
@@ -1844,12 +1844,14 @@ def main(argv=None):
         num_groups=64, 
         hazard_horizon=WINDOW_FUTURE_CANDLES,
         max_minutes=n_minutes,
-        seconds_per_minute=n_seconds,
+        seconds_per_minute=max(60, n_seconds),  # allow grouped tokens (S>=3)
         target_horizons=horizon_minutes,
         setup_bin_dim=setup_bin_dim,
         setup_cont_dim=setup_cont_dim,
         quantile_levels=quant_levels,
         precision=precision,
+        setup_dim=setup_bin_dim + setup_cont_dim,
+        dynamic_dim=max(1, n_features - (setup_bin_dim + setup_cont_dim)),
     )
     print(f"Model params: {sum(p.numel() for p in model.parameters()):,}")
 

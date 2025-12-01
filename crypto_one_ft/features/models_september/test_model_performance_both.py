@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 from collections import deque
 from itertools import product, combinations
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import shutil
 import multiprocessing as mp
 import re
 
@@ -765,11 +766,27 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
         return None, None
     horizon = float(args.rank_window_hours)
     newest_mtime = all_ckpts[0].stat().st_mtime
-    checkpoints = [p for p in all_ckpts if newest_mtime - p.stat().st_mtime <= horizon * 3600]
-    if not checkpoints:
-        checkpoints = all_ckpts[:1]
+    newest_dt = datetime.fromtimestamp(newest_mtime, tz=timezone.utc)
+    newest_age_min = (datetime.now(timezone.utc) - newest_dt).total_seconds() / 60.0
 
-    print(header(f"Ranking {len(checkpoints)} SELL checkpoints (window {horizon}h)"))
+    # First, apply the existing horizon filter.
+    checkpoints_window = [p for p in all_ckpts if newest_mtime - p.stat().st_mtime <= horizon * 3600]
+    if not checkpoints_window:
+        checkpoints_window = all_ckpts[:1]
+
+    # Then, keep only checkpoints whose timestamps are within ±10 minutes of the newest checkpoint.
+    TEN_MINUTES = 10 * 60
+    checkpoints_close = [p for p in checkpoints_window if abs(p.stat().st_mtime - newest_mtime) <= TEN_MINUTES]
+    if not checkpoints_close:
+        checkpoints_close = [checkpoints_window[0]]
+
+    checkpoints = checkpoints_close
+
+    print(header(f"Ranking {len(checkpoints)} SELL checkpoints (window {horizon}h, newest±10m)"))
+    print(f"  • Newest checkpoint {all_ckpts[0].name} at {newest_dt.isoformat()} (age {newest_age_min:.1f}m)")
+    if len(checkpoints) < len(checkpoints_window):
+        skipped = len(checkpoints_window) - len(checkpoints)
+        print(f"  • Skipped {skipped} checkpoint(s) more than 10 minutes from newest")
 
     # Build features (same as normal run)
     import feature_builder_15m_buy as fb_buy  # noqa: WPF001
@@ -1804,7 +1821,15 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
     buy_preds, _, _ = infer("buy", device, args.batch_size, bundle_override=buy_bundle, dtype=dtype)
 
     print("Running sell model inference…")
-    sell_preds, _, _ = infer("sell", device, args.batch_size, bundle_override=sell_bundle, dtype=dtype)
+    sell_preds, _, _ = infer(
+        "sell",
+        device,
+        args.batch_size,
+        bundle_override=sell_bundle,
+        dtype=dtype,
+        sell_tp_weight=args.sell_tp_weight,
+        sell_hazard_weight=args.sell_hazard_weight,
+    )
 
     buy_aligned, sell_aligned = align_buy_sell(buy_preds, sell_preds)
     if buy_aligned.metadata.empty:
@@ -1813,13 +1838,14 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
 
     combined = _prepare_prediction_frame(buy_aligned, sell_aligned)
 
-    best_record, grid = grid_search(buy_aligned, sell_aligned, combined, max_workers=args.grid_workers)
+    workers = _grid_worker_count(args)
+    best_record, grid = grid_search(buy_aligned, sell_aligned, combined, max_workers=workers)
     stacked_best, stacked_grid = grid_search(
         buy_aligned,
         sell_aligned,
         combined,
         simulate_fn=_simulate_trades_stacked,
-        max_workers=args.grid_workers,
+        max_workers=workers,
     )
     if best_record:
         buy_threshold = float(best_record["buy_threshold"])
@@ -2095,6 +2121,51 @@ def _simulate_trades(
     }
 
     sorted_df = df.sort_values("timestamp").reset_index(drop=True)
+
+    # Precompute price/time arrays for intra-trade stats (peak gap & equal-profit delay).
+    price_primary = pd.to_numeric(sorted_df.get("entry_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
+    price_fallback = pd.to_numeric(sorted_df.get("exit_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
+    price_series = np.where(np.isfinite(price_primary), price_primary, price_fallback)
+    ts_series = pd.to_datetime(sorted_df["timestamp"], utc=True, errors="coerce")
+
+    def _gap_and_delay(
+        entry_idx: Optional[int],
+        exit_idx: Optional[int],
+        entry_price_val: float,
+        exit_price_val: float,
+        exit_ts: pd.Timestamp,
+    ) -> Tuple[float, float]:
+        """Return (peak_minus_exit_roi_pct, equal_profit_delay_min)."""
+        if entry_idx is None or exit_idx is None:
+            return float("nan"), float("nan")
+        if not np.isfinite(entry_price_val):
+            return float("nan"), float("nan")
+        start = int(entry_idx)
+        stop = int(exit_idx)
+        if start < 0 or stop >= len(price_series) or stop < start:
+            return float("nan"), float("nan")
+        prices_slice = price_series[start : stop + 1]
+        ts_slice = ts_series.iloc[start : stop + 1]
+        mask = np.isfinite(prices_slice)
+        if not mask.any():
+            return float("nan"), float("nan")
+        prices_slice = prices_slice[mask]
+        ts_slice = ts_slice.iloc[np.flatnonzero(mask)]
+        if prices_slice.size == 0:
+            return float("nan"), float("nan")
+        roi_slice = (prices_slice / entry_price_val - 1.0) * 100.0
+        peak_idx_rel = int(np.nanargmax(roi_slice))
+        peak_roi = float(np.nanmax(roi_slice))
+        exit_roi = ((exit_price_val if np.isfinite(exit_price_val) else prices_slice[-1]) / entry_price_val - 1.0) * 100.0
+        gap_val = peak_roi - exit_roi if np.isfinite(peak_roi) and np.isfinite(exit_roi) else float("nan")
+        if np.isfinite(gap_val) and gap_val < 0:
+            gap_val = 0.0
+        peak_ts = ts_slice.iloc[peak_idx_rel] if 0 <= peak_idx_rel < len(ts_slice) else None
+        delay_val = float("nan")
+        if peak_ts is not None and isinstance(exit_ts, pd.Timestamp):
+            delay_val = max((exit_ts - peak_ts).total_seconds() / 60.0, 0.0)
+        return gap_val, delay_val
+
     for idx, row in sorted_df.iterrows():
         ts = row["timestamp"]
         if not isinstance(ts, pd.Timestamp):
@@ -2148,6 +2219,7 @@ def _simulate_trades(
             if exit_price_source != "sell_entry_price":
                 stats["exit_skipped_price"] += 1
                 continue
+            gap_pct, delay_min = _gap_and_delay(entry.get("idx"), idx, entry["price"], exit_price, ts)
             hold_minutes = max((ts - entry["timestamp"]).total_seconds() / 60.0, 0.0)
             raw_return = ((exit_price - entry["price"]) / entry["price"]) * 100.0 if entry["price"] else 0.0
             net_return = raw_return - 2 * FEE_BPS_PER_SIDE
@@ -2165,6 +2237,11 @@ def _simulate_trades(
                     "buy_expected_roi": entry["buy_roi"],
                     "sell_expected_roi": float(row["sell_expected_roi"]),
                     "net_return": net_return,
+                    "peak_minus_exit_roi_pct": gap_pct,
+                    "sell_peak_minus_exit_roi_pct": gap_pct,
+                    "equal_profit_delay_min": delay_min,
+                    "sell_equal_profit_delay_min": delay_min,
+                    "equal_profit_delay_minutes": delay_min,
                     "sell_stability_exit_minutes": hold_minutes,
                     "sell_fallback_exit_minutes": hold_minutes,
                     "exit_signal_fired": True,
@@ -2207,9 +2284,17 @@ def _simulate_trades(
         "exit_price",
         "buy_confidence",
         "sell_confidence",
+        "sell_tp_confidence",
+        "sell_hazard_confidence",
+        "sell_combined_confidence",
         "buy_expected_roi",
         "sell_expected_roi",
         "net_return",
+        "peak_minus_exit_roi_pct",
+        "sell_peak_minus_exit_roi_pct",
+        "equal_profit_delay_min",
+        "sell_equal_profit_delay_min",
+        "equal_profit_delay_minutes",
         "sell_stability_exit_minutes",
         "sell_fallback_exit_minutes",
         "exit_signal_fired",
@@ -2257,6 +2342,47 @@ def _simulate_trades_stacked(
     sorted_df["timestamp"] = pd.to_datetime(sorted_df["timestamp"], utc=True, errors="coerce")
     timestamps = sorted_df["timestamp"]
 
+    price_primary = pd.to_numeric(sorted_df.get("entry_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
+    price_fallback = pd.to_numeric(sorted_df.get("exit_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
+    price_series = np.where(np.isfinite(price_primary), price_primary, price_fallback)
+
+    def _gap_and_delay(
+        entry_idx: Optional[int],
+        exit_idx: Optional[int],
+        entry_price_val: float,
+        exit_price_val: float,
+        exit_ts: pd.Timestamp,
+    ) -> Tuple[float, float]:
+        if entry_idx is None or exit_idx is None:
+            return float("nan"), float("nan")
+        if not np.isfinite(entry_price_val):
+            return float("nan"), float("nan")
+        start = int(entry_idx)
+        stop = int(exit_idx)
+        if start < 0 or stop >= len(price_series) or stop < start:
+            return float("nan"), float("nan")
+        prices_slice = price_series[start : stop + 1]
+        ts_slice = timestamps.iloc[start : stop + 1]
+        mask = np.isfinite(prices_slice)
+        if not mask.any():
+            return float("nan"), float("nan")
+        prices_slice = prices_slice[mask]
+        ts_slice = ts_slice.iloc[np.flatnonzero(mask)]
+        if prices_slice.size == 0:
+            return float("nan"), float("nan")
+        roi_slice = (prices_slice / entry_price_val - 1.0) * 100.0
+        peak_idx_rel = int(np.nanargmax(roi_slice))
+        peak_roi = float(np.nanmax(roi_slice))
+        exit_roi = ((exit_price_val if np.isfinite(exit_price_val) else prices_slice[-1]) / entry_price_val - 1.0) * 100.0
+        gap_val = peak_roi - exit_roi if np.isfinite(peak_roi) and np.isfinite(exit_roi) else float("nan")
+        if np.isfinite(gap_val) and gap_val < 0:
+            gap_val = 0.0
+        peak_ts = ts_slice.iloc[peak_idx_rel] if 0 <= peak_idx_rel < len(ts_slice) else None
+        delay_val = float("nan")
+        if peak_ts is not None and isinstance(exit_ts, pd.Timestamp):
+            delay_val = max((exit_ts - peak_ts).total_seconds() / 60.0, 0.0)
+        return gap_val, delay_val
+
     diffs = timestamps.diff().dropna()
     granularity_minutes = float("nan")
     if not diffs.empty:
@@ -2295,6 +2421,7 @@ def _simulate_trades_stacked(
             ((effective_exit_price - entry["price"]) / entry["price"]) * 100.0 if entry["price"] else 0.0
         )
         net_return = raw_return - 2 * FEE_BPS_PER_SIDE
+        gap_pct, delay_min = _gap_and_delay(entry.get("idx"), exit_index, entry["price"], effective_exit_price, exit_ts)
         record = {
             "buy_timestamp": entry["timestamp"],
             "sell_timestamp": exit_ts,
@@ -2308,6 +2435,11 @@ def _simulate_trades_stacked(
             "buy_expected_roi": entry["buy_roi"],
             "sell_expected_roi": sell_expected_roi_val,
             "net_return": net_return,
+            "peak_minus_exit_roi_pct": gap_pct,
+            "sell_peak_minus_exit_roi_pct": gap_pct,
+            "equal_profit_delay_min": delay_min,
+            "sell_equal_profit_delay_min": delay_min,
+            "equal_profit_delay_minutes": delay_min,
             "sell_stability_exit_minutes": hold_minutes,
             "sell_fallback_exit_minutes": hold_minutes,
             "exit_signal_fired": signal_fired,
@@ -2434,6 +2566,9 @@ def _simulate_trades_stacked(
                 stats["exit_skipped_price"] += 1
                 open_entries.appendleft(entry)
                 continue
+            sell_tp_conf = float(row.get("sell_tp_confidence", np.nan))
+            sell_hz_conf = float(row.get("sell_hazard_confidence", np.nan))
+            sell_comb_conf = float(row.get("sell_combined_confidence", np.nan))
             finalize_exit(
                 entry,
                 exit_ts=ts,
@@ -3148,20 +3283,24 @@ def summarize_trades(
     gap_series = _series("peak_minus_exit_roi_pct")
     if gap_series is None:
         gap_series = _series("sell_peak_minus_exit_roi_pct")
-    eq_delay_series = (
-        _series("equal_profit_delay_min")
-        or _series("sell_equal_profit_delay_min")
-        or _series("equal_profit_delay_minutes")
-    )
+    eq_delay_series = None
+    for candidate in (
+        _series("equal_profit_delay_min"),
+        _series("sell_equal_profit_delay_min"),
+        _series("equal_profit_delay_minutes"),
+    ):
+        if candidate is not None:
+            eq_delay_series = candidate
+            break
 
     def _summ_stats(arr: Optional[np.ndarray], mask: Optional[np.ndarray] = None) -> Dict[str, float]:
         if arr is None:
-            return {k: float("nan") for k in ["mean", "median", "p90", "p95", "p99", "max"]}
+            return {k: 0.0 for k in ["mean", "median", "p90", "p95", "p99", "max"]}
         if mask is not None:
             arr = arr[mask]
         arr = arr[np.isfinite(arr)]
         if not arr.size:
-            return {k: float("nan") for k in ["mean", "median", "p90", "p95", "p99", "max"]}
+            return {k: 0.0 for k in ["mean", "median", "p90", "p95", "p99", "max"]}
         return {
             "mean": float(np.mean(arr)),
             "median": float(np.median(arr)),
@@ -3183,7 +3322,7 @@ def summarize_trades(
     long_delay = eq_delay_series[long_mask] if (eq_delay_series is not None and long_mask.size) else np.array([])
     long_gap = gap_series[long_mask] if (gap_series is not None and long_mask.size) else np.array([])
 
-    def _safe_stat(arr, fn, default=float("nan")):
+    def _safe_stat(arr, fn, default=0.0):
         arr = arr[np.isfinite(arr)]
         return fn(arr) if arr.size else default
 
@@ -3234,11 +3373,11 @@ def summarize_trades(
 
     def _mean_median(series: pd.Series) -> Tuple[float, float]:
         if series.empty:
-            return float("nan"), float("nan")
+            return 0.0, 0.0
         arr = series.to_numpy(dtype=np.float32)
         arr = arr[np.isfinite(arr)]
         if not arr.size:
-            return float("nan"), float("nan")
+            return 0.0, 0.0
         return float(np.mean(arr)), float(np.median(arr))
 
     tp_conf = pd.to_numeric(df.get("sell_tp_confidence", pd.Series(dtype=float)), errors="coerce")
@@ -3248,9 +3387,9 @@ def summarize_trades(
     hz_mean, hz_median = _mean_median(hz_conf)
     comb_mean, comb_median = _mean_median(comb_conf)
     long_idx = pd.Series(long_mask, index=df.index).fillna(False) if hold_minutes.size == len(df) else pd.Series(False, index=df.index)
-    tp_long_mean, tp_long_median = _mean_median(tp_conf[long_idx]) if not tp_conf.empty and long_idx.any() else (float("nan"), float("nan"))
-    hz_long_mean, hz_long_median = _mean_median(hz_conf[long_idx]) if not hz_conf.empty and long_idx.any() else (float("nan"), float("nan"))
-    comb_long_mean, comb_long_median = _mean_median(comb_conf[long_idx]) if not comb_conf.empty and long_idx.any() else (float("nan"), float("nan"))
+    tp_long_mean, tp_long_median = _mean_median(tp_conf[long_idx]) if not tp_conf.empty and long_idx.any() else (0.0, 0.0)
+    hz_long_mean, hz_long_median = _mean_median(hz_conf[long_idx]) if not hz_conf.empty and long_idx.any() else (0.0, 0.0)
+    comb_long_mean, comb_long_median = _mean_median(comb_conf[long_idx]) if not comb_conf.empty and long_idx.any() else (0.0, 0.0)
 
     summary = {
         "trades": int(len(df)),
@@ -5141,7 +5280,10 @@ def print_summary(
         print(f"  • Avg gap between trades: {format_minutes(avg_gap)}")
 
     def _fmt(name: str, suffix: str = "%") -> str:
-        return format_number(summary.get(name, float("nan")), suffix=suffix)
+        val = summary.get(name, float("nan"))
+        if val is None or not np.isfinite(val):
+            return "n/a"
+        return format_number(val, suffix=suffix)
 
     if "mean_peak_minus_exit_roi_pct" in summary:
         print(
@@ -6012,6 +6154,8 @@ def main() -> None:
                 detail=f"{done:,}/{total:,} rows",
             ),
             dtype=precision_dtype,
+            sell_tp_weight=args.sell_tp_weight,
+            sell_hazard_weight=args.sell_hazard_weight,
         )
         stage.end(
             f"{len(sell_preds.metadata):,} rows • hidden {sell_model_info['hidden_dim']}×{sell_model_info['num_layers']}L"
@@ -6139,6 +6283,8 @@ def main() -> None:
                 detail=f"{done:,}/{total:,} rows",
             ),
             dtype=precision_dtype,
+            sell_tp_weight=args.sell_tp_weight,
+            sell_hazard_weight=args.sell_hazard_weight,
         )
         stage.end(
             f"{len(sell_preds.metadata):,} rows • hidden {sell_model_info['hidden_dim']}×{sell_model_info['num_layers']}L"
@@ -6215,13 +6361,14 @@ def main() -> None:
         stage.update(ratio=GRID_START + GRID_SPAN * pct, detail=detail)
 
     use_abs_thresholds = bool(args.unseen)
+    workers = _grid_worker_count(args)
     best, grid = grid_search(
         buy_aligned,
         sell_aligned,
         pred_df,
         progress_fn=_grid_progress,
         use_absolute_levels=use_abs_thresholds,
-        max_workers=args.grid_workers,
+        max_workers=workers,
     )
 
     pf_best: Optional[Dict[str, Any]] = None
@@ -6252,7 +6399,7 @@ def main() -> None:
         simulate_fn=_simulate_trades_stacked,
         progress_fn=_stacked_progress,
         use_absolute_levels=use_abs_thresholds,
-        max_workers=args.grid_workers,
+        max_workers=workers,
     )
 
     min_balanced_avg_win_hold = 100.0

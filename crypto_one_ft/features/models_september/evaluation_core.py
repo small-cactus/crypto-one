@@ -38,10 +38,10 @@ BUY_MODEL_DEFAULTS = {
 }
 
 SELL_MODEL_DEFAULTS = {
-    "hidden_dim": 64,
+    "hidden_dim": 128,
     "num_layers": 4,
     "num_heads": 4,
-    "num_groups": 64,
+    "num_groups": 128,
 }
 
 
@@ -179,7 +179,17 @@ def build_model(
     else:
         from transformer_sell import create_model as factory  # pylint: disable=import-outside-toplevel
 
-        ckpt_path = checkpoint or Path("best_model_sell.pt")
+        # Prefer the newest 128D checkpoint, but automatically fall back to legacy
+        # 64D checkpoints so inference works regardless of which file is present.
+        candidate_paths = [
+            checkpoint,
+            Path("best_model_sell.pt"),
+            Path("last_model_sell.pt"),
+            Path("best_model_sell_legacy.pt"),
+        ]
+        ckpt_path = next((p for p in candidate_paths if p is not None and p.exists()), Path("best_model_sell.pt"))
+        if ckpt_path != checkpoint and checkpoint is not None and not checkpoint.exists():
+            _emit(f"ℹ️  Requested checkpoint {checkpoint} not found; using {ckpt_path.name} instead.")
 
     target_horizons = sorted(
         {
@@ -197,12 +207,27 @@ def build_model(
         state = torch.load(ckpt_path, map_location=device)
         if isinstance(state, dict) and "model_state_dict" in state:
             state = state["model_state_dict"]
-        weight = state.get("input_proj.weight") if isinstance(state, dict) else None
-        if weight is not None:
-            expected_input_dim = weight.shape[1]
-            # hidden_dim is the first dimension of input projection
-            arch_config["hidden_dim"] = weight.shape[0]
         if isinstance(state, dict):
+            weight = state.get("input_proj.weight")
+            if weight is not None:
+                expected_input_dim = weight.shape[1]
+                arch_config["hidden_dim"] = weight.shape[0]
+            # If using grouped-token checkpoint, infer from group_projs and setup_encoder
+            if "group_projs.0.weight" in state:
+                gp_w = state["group_projs.0.weight"]
+                arch_config["hidden_dim"] = int(gp_w.shape[0])
+                feature_group_dims = []
+                i = 0
+                while f"group_projs.{i}.weight" in state:
+                    feature_group_dims.append(int(state[f"group_projs.{i}.weight"].shape[1]))
+                    i += 1
+                setup_dim_state = state.get("setup_encoder.net.0.weight")
+                if setup_dim_state is not None and setup_dim_state.ndim >= 2:
+                    setup_dim = int(setup_dim_state.shape[1])
+                    expected_input_dim = setup_dim + sum(feature_group_dims)
+                group_weight = state.get("encoder.group_embeddings.weight")
+                if isinstance(group_weight, torch.Tensor):
+                    arch_config["num_groups"] = int(group_weight.shape[0])
             layer_indices = []
             for key in state.keys():
                 if key.startswith("layers."):
@@ -259,51 +284,68 @@ def build_model(
         f"groups={arch_config['num_groups']}"
     )
 
+    seconds = X.shape[2]
+    # Allow checkpoint to dictate seconds_per_minute/max_minutes for sell
+    if mode == "sell" and isinstance(state, dict):
+        sec_emb = state.get("pos_encoding.second_embeddings.weight")
+        min_emb = state.get("pos_encoding.minute_embeddings.weight")
+        if isinstance(sec_emb, torch.Tensor):
+            seconds = int(sec_emb.shape[0])
+        if isinstance(min_emb, torch.Tensor):
+            arch_config["max_minutes"] = int(min_emb.shape[0])
+    kwargs = dict(
+        input_dim=expected_input_dim,
+        hidden_dim=arch_config["hidden_dim"],
+        num_layers=arch_config["num_layers"],
+        num_heads=arch_config["num_heads"],
+        num_groups=arch_config["num_groups"],
+        hazard_horizon=60,
+        roi_horizon=10,
+        use_checkpointing=False,
+        max_minutes=X.shape[1],
+        seconds_per_minute=seconds,
+        target_horizons=target_horizons,
+        setup_bin_dim=len(bundle.bin_columns),
+        setup_cont_dim=len(bundle.cont_columns),
+        quantile_levels=quant_levels,
+    )
+    if mode == "sell":
+        # Infer feature-group dims from checkpoint if present
+        fg_dims = None
+        if isinstance(state, dict):
+            dims = []
+            i = 0
+            while f"group_projs.{i}.weight" in state:
+                dims.append(int(state[f"group_projs.{i}.weight"].shape[1]))
+                i += 1
+            if dims:
+                fg_dims = dims
+        setup_dim = len(bundle.bin_columns) + len(bundle.cont_columns)
+        kwargs["setup_dim"] = setup_dim
+        kwargs["dynamic_dim"] = expected_input_dim - setup_dim
+        if fg_dims:
+            kwargs["feature_group_dims"] = fg_dims
+        # keep seconds_per_minute from bundle (likely 1) to match checkpoint
     if quiet:
         buf = StringIO()
         with redirect_stdout(buf):
-            model = factory(
-                input_dim=X.shape[-1],
-                hidden_dim=arch_config["hidden_dim"],
-                num_layers=arch_config["num_layers"],
-                num_heads=arch_config["num_heads"],
-                num_groups=arch_config["num_groups"],
-                hazard_horizon=60,
-                roi_horizon=10,
-                use_checkpointing=False,
-                max_minutes=X.shape[1],
-                seconds_per_minute=X.shape[2],
-                target_horizons=target_horizons,
-                setup_bin_dim=len(bundle.bin_columns),
-                setup_cont_dim=len(bundle.cont_columns),
-                quantile_levels=quant_levels,
-            ).to(device)
+            model = factory(**kwargs).to(device)
         captured = buf.getvalue().strip()
         if captured:
             for line in captured.splitlines():
                 _emit(line)
     else:
-        model = factory(
-            input_dim=X.shape[-1],
-            hidden_dim=arch_config["hidden_dim"],
-            num_layers=arch_config["num_layers"],
-            num_heads=arch_config["num_heads"],
-            num_groups=arch_config["num_groups"],
-            hazard_horizon=60,
-            roi_horizon=10,
-            use_checkpointing=False,
-            max_minutes=X.shape[1],
-            seconds_per_minute=X.shape[2],
-            target_horizons=target_horizons,
-            setup_bin_dim=len(bundle.bin_columns),
-            setup_cont_dim=len(bundle.cont_columns),
-            quantile_levels=quant_levels,
-        ).to(device)
+        model = factory(**kwargs).to(device)
 
     if state is not None:
-        missing = model.load_state_dict(state, strict=False)
-        if missing.missing_keys:
-            _emit(f"⚠️  Missing {len(missing.missing_keys)} keys when loading {ckpt_path.name}; kept initialised values.")
+        try:
+            missing = model.load_state_dict(state, strict=False)
+            if missing.missing_keys:
+                _emit(f"⚠️  Missing {len(missing.missing_keys)} keys when loading {ckpt_path.name}; kept initialised values.")
+        except RuntimeError as exc:
+            # Size mismatch (e.g., legacy checkpoints with new grouped-token arch). Fall back to randomly
+            # initialised weights so inference can proceed; user should retrain with the new architecture.
+            _emit(f"⚠️  Failed to load checkpoint {ckpt_path.name} due to shape mismatch: {exc}. Using fresh weights for {mode} model.")
 
     model.eval()
     setattr(model, "_arch_summary", arch_config.copy())
