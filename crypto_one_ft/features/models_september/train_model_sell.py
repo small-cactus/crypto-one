@@ -1845,23 +1845,30 @@ def main(argv=None):
     setup_bin_dim = len(setup_info.get('bin_columns', []))
     setup_cont_dim = len(setup_info.get('cont_columns', []))
     quant_levels = setup_info.get('drawdown_quantile_levels', [0.05, 0.25, 0.5, 0.75])
+    # Dynamic features = everything except the setup tail
+    dynamic_dim = max(1, n_features - (setup_bin_dim + setup_cont_dim))
+
+    # NEW: make each dynamic scalar its own feature-group token
+    feature_group_dims = [1] * dynamic_dim
 
     model = create_model(
-        input_dim=n_features, 
-        hidden_dim=64, 
-        num_layers=4, 
-        num_heads=4, 
-        num_groups=64, 
+        input_dim=n_features,
+        hidden_dim=64,
+        num_layers=4,
+        num_heads=4,
+        num_groups=64,
         hazard_horizon=WINDOW_FUTURE_CANDLES,
         max_minutes=n_minutes,
-        seconds_per_minute=max(60, n_seconds),  # allow grouped tokens (S>=3)
+        # Use dynamic_dim here so positional second-embeddings line up with S = dynamic_dim
+        seconds_per_minute=dynamic_dim,
         target_horizons=horizon_minutes,
         setup_bin_dim=setup_bin_dim,
         setup_cont_dim=setup_cont_dim,
         quantile_levels=quant_levels,
         precision=precision,
         setup_dim=setup_bin_dim + setup_cont_dim,
-        dynamic_dim=max(1, n_features - (setup_bin_dim + setup_cont_dim)),
+        dynamic_dim=dynamic_dim,
+        feature_group_dims=feature_group_dims,
     )
     print(f"Model params: {sum(p.numel() for p in model.parameters()):,}")
 

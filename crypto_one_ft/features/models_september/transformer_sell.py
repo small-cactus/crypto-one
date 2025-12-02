@@ -329,14 +329,8 @@ class HierarchicalPatternAwareAttention(nn.Module):
             k = self.within_k(minute_data).reshape(B, S, self.num_heads, self.head_dim).transpose(1, 2)
             v = self.within_v(minute_data).reshape(B, S, self.num_heads, self.head_dim).transpose(1, 2)
 
+            # Features within a minute are unordered: allow full attention over S
             scores = (q @ k.transpose(-2, -1)) / self.scale  # [B, heads, S, S]
-
-            # Causal mask along S (you can relax this if groups are unordered)
-            causal_mask = torch.triu(
-                torch.ones(S, S, device=x.device, dtype=torch.bool),
-                diagonal=1,
-            )
-            scores = scores.masked_fill(causal_mask, float("-inf"))
 
             attn = F.softmax(scores, dim=-1)
             attn = torch.nan_to_num(attn, nan=1.0 / S)
