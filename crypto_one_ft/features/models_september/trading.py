@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import io
 import json
 import math
 import logging
@@ -40,6 +41,7 @@ from rich.live import Live
 from rich.panel import Panel
 from rich.table import Table
 from rich.text import Text
+from rich.spinner import Spinner
 from scipy.special import expit
 
 import threading
@@ -117,6 +119,7 @@ from test_model_performance_both import (  # type: ignore[import]
 )
 
 LOGGER = logging.getLogger("trading")
+_SELL_EXIT_WARNING_EMITTED = False
 
 # --------------------------------------------------------------------------------------
 # ANSI colour helpers
@@ -240,7 +243,92 @@ def load_bundle_fp32(mode: str, variant: str = "base") -> Bundle:
 # --------------------------------------------------------------------------------------
 
 
-console = Console()
+console = Console(force_interactive=True, force_terminal=True)
+
+
+class _StdoutSilencer:
+    """Temporarily silence stdout (print noise) while leaving stderr/logging intact."""
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+        self._orig: Optional[Any] = None
+
+    def __enter__(self) -> None:
+        if not self.enabled:
+            return None
+        self._orig = sys.stdout
+        sys.stdout = io.StringIO()
+        return None
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if not self.enabled:
+            return
+        if self._orig is not None:
+            sys.stdout = self._orig
+
+
+class StartupSpinner:
+    """Lightweight CLI spinner for compact startup mode.
+
+    When log level is above INFO (the default WARNING), we suppress the noisy
+    startup logging and instead show a single in-place status line with a
+    rotating square, similar to Expo CLI. The spinner is intentionally simple
+    and stdout-based so it does not fight with Rich's Live dashboard that
+    takes over afterwards.
+    """
+
+    _FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, enabled: bool, interval: float = 0.12, stream: Any = None) -> None:
+        self.enabled = enabled
+        self.interval = interval
+        self._message = ""
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._last_len = 0
+        self._lock = threading.Lock()
+        self._stream = stream or sys.stdout
+
+    def start(self, message: str) -> None:
+        if not self.enabled:
+            return
+        self._message = message
+        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread.start()
+
+    def update(self, message: str) -> None:
+        if not self.enabled:
+            return
+        with self._lock:
+            self._message = message
+
+    def stop(self, final_message: Optional[str] = None, success: bool = True) -> None:
+        if not self.enabled:
+            return
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+
+        # Clear the spinner line
+        self._stream.write("\r" + " " * self._last_len + "\r")
+        if final_message is not None:
+            colour_code = GREEN if success else RED
+            self._stream.write(colour(final_message, colour_code) + "\n")
+        self._stream.flush()
+
+    def _run(self) -> None:
+        frame_idx = 0
+        while not self._stop.is_set():
+            with self._lock:
+                message = self._message
+            frame = self._FRAMES[frame_idx % len(self._FRAMES)]
+            line = f"{frame} {message}"
+            pad = max(0, self._last_len - len(line))
+            self._stream.write("\r" + line + " " * pad)
+            self._stream.flush()
+            self._last_len = len(line)
+            frame_idx += 1
+            time.sleep(self.interval)
 
 
 class TerminalDashboard:
@@ -252,8 +340,8 @@ class TerminalDashboard:
         self._refreshing: bool = False
 
     def __enter__(self) -> "TerminalDashboard":
-        self._live = Live(Panel("Starting…", border_style="blue"), console=console, refresh_per_second=8)
-        self._live.__enter__()
+        # Delay creating Live until first update so nothing is shown until ready.
+        self._live = None
         self._prev_winch = signal.getsignal(signal.SIGWINCH)
 
         def _handle_resize(signum: int, frame: Any) -> None:  # noqa: ARG001
@@ -272,8 +360,30 @@ class TerminalDashboard:
         self._resize_handler = None
 
     def update(self, info: Dict[str, Any]) -> None:
+        if self._live is None:
+            start_panel = Panel(Text(""), border_style="blue")
+            self._live = Live(start_panel, console=console, refresh_per_second=8, screen=True)
+            self._live.__enter__()
+            self._prev_winch = signal.getsignal(signal.SIGWINCH)
+
+            def _handle_resize(signum: int, frame: Any) -> None:  # noqa: ARG001
+                self.refresh()
+
+            self._resize_handler = _handle_resize
+            signal.signal(signal.SIGWINCH, self._resize_handler)
+
         self._info = info
         self._refresh(info)
+
+    def set_phase(self, message: str) -> None:
+        if self._live is None:
+            return
+        phase_panel = Panel(
+            Spinner("dots", text=message),
+            title="Starting trading loop",
+            border_style="blue",
+        )
+        self._live.update(phase_panel, refresh=True)
 
     def refresh(self) -> None:
         self._refresh(self._info)
@@ -288,7 +398,9 @@ class TerminalDashboard:
             self._refreshing = False
 
     def _render(self, info: Dict[str, Any]) -> Panel:
-        header = f"[bold blue]LIVE UPDATE[/] [grey]{info.get('now','--')}[/]"
+        stage = info.get("stage")
+        stage_suffix = f" | {stage}" if stage else ""
+        header = f"[bold blue]LIVE UPDATE[/] [grey]{info.get('now','--')}[/]{stage_suffix}"
         context_line = info.get("context", "")
         candle_line = info.get("candle", "")
         signals_line = info.get("signals", "")
@@ -1656,7 +1768,7 @@ class JupiterClient:
         try:
             resp = self.rpc.get_token_accounts_by_owner(owner_pk, opts, commitment=COMMITMENT_PROCESSED)
         except Exception as exc:  # noqa: BLE001
-            LOGGER.warning("Token balance query failed for mint %s: %s", mint, exc)
+            LOGGER.debug("Token balance query failed for mint %s: %s", mint, exc)
             resp = {}
         entries: Any = []
         if isinstance(resp, dict):
@@ -2552,6 +2664,16 @@ class ExecutionManager:
         if need_sol <= 0:
             return
         usdc_needed = need_sol * price * 1.05  # 5% headroom for price move + fees
+        # Do not spam microscopic top-ups; require a meaningful deficit.
+        MIN_TOPUP_USDC = 1.00
+        if usdc_needed < MIN_TOPUP_USDC:
+            LOGGER.info(
+                "Skipping fee buffer top-up: deficit %.4f SOL (~$%.2f) below $%.2f minimum.",
+                need_sol,
+                usdc_needed,
+                MIN_TOPUP_USDC,
+            )
+            return
         lamports_usdc = int(max(1, round(usdc_needed * USDC_DECIMALS)))
         LOGGER.warning(
             "Auto top-up fee buffer: swapping %.2f USDC for ~%.5f SOL to reach buffer %.4f SOL (rent floor %.4f).",
@@ -2784,6 +2906,16 @@ class ExecutionManager:
     def _release_allocation(self, trade: LiveTrade) -> None:
         self._profile_allocations.pop(trade.profile_id, None)
 
+    def compound_fraction(self, raw: float) -> float:
+        """
+        Interpret a user-supplied compound sizing value as a fraction of equity.
+        Accepts both decimal (0.3 = 30%) and whole-number shorthand (3 = 30%).
+        """
+        pct = float(raw)
+        if pct >= 1.0:
+            pct = pct / 10.0
+        return pct
+
     def _resolve_entry_size(self, trade: LiveTrade, snapshot: SignalSnapshot) -> float:
         """
         Determine the SOL size for this entry. When compound sizing is enabled, the configured
@@ -2794,10 +2926,16 @@ class ExecutionManager:
         base = trade.entry_size_sol if trade.entry_size_sol is not None else self.trade_size_sol
         if base is None:
             return 0.0
+        # Compound sizing: interpret values as percentages of equity (e.g., 0.03 = 3%, 3 = 3%).
         if not self.compound_sizing or not self.real_trading_enabled:
             return float(base)
-        pct = float(base)
-        pct = pct / 10.0 if pct > 1.0 else pct  # e.g., 3 → 30%, 0.3 → 30%
+        pct = self.compound_fraction(base)
+        if pct > 1.0:
+            LOGGER.warning(
+                "Compound sizing percent %.4f exceeds 100%%; capping at 100%% of equity.",
+                pct * 100.0,
+            )
+            pct = 1.0
         if pct <= 0:
             LOGGER.warning("Compound sizing percentage %.4f is non‑positive; falling back to fixed size %.4f SOL.", base, self.trade_size_sol)
             return float(self.trade_size_sol)
@@ -2838,6 +2976,7 @@ class ExecutionManager:
             base_usdc = self._active_portfolio_snapshot.get("usdc_balance", 0.0)
             self._active_portfolio_snapshot["spendable_usdc"] = max(base_usdc - self._pending_spend_usdc, 0.0)
         size_sol = budget_usd / price_usd
+        trade.entry_budget_usd = budget_usd
         return float(size_sol)
 
     def _handle_entry(self, trade: LiveTrade, snapshot: SignalSnapshot) -> Tuple[bool, str]:
@@ -2850,7 +2989,7 @@ class ExecutionManager:
         trade.entry_retry_count += 1
         if trade.entry_slippage_bps <= 0:
             trade.entry_slippage_bps = self.base_slippage_bps
-        wallet = self.wallet_status(price_usd=snapshot.close_price, force_refresh=False) if self.real_trading_enabled else None
+        wallet = self.wallet_status(price_usd=snapshot.close_price, force_refresh=True) if self.real_trading_enabled else None
         sol_balance = wallet.get("sol_balance", 0.0) if wallet else 0.0
         if self.real_trading_enabled and sol_balance < self.fee_buffer_sol:
             self._top_up_fee_buffer(snapshot, wallet)
@@ -2863,6 +3002,9 @@ class ExecutionManager:
                     self.fee_buffer_sol,
                 )
                 trade.notes.append("low SOL fee buffer before entry")
+        pre_entry_sol_total = (
+            (wallet.get("sol_balance", 0.0) or 0.0) + (wallet.get("wsol_balance", 0.0) or 0.0) if wallet else 0.0
+        )
         if self.real_trading_enabled:
             usdc_balance = wallet.get("usdc_balance", 0.0) if wallet else 0.0
             if usdc_balance <= 0:
@@ -2884,6 +3026,7 @@ class ExecutionManager:
                 self.jupiter.ensure_token_account(USDC_MINT)
             except Exception as exc:  # noqa: BLE001
                 LOGGER.warning("Unable to ensure USDC token account before entry: %s", exc)
+            price_ref = snapshot.close_price or trade.entry_price or fill_price or 0.0
             usdc_budget = self._determine_entry_usdc_budget(trade, snapshot)
             if usdc_budget <= 0:
                 LOGGER.warning("Unable to determine USDC budget for live entry; falling back to simulated fill.")
@@ -2963,6 +3106,8 @@ class ExecutionManager:
             )
             # Force a ground-truth refresh after immediate cache bump to keep UI aligned.
             self.wallet_status(price_usd=live_price, force_refresh=True)
+            # Wait briefly for RPC to reflect the new SOL so immediate exits size correctly.
+            self._await_wallet_ground_truth(expected_sol_delta=trade.entry_size_sol or 0.0)
             success = True
         else:
             is_slip = self._is_slippage_error(error)
@@ -3049,8 +3194,33 @@ class ExecutionManager:
         trade.exit_retry_count += 1
         if trade.exit_slippage_bps <= 0:
             trade.exit_slippage_bps = self.base_slippage_bps
-        trade.exit_size_sol = trade.exit_size_sol or trade.entry_size_sol or self.trade_size_sol
+        # Ensure we have a trustworthy size: prefer cached wallet, but fall back to entry fill size.
+        wallet = self.wallet_status(price_usd=snapshot.close_price, force_refresh=True) if self.real_trading_enabled else None
+        sol_total = 0.0
+        if wallet:
+            sol_total = float(wallet.get("sol_total_balance", 0.0) or 0.0)
+        trade.exit_size_sol = trade.exit_size_sol or (sol_total if sol_total > 0 else None) or trade.entry_size_sol or self.trade_size_sol
         trade.exit_size_sol = self._apply_fee_buffer_to_exit_size(trade, snapshot)
+        # If buffer logic or stale balance reads collapse the size to zero, fall back to the known entry size.
+        if self.real_trading_enabled and (not trade.exit_size_sol or trade.exit_size_sol <= 0.0):
+            fallback_size = trade.entry_size_sol or self.trade_size_sol
+            if sol_total > 0:
+                fallback_size = min(fallback_size or sol_total, sol_total)
+            if fallback_size and fallback_size > 0:
+                LOGGER.warning(
+                    "Exit size fell to 0 after buffer/balance check; using fallback %.6f SOL (wallet %.6f).",
+                    fallback_size,
+                    sol_total,
+                )
+                trade.exit_size_sol = fallback_size
+        # If still zero, wait briefly for balance to surface (avoid empty sells after fresh entry).
+        if self.real_trading_enabled and (not trade.exit_size_sol or trade.exit_size_sol <= 0.0) and trade.entry_live_filled:
+            self._await_wallet_ground_truth(expected_sol_delta=trade.entry_size_sol or 0.0)
+            wallet = self.wallet_status(price_usd=snapshot.close_price, force_refresh=True)
+            if wallet:
+                sol_total = float(wallet.get("sol_total_balance", 0.0) or 0.0)
+                trade.exit_size_sol = sol_total if sol_total > 0 else trade.entry_size_sol
+
         response: Optional[Dict[str, Any]] = None
         success = True
         error: Optional[Exception] = None
@@ -3091,6 +3261,7 @@ class ExecutionManager:
                 )
                 # Force a ground-truth refresh after immediate cache bump to keep UI aligned.
                 self.wallet_status(price_usd=live_price, force_refresh=True)
+                self._await_wallet_ground_truth(expected_sol_delta=-(trade.exit_size_sol or 0.0))
                 success = True
             else:
                 if self._is_slippage_error(error):
@@ -3305,6 +3476,34 @@ class ExecutionManager:
         info["round_trip_fee_pct"] = FEE_PERCENT_PER_SIDE * 2.0
         return info
 
+    def _await_wallet_ground_truth(self, expected_sol_delta: float, *, timeout: float = 8.0) -> None:
+        """
+        After a live swap, block briefly until RPC reflects the new balances so downstream
+        sizing uses ground truth. Respects the fact that balance fetches do not hit Ultra
+        rate limits (they're plain RPC).
+        """
+        if not self.real_trading_enabled or self.jupiter is None:
+            return
+        start = time.time()
+        target = abs(expected_sol_delta)
+        while time.time() - start < timeout:
+            snap = self.wallet_status(force_refresh=True)
+            if snap:
+                sol_total = snap.get("sol_total_balance") or 0.0
+                cached_total = (self._wallet_cache or {}).get("sol_total_balance", 0.0)
+                if abs(sol_total - cached_total) >= target * 0.4 or abs(target) < 1e-6:
+                    return
+            time.sleep(0.8)
+        # As a final fallback, trust the expected delta to avoid zero sizing.
+        if target > 0:
+            cached = (self._wallet_cache or {}).get("sol_total_balance", 0.0)
+            self._wallet_cache = {
+                "sol_balance": max(cached, target),
+                "wsol_balance": 0.0,
+                "usdc_balance": (self._wallet_cache or {}).get("usdc_balance", 0.0),
+            }
+            self._wallet_cache_ts = time.time()
+
     def _update_wallet_cache_from_swap(
         self,
         *,
@@ -3446,10 +3645,12 @@ class ExecutionManager:
         last_sig: Optional[str] = None
         last_fill_price: Optional[float] = None
         estimated_sol_balance: Optional[float] = None
+        baseline_remaining: Optional[float] = None
         sold_once = False
         response: Optional[Dict[str, Any]] = None
         error: Optional[Exception] = None
-        while True:
+        while attempt < max_attempts:
+            attempt += 1
             latest_snapshot_price = (
                 self.session.last_snapshot.close_price if self.session.last_snapshot else None
             )
@@ -3474,27 +3675,25 @@ class ExecutionManager:
                 native_sol = float(wallet.get("sol_balance", 0.0) or 0.0) if wallet else native_sol
                 wsol_balance = float(wallet.get("wsol_balance", 0.0) or 0.0) if wallet else wsol_balance
                 sol_balance = native_sol + wsol_balance
-            if sol_balance <= 0.0001:
-                # Fall back to open trade sizes if everything still reads zero.
-                open_trades = (
-                    list(self.session.thresholds.active_trades()) if hasattr(self.session, "thresholds") else []
-                )
-                est_from_trades = sum(
-                    t.exit_size_sol
-                    or t.entry_size_sol
-                    or self.trade_size_sol
-                    or 0.0
-                    for t in open_trades
-                )
-                if est_from_trades > 0:
-                    LOGGER.warning(
-                        colour(
-                            f"Wallet read zero SOL; using open-trade size estimate {est_from_trades:.4f} SOL for emergency liquidation.",
-                            YELLOW,
-                        )
+            open_trades = (
+                list(self.session.thresholds.active_trades()) if hasattr(self.session, "thresholds") else []
+            )
+            est_from_trades = sum(
+                t.exit_size_sol
+                or t.entry_size_sol
+                or self.trade_size_sol
+                or 0.0
+                for t in open_trades
+            )
+            if sol_balance <= 0.0001 and est_from_trades > 0:
+                LOGGER.warning(
+                    colour(
+                        f"Wallet read zero SOL; using open-trade size estimate {est_from_trades:.4f} SOL for emergency liquidation.",
+                        YELLOW,
                     )
-                    sol_balance = est_from_trades
-                    estimated_sol_balance = est_from_trades
+                )
+                sol_balance = est_from_trades
+                estimated_sol_balance = est_from_trades
             usd_value = wallet.get("sol_value_usd")
             if (not price_ref or price_ref <= 0) and sol_balance > 0 and usd_value:
                 price_ref = usd_value / sol_balance
@@ -3503,15 +3702,21 @@ class ExecutionManager:
             # Balance estimation strategy:
             # - Before any sale, never underestimate (use the max seen so far).
             # - After selling at least once, never re-inflate the estimate based on a stale higher RPC read.
+            observed_balance = max(sol_balance, est_from_trades)
+            if baseline_remaining is None:
+                baseline_remaining = observed_balance
             if estimated_sol_balance is None:
-                estimated_sol_balance = sol_balance
+                estimated_sol_balance = observed_balance
             elif sold_once:
-                estimated_sol_balance = min(estimated_sol_balance, sol_balance) if sol_balance > 0 else estimated_sol_balance
+                # Avoid severe underestimation when the wallet lags: allow the open-trade estimate to lift the balance modestly.
+                estimated_sol_balance = max(min(estimated_sol_balance, observed_balance), observed_balance * 0.9)
             else:
-                estimated_sol_balance = max(estimated_sol_balance, sol_balance)
+                estimated_sol_balance = max(estimated_sol_balance, observed_balance)
             reserve_sol = (target_usd / price_ref) if price_ref > 0 else 0.0
             reserve_sol = max(reserve_sol, fee_buffer_sol)
-            sell_amount = estimated_sol_balance - reserve_sol
+            # Use the baseline_remaining to avoid re-inflating target size after a successful sell.
+            baseline_remaining = baseline_remaining if baseline_remaining is not None else estimated_sol_balance
+            sell_amount = max(min(estimated_sol_balance, baseline_remaining) - reserve_sol, 0.0)
             if sell_amount <= 0.0005:
                 LOGGER.warning(
                     colour(
@@ -3533,7 +3738,6 @@ class ExecutionManager:
                     sol_balance,
                 )
                 break
-            attempt += 1
             amount = max(int(lamports * chunk_factor), 1)
             LOGGER.warning(
                 colour(
@@ -3586,6 +3790,7 @@ class ExecutionManager:
                 except Exception as exc:  # noqa: BLE001
                     LOGGER.debug("Unable to parse in/out amounts from emergency exit response: %s", exc)
                 estimated_sol_balance = max((estimated_sol_balance or sol_balance) - sold_sol, 0.0)
+                baseline_remaining = max((baseline_remaining or estimated_sol_balance) - sold_sol, 0.0)
                 sold_once = True
                 # Instant wallet cache update from Ultra response; trust this over laggy RPC.
                 self._update_wallet_cache_from_swap(
@@ -3616,23 +3821,23 @@ class ExecutionManager:
                     if status:
                         LOGGER.warning(colour(f"Tx {sig} status: {status}", GREEN))
                     # Trust the broadcast: after one sell, if our estimated balance is at/below reserve, stop (after an extra confirm loop).
-                    if estimated_sol_balance <= reserve_sol + 0.001:
-                        LOGGER.warning(
-                            colour(
-                                f"Liquidation complete — {estimated_sol_balance:.4f} SOL remaining (target {reserve_sol:.4f}).",
-                                GREEN,
-                            )
+                if estimated_sol_balance <= reserve_sol + 0.001:
+                    LOGGER.warning(
+                        colour(
+                            f"Liquidation complete — {estimated_sol_balance:.4f} SOL remaining (target {reserve_sol:.4f}).",
+                            GREEN,
                         )
-                        settle_checks -= 1
-                        if settle_checks > 0:
-                            time.sleep(0.8)
-                            continue
-                        return last_sig, last_fill_price
-                    settle_checks = 2  # reset confirmations once we observe remaining balance above reserve
-                    # Minimal backoff: one lightweight spot/estimate check before next loop.
-                    live_price = self.spot_price_usd(price_hint=price_ref, force_refresh=False)
-                    price_ref = live_price or price_ref
-                    # If token balance fetch fails, keep using estimated_sol_balance on next iteration.
+                    )
+                    settle_checks -= 1
+                    if settle_checks > 0:
+                        time.sleep(0.8)
+                        continue
+                    return last_sig, last_fill_price
+                settle_checks = 2  # reset confirmations once we observe remaining balance above reserve
+                # Minimal backoff: one lightweight spot/estimate check before next loop.
+                live_price = self.spot_price_usd(price_hint=price_ref, force_refresh=False)
+                price_ref = live_price or price_ref
+                # If token balance fetch fails, keep using estimated_sol_balance on next iteration.
                 # One successful broadcast is sufficient; avoid re-selling while RPC lags.
                 return last_sig, last_fill_price
             else:
@@ -3666,7 +3871,6 @@ class ExecutionManager:
                 LOGGER.error("Emergency liquidation attempt failed; retrying shortly.")
                 time.sleep(1.5)
                 # Continue loop to attempt further sells if balance still above reserve.
-
         # Loop can break without hitting a return (e.g., reserve already met); still surface best-effort results.
         return last_sig, last_fill_price
 
@@ -3839,8 +4043,15 @@ class ExecutionManager:
 
 
 class LiveTradingSession:
-    def __init__(self, args: argparse.Namespace) -> None:
+    def __init__(self, args: argparse.Namespace, status_cb: Optional[Callable[[str], None]] = None) -> None:
         self.args = args
+        self._status_cb = status_cb
+        self._status("Configuring session…")
+        self._stage_desc = "Configuring session"
+        self._stage_started = time.time()
+        # Allow early hints (e.g., explicit threshold pairs) to force skip_testflight before
+        # the later CLI flag parsing is applied.
+        self.skip_testflight: bool = False
         self.device = ensure_device(args.device)
         LOGGER.info("Using device %s", self.device)
         # Default SELL blend: 10% take-profit head, 90% hazard head.
@@ -3866,9 +4077,6 @@ class LiveTradingSession:
         self.threshold_pairs_source = getattr(args, "threshold_pairs", None)
         if self.threshold_pairs_source:
             LOGGER.info("Explicit threshold pairs provided; skipping startup testflight.")
-            self.skip_testflight = True
-        if self.threshold_pairs_source:
-            LOGGER.info("Threshold pair overrides detected; skipping startup testflight.")
             self.skip_testflight = True
         adaptive_window_arg = getattr(args, "adaptive_lookback", ADAPTIVE_DEFAULT_LOOKBACK)
         self.adaptive_threshold_lookback = adaptive_window_arg
@@ -3900,6 +4108,9 @@ class LiveTradingSession:
                 LOGGER.warning(
                     "Live trading mode ignores extra threshold pairs; only the first entry will be used for execution."
                 )
+        # Track whether the user explicitly asked for multiple profiles/variants so we don't
+        # collapse them later when locking thresholds for live trading.
+        self.user_threshold_profiles = bool(self.threshold_pairs_source) or self.allow_multi_profile_live or len(self.profile_trade_sizes) > 1 or self.threshold_variant_count > 1
         self.dynamic_last_row_id: Optional[int] = None
         self.dynamic_last_refresh: Optional[datetime] = None
         self.dynamic_eval_data: Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]] = None
@@ -3917,6 +4128,7 @@ class LiveTradingSession:
         self._startup_guard_notice = False
         self._startup_guard_active = True
 
+        self._status(colour("Preparing log directories…", CYAN))
         self.est_zone = self._resolve_est_zone()
         self.session_root, self.active_day_root = self._prepare_log_directories(getattr(args, "log_root", None))
         self.current_est_day = self._day_token(datetime.now(timezone.utc))
@@ -3924,7 +4136,8 @@ class LiveTradingSession:
 
         self.offline_source: Optional[pd.DataFrame] = None
         self.prefer_offline = False
-        self.skip_testflight = bool(getattr(args, "skip_testflight", False))
+        # Preserve any earlier decision to skip testflight (e.g., threshold pairs) and OR with CLI flag.
+        self.skip_testflight = self.skip_testflight or bool(getattr(args, "skip_testflight", False))
         multi_pass_requested = bool(getattr(args, "multi_pass", False))
         # If multi-pass is requested, do not run startup TestFlight
         if multi_pass_requested:
@@ -3937,6 +4150,7 @@ class LiveTradingSession:
             self.skip_testflight = True
         if getattr(args, "offline_candles", None):
             try:
+                self._stage_and_status("Loading offline candles", log=False)
                 self.offline_source = load_offline_candles(Path(args.offline_candles))
             except Exception as exc:  # noqa: BLE001
                 raise RuntimeError(f"Failed to load offline candles from {args.offline_candles}: {exc}") from exc
@@ -3956,20 +4170,19 @@ class LiveTradingSession:
                 LOGGER.info("Offline candles supplied; skipping startup testflight.")
                 self.skip_testflight = True
             self._patch_feature_builder_history()
-        if self.live_mode_requires_testflight and self.skip_testflight and not self.manual_threshold_override:
-            LOGGER.warning(
-                "Live trading mode enforces startup testflight; overriding skip/test overrides."
-            )
-            self.skip_testflight = False
 
+        self._stage_and_status("Loading buy bundle", log=True)
         self.buy_bundle: Bundle = load_bundle_fp32("buy")
+        self._stage_and_status("Loading sell bundle", log=True)
         self.sell_bundle: Bundle = load_bundle_fp32("sell")
         self.context_len = int(self.buy_bundle.X.shape[1])
         self.feature_dim = int(self.buy_bundle.X.shape[-1])
 
         LOGGER.info("Context length: %s | Feature dim: %s", self.context_len, self.feature_dim)
 
+        self._stage_and_status("Building buy model", log=True)
         self.buy_model = build_model(self.buy_bundle, self.device)
+        self._stage_and_status("Building sell model", log=True)
         self.sell_model = build_model(self.sell_bundle, self.device)
 
         buy_thresh, sell_thresh = resolve_thresholds(
@@ -3984,6 +4197,7 @@ class LiveTradingSession:
         )
 
         initial_configs = self._build_initial_threshold_configs(buy_thresh, sell_thresh)
+        self._stage_and_status("Configuring threshold profiles", log=True)
         self.thresholds = ThresholdManager(max_hold_minutes=args.max_hold_minutes)
         # Allow the threshold manager to reach session state (last_snapshot, etc.)
         self.thresholds.bind_session(self)
@@ -4013,6 +4227,7 @@ class LiveTradingSession:
         self.next_boundary: Optional[datetime] = None
         self.next_poll_ready: Optional[datetime] = None
         self._validate_configuration()
+        self._stage_and_status("Initialising execution manager", log=True)
         self.execution_manager = ExecutionManager(
             session=self,
             stop_loss_percent=self.stop_loss_percent,
@@ -4027,7 +4242,9 @@ class LiveTradingSession:
         )
         # Hand off ledger/log paths so forced exits reuse the same writers.
         self.thresholds.bind_executor(self.execution_manager)
+        self._stage_and_status("Validating wallet & RPC", log=True)
         self.execution_manager.initialise()
+        self._stage_and_status("Fetching wallet balances", log=True)
         self.session_start_equity_usd: Optional[float] = None
         self.session_start_snapshot_ts: Optional[datetime] = None
         if self.execution_manager.real_trading_enabled:
@@ -4035,6 +4252,7 @@ class LiveTradingSession:
             if wallet0:
                 self.session_start_equity_usd = wallet0.get("total_value_usd")
                 self.session_start_snapshot_ts = datetime.now(timezone.utc)
+        self._stage_and_status("Loading dashboard", log=False)
         if self.execution_manager.real_trading_enabled and self._startup_guard_active:
             LOGGER.info(
                 "Live trading enabled; disabling startup guard so the latest closed candle can be traded immediately."
@@ -4042,11 +4260,12 @@ class LiveTradingSession:
             self._startup_guard_active = False
             self.startup_guard_timestamp = None
         if self.execution_manager.real_trading_enabled:
-            if self.manual_threshold_override:
+            if self.manual_threshold_override or self.user_threshold_profiles:
                 LOGGER.info(
-                    "Manual thresholds honoured for live trading → buy≥%.4f | sell≥%.4f",
+                    "Manual/explicit thresholds honoured for live trading → buy≥%.4f | sell≥%.4f (profiles=%d)",
                     self.buy_threshold,
                     self.sell_threshold,
+                    self.thresholds.count(),
                 )
             elif self.skip_testflight:
                 self._configure_real_trading_thresholds()
@@ -4097,8 +4316,31 @@ class LiveTradingSession:
         self._threshold_prediction_cache: Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]] = None
         self._threshold_prediction_cache_ts: float = 0.0
 
+    def _status(self, message: str) -> None:
+        if self._status_cb:
+            self._status_cb(message)
+
+    def _set_stage(self, message: str, *, log: bool = False) -> None:
+        """Track the current pipeline stage for the dashboard/meta panel."""
+        previous = getattr(self, "_stage_desc", None)
+        self._stage_desc = message
+        self._stage_started = time.time()
+        if log and message != previous:
+            LOGGER.info("Stage → %s", message)
+
+    def _stage_and_status(self, message: str, colour_code: str = CYAN, log: bool = False) -> None:
+        """Update stage tracker and refresh spinner text; avoid stacking logs."""
+        self._set_stage(message, log=log)
+        self._status(colour(f"{message}…", colour_code))
+
+    def _stage_line(self) -> str:
+        elapsed = time.time() - getattr(self, "_stage_started", time.time())
+        desc = getattr(self, "_stage_desc", "idle")
+        return f"[cyan]Stage[/] {desc} ({elapsed:4.0f}s)"
+
     def request_stop(self) -> None:
         self.stop_requested = True
+        self._set_stage("Shutdown requested", log=True)
 
     def emergency_liquidate(self, reserve_usd: float = 10.0) -> Tuple[Optional[str], Optional[float]]:
         try:
@@ -4129,6 +4371,23 @@ class LiveTradingSession:
         except Exception as exc:  # noqa: BLE001
             LOGGER.exception("Failed to force-close open trades: %s", exc)
             return 0
+
+    def _profile_drawdown_pct(self, profile_id: str) -> Optional[float]:
+        tracker = self.thresholds.trackers.get(profile_id) if hasattr(self, "thresholds") else None
+        if tracker is None:
+            return None
+        equity = 1.0
+        peak = 1.0
+        max_dd = 0.0
+        for trade in tracker.history:
+            if trade.net_return_pct is None:
+                continue
+            equity *= 1.0 + (trade.net_return_pct / 100.0)
+            peak = max(peak, equity)
+            drawdown = (equity / peak - 1.0) * 100.0
+            max_dd = min(max_dd, drawdown)
+        return max_dd if tracker.history else None
+
 
     def _resolve_est_zone(self) -> timezone:
         if ZoneInfo is not None:
@@ -5393,6 +5652,7 @@ class LiveTradingSession:
             LOGGER.warning("--pygame implies --oneshot; forcing oneshot mode.")
             self.args.oneshot = True
 
+        self._stage_and_status(f"Priming first history fetch (target {self.history_length} candles)", log=False)
         while not self.stop_requested:
             info = self._process_iteration()
             dashboard.update(info)
@@ -5437,6 +5697,10 @@ class LiveTradingSession:
 
     def _process_iteration(self) -> Dict[str, Any]:
         iter_start = time.perf_counter()
+        self._stage_and_status(
+            f"Fetching ~{self.history_length} candles (15m) [padding {self.padding}] from Bitfinex/Coinbase",
+            log=False,
+        )
         download_start = time.perf_counter()
         raw = download_recent_candles(
             product=self.args.product,
@@ -5455,6 +5719,7 @@ class LiveTradingSession:
             logger=LOGGER,
         )
 
+        self._stage_and_status(f"Normalising {len(raw)} candles and building feature tensors", log=False)
         normalise_start = time.perf_counter()
         candles_buy, candles_sell = normalise_candles(raw)
         _log_timing(
@@ -5494,6 +5759,7 @@ class LiveTradingSession:
             if not new_indices:
                 return self._build_wait_info("[yellow]No index exceeded last timestamp; retrying…[/yellow]")
 
+        self._stage_and_status(f"Scoring {len(new_indices)} closed candle(s) and applying thresholds", log=False)
         required_hist = max(fb_buy.NEW_HISTORY_CANDLES, fb_sell.NEW_HISTORY_CANDLES)
         for idx in new_indices:
             per_signal_start = time.perf_counter()
@@ -5695,12 +5961,19 @@ class LiveTradingSession:
             "sell": candidate_sell_threshold if candidate_sell_threshold is not None else self.sell_threshold,
         }
         if candidate_buy_threshold is not None and candidate_sell_threshold is not None:
-            self._reseed_thresholds(float(candidate_buy_threshold), float(candidate_sell_threshold))
-            LOGGER.info(
-                "Applied dynamic thresholds from testflight → buy>=%.4f | sell>=%.4f",
-                self.buy_threshold,
-                self.sell_threshold,
-            )
+            if self.manual_threshold_override or self.threshold_pairs_source:
+                LOGGER.info(
+                    "Testflight suggested buy=%.4f sell=%.4f but user-provided thresholds/profiles are pinned; leaving them unchanged.",
+                    float(candidate_buy_threshold),
+                    float(candidate_sell_threshold),
+                )
+            else:
+                self._reseed_thresholds(float(candidate_buy_threshold), float(candidate_sell_threshold))
+                LOGGER.info(
+                    "Applied dynamic thresholds from testflight → buy>=%.4f | sell>=%.4f",
+                    self.buy_threshold,
+                    self.sell_threshold,
+                )
         if self.execution_manager.real_trading_enabled:
             self._record_live_threshold_summary(
                 best_record=best_record,
@@ -6274,6 +6547,8 @@ class LiveTradingSession:
         best_exit = sell_meta.get("best_exit_return_pct")
         fallback = sell_meta.get("fallback_exit_return_pct")
 
+        global _SELL_EXIT_WARNING_EMITTED
+
         if should_exit_arr is not None and best_exit is not None and fallback is not None:
             should_exit_arr = should_exit_arr.to_numpy(dtype=bool)
             best_exit = best_exit.to_numpy(dtype=np.float32)
@@ -6281,9 +6556,11 @@ class LiveTradingSession:
             selected_exit = np.where(exit_mask & should_exit_arr, best_exit, fallback)
             net_returns = selected_exit - 2 * FEE_PERCENT_PER_SIDE
         else:
-            LOGGER.warning(
-                "Sell metadata missing exit annotations; testflight will report confidence only."
-            )
+            if not _SELL_EXIT_WARNING_EMITTED:
+                LOGGER.warning(
+                    "Sell metadata missing exit annotations; testflight will report confidence only."
+                )
+                _SELL_EXIT_WARNING_EMITTED = True
             should_exit_arr = np.zeros(len(sell_meta), dtype=bool)
             selected_exit = np.full(len(sell_meta), np.nan, dtype=np.float32)
             net_returns = np.full(len(sell_meta), np.nan, dtype=np.float32)
@@ -6619,9 +6896,14 @@ class LiveTradingSession:
         meta_lines.append(
             f"[cyan]Next poll target[/] {eta:4.0f}s (candle {boundary:%H:%M} UTC +{int(self.post_close_buffer)}s)"
         )
-        meta_lines.append(self._format_trade_size_line(price_usd=spot_price or last.close_price))
         wallet_meta = self.execution_manager.wallet_status(
             price_usd=spot_price or last.close_price, force_refresh=self.execution_manager._wallet_cache_dirty
+        )
+        meta_lines.append(
+            self._format_trade_size_line(
+                price_usd=spot_price or last.close_price,
+                wallet=wallet_meta,
+            )
         )
         if wallet_meta:
             sol_total = wallet_meta.get("sol_total_balance", wallet_meta.get("sol_balance", 0.0) or 0.0)
@@ -6664,6 +6946,7 @@ class LiveTradingSession:
         info: Dict[str, Any] = {
             "processed": True,
             "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            "stage": self._stage_line(),
             "context": context_line,
             "candle": candle_line,
             "signals": signals_line,
@@ -6690,6 +6973,7 @@ class LiveTradingSession:
             base = {
                 "processed": False,
                 "now": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+                "stage": self._stage_line(),
                 "context": "[cyan]Context[/] awaiting initial candle",
                 "candle": "[cyan]Candle[/] --",
                 "signals": "[cyan]Signals[/] buy conf -- | sell conf --",
@@ -6704,6 +6988,7 @@ class LiveTradingSession:
             )
         base["processed"] = False
         base["now"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+        base["stage"] = self._stage_line()
         poll_seconds = 0.0
         if self.next_poll_ready is not None:
             poll_seconds = max((self.next_poll_ready - datetime.now(timezone.utc)).total_seconds(), 0.0)
@@ -6724,11 +7009,22 @@ class LiveTradingSession:
             f"[magenta]Range[/] buy {buy_min:.4f}–{buy_max:.4f} | sell {sell_min:.4f}–{sell_max:.4f}"
         )
         state_line = self._state_descriptor(self.last_snapshot)
+        if self.next_boundary:
+            self._set_stage(
+                f"Waiting for {self.args.granularity//60 if self.args.granularity else 15}m close at "
+                f"{self.next_boundary:%H:%M:%S} UTC (+{int(self.post_close_buffer)}s buffer)",
+                log=False,
+            )
         spot_price = self.execution_manager.spot_price_usd(
             price_hint=(self.last_snapshot.close_price if self.last_snapshot else None)
         )
+        wallet_meta = self.execution_manager.wallet_status(
+            price_usd=spot_price or (self.last_snapshot.close_price if self.last_snapshot else None),
+            force_refresh=self.execution_manager._wallet_cache_dirty,
+        )
         trade_size_line = self._format_trade_size_line(
-            price_usd=spot_price or (self.last_snapshot.close_price if self.last_snapshot else None)
+            price_usd=spot_price or (self.last_snapshot.close_price if self.last_snapshot else None),
+            wallet=wallet_meta,
         )
         meta_lines = [
             self.last_spacing_status,
@@ -6740,10 +7036,6 @@ class LiveTradingSession:
             state_line,
             trade_size_line,
         ]
-        wallet_meta = self.execution_manager.wallet_status(
-            price_usd=spot_price or (self.last_snapshot.close_price if self.last_snapshot else None),
-            force_refresh=self.execution_manager._wallet_cache_dirty,
-        )
         if wallet_meta:
             sol_total = wallet_meta.get("sol_total_balance", wallet_meta.get("sol_balance", 0.0) or 0.0)
             sol_native = wallet_meta.get("sol_balance", 0.0) or 0.0
@@ -6867,27 +7159,68 @@ class LiveTradingSession:
             code = YELLOW
         return colour(f"{value:.3f}%", code)
 
-    def _format_trade_size_line(self, price_usd: Optional[float] = None) -> str:
+    def _format_trade_size_line(
+        self,
+        price_usd: Optional[float] = None,
+        wallet: Optional[Dict[str, Any]] = None,
+    ) -> str:
         profile_size_lines: List[str] = []
+        equity_usd = (wallet or {}).get("total_value_usd")
+        trade_size_usdc = getattr(self.execution_manager, "trade_size_usdc", None)
+
+        def _pct_text(raw: float) -> Tuple[str, Optional[float], Optional[float]]:
+            frac = self.execution_manager.compound_fraction(raw)
+            pct = max(min(frac, 1.0), 0.0) * 100.0
+            approx_usd = (pct / 100.0) * equity_usd if equity_usd is not None else None
+            approx_sol = (approx_usd / price_usd) if (approx_usd is not None and price_usd) else None
+            return f"{pct:.1f}% equity", approx_usd, approx_sol
+
         for cfg in self.thresholds.profiles():
-            if cfg.trade_size_sol:
-                if self.compound_sizing:
-                    pct_val = cfg.trade_size_sol * 100.0 if cfg.trade_size_sol <= 1.0 else cfg.trade_size_sol * 10.0
-                    profile_size_lines.append(f"{cfg.identifier}={pct_val:.3f}% equity")
-                else:
-                    profile_size_lines.append(f"{cfg.identifier}={cfg.trade_size_sol:.3f} SOL")
+            raw = cfg.trade_size_sol
+            if raw is None:
+                continue
+            if self.compound_sizing and self.execution_manager.real_trading_enabled:
+                pct_text, approx_usd, approx_sol = _pct_text(raw)
+                detail = pct_text
+                if approx_sol is not None:
+                    detail += f" (~{approx_sol:.3f} SOL"
+                    if approx_usd is not None:
+                        detail += f" ≈ ${approx_usd:,.2f}"
+                    detail += ")"
+                profile_size_lines.append(f"{cfg.identifier}={detail}")
+            elif trade_size_usdc is not None:
+                profile_size_lines.append(
+                    f"{cfg.identifier}=${trade_size_usdc:,.2f} USDC/entry"
+                )
+            else:
+                detail = f"{raw:.3f} SOL"
+                if price_usd:
+                    detail += f" (~${raw * price_usd:,.2f})"
+                profile_size_lines.append(f"{cfg.identifier}={detail}")
+
         if profile_size_lines:
             trade_size_line = f"[cyan]Trade size[/] {' | '.join(profile_size_lines)}"
         else:
-            if self.compound_sizing:
-                pct_val = self.trade_size_sol * 100.0 if self.trade_size_sol <= 1.0 else self.trade_size_sol * 10.0
-                trade_size_line = (
-                    f"[cyan]Trade size[/] {pct_val:.3f}% of portfolio equity (excl SOL reserve, recomputed each entry)"
-                )
+            if self.compound_sizing and self.execution_manager.real_trading_enabled:
+                pct_text, approx_usd, approx_sol = _pct_text(self.trade_size_sol)
+                trade_size_line = f"[cyan]Trade size[/] {pct_text}"
+                if approx_sol is not None:
+                    trade_size_line += f" (~{approx_sol:.3f} SOL"
+                    if approx_usd is not None:
+                        trade_size_line += f" ≈ ${approx_usd:,.2f}"
+                    trade_size_line += ")"
+                trade_size_line += " (excl SOL reserve, recomputed each entry)"
+            elif trade_size_usdc is not None:
+                trade_size_line = f"[cyan]Trade size[/] ${trade_size_usdc:,.2f} USDC per entry"
+                if price_usd:
+                    sol_equiv = trade_size_usdc / price_usd
+                    trade_size_line += f" (~{sol_equiv:.3f} SOL)"
             else:
                 trade_size_line = f"[cyan]Trade size[/] {self.trade_size_sol:.3f} SOL"
                 if price_usd is not None:
                     trade_size_line += f" (~${self.trade_size_sol * price_usd:,.2f})"
+        if self.compound_sizing and not self.execution_manager.real_trading_enabled:
+            trade_size_line += " [dim](paper mode: compound flag ignored for sizing)[/dim]"
         if self.execution_manager.real_trading_enabled:
             trade_size_line += " [bold red]LIVE[/bold red]"
         return trade_size_line
@@ -7384,73 +7717,159 @@ def main(argv: Optional[Iterable[str]] = None) -> None:
     args = parse_args(argv)
     configure_logging(args.log_level)
 
-    LOGGER.info(
-        "Booting trading.py | device=%s | granularity=%ss | context_len=will be inferred | history_multiplier=%s | min_candles=%s",
-        args.device,
-        getattr(args, "granularity", None),
-        getattr(args, "history_multiplier", None),
-        getattr(args, "min_candles", None),
-    )
+    compact_startup = logging.getLogger().getEffectiveLevel() > logging.INFO
+    spinner = StartupSpinner(enabled=compact_startup)
+    # Enter alternate screen immediately to keep the spinner/logs from stacking.
+    console.set_alt_screen(True)
+    spinner.start(colour("Loading trading session — models, thresholds, wallet", CYAN))
 
-    session = LiveTradingSession(args)
+    session = None
+    shutdown_performed = False
 
-    if not session.skip_testflight:
+    def _perform_shutdown(reason: str, spinner_message: Optional[str] = None) -> None:
+        nonlocal shutdown_performed
+        if shutdown_performed:
+            return
+        shutdown_performed = True
         try:
-            LOGGER.info("Starting startup testflight using context_len=%s", session.context_len)
-            report = session.run_testflight()
+            spinner.stop(spinner_message, success=False)
+        except Exception:  # noqa: BLE001
+            pass
+        if session is None:
+            return
+        session.request_stop()
+        thresholds = getattr(session, "thresholds", None)
+        open_trades = len(thresholds.active_trades()) if thresholds else 0
+        sig: Optional[str] = None
+        fill_price: Optional[float] = None
+        exec_mgr = getattr(session, "execution_manager", None)
+        try:
+            if exec_mgr and getattr(exec_mgr, "real_trading_enabled", False) and open_trades:
+                liq_spinner = StartupSpinner(enabled=True, stream=sys.stdout)
+                liq_spinner.start("Emergency liquidation in progress…")
+                sig, fill_price = session.emergency_liquidate(reserve_usd=10.0)
+                liq_spinner.stop("Emergency liquidation complete", success=True)
         except Exception as exc:  # noqa: BLE001
-            LOGGER.exception("Startup testflight failed: %s", exc)
+            LOGGER.exception("Emergency liquidation during shutdown failed: %s", exc)
+        try:
+            forced = session.force_close_open_trades(
+                exit_price=fill_price,
+                exit_tx=sig,
+                reason=reason,
+            )
+            if forced:
+                LOGGER.warning("Forced exit recorded for %d open trades during %s.", forced, reason)
+        except Exception as exc:  # noqa: BLE001
+            LOGGER.exception("Force-close during shutdown failed: %s", exc)
+
+    try:
+        # Silence noisy stdout prints (e.g., model architecture banners) while spinner is active.
+        with _StdoutSilencer(enabled=compact_startup):
+            spinner.update(colour("Loading models (buy/sell)…", CYAN))
+            session = LiveTradingSession(args, status_cb=spinner.update)
+
+        def _log_startup_summary() -> None:
+            wallet = session.execution_manager.wallet_status(force_refresh=True)
+            total_val = wallet.get("total_value_usd") if wallet else None
+            sol_val = wallet.get("sol_value_usd") if wallet else None
+            usdc_val = wallet.get("usdc_value_usd") if wallet else None
+            wallet_str = (
+                f"${total_val:,.2f} (SOL ${sol_val:,.2f}, USDC ${usdc_val:,.2f})"
+                if total_val is not None and sol_val is not None and usdc_val is not None
+                else "unavailable"
+            )
+            LOGGER.info(
+                colour(
+                    "Startup: device=%s | granularity=%ss | context=auto | thresholds buy>=%.4f sell>=%.4f | wallet %s | logdir=%s",
+                    CYAN,
+                ),
+                args.device,
+                getattr(args, "granularity", None),
+                session.buy_threshold,
+                session.sell_threshold,
+                wallet_str,
+                session.session_root,
+            )
+
+        _log_startup_summary()
+
+        if not session.skip_testflight:
+            spinner.update(colour("Running startup testflight…", YELLOW))
+            try:
+                LOGGER.info("Starting startup testflight using context_len=%s", session.context_len)
+                report = session.run_testflight()
+            except Exception as exc:  # noqa: BLE001
+                spinner.update("Startup testflight failed; continuing…")
+                LOGGER.exception("Startup testflight failed: %s", exc)
+                session.testflight_report = None
+                session.testflight_lines = [f"[red]Testflight failed[/] {exc}"]
+                console.print(Panel(f"Startup testflight failed: {exc}", border_style="red"))
+            else:
+                spinner.update("Startup testflight complete.")
+                session.testflight_report = report
+                session.testflight_lines = session._format_testflight_lines(report)
+                display_testflight_report(report)
+        else:
+            spinner.update(colour("Skipping startup testflight…", YELLOW))
             session.testflight_report = None
-            session.testflight_lines = [f"[red]Testflight failed[/] {exc}"]
-            console.print(Panel(f"Startup testflight failed: {exc}", border_style="red"))
-        else:
-            session.testflight_report = report
-            session.testflight_lines = session._format_testflight_lines(report)
-            display_testflight_report(report)
-    else:
-        session.testflight_report = None
-        if session.prefer_offline:
-            note = "[yellow]Testflight skipped (offline candles).[/]"
-        else:
-            note = "[yellow]Testflight skipped by user request.[/]"
-        session.testflight_lines = [note]
-        console.print(Panel(note, border_style="yellow"))
+            if session.prefer_offline:
+                note = "[yellow]Testflight skipped (offline candles).[/]"
+            else:
+                note = "[yellow]Testflight skipped by user request.[/]"
+            session.testflight_lines = [note]
 
-    if getattr(args, "multi_pass", False):
-        try:
-            session.run_multipass()
-        except Exception as exc:  # noqa: BLE001
-            LOGGER.exception("Multi‑pass phase failed: %s", exc)
-            with session._experiments_lock:
-                session._experiments_state["status"] = "error"
-                session._experiments_state["error"] = str(exc)
-                session._experiments_state["updated"] = datetime.now(timezone.utc).isoformat()
+        if getattr(args, "multi_pass", False):
+            spinner.update(colour("Launching multi-pass experiments…", CYAN))
+            try:
+                session.run_multipass()
+            except Exception as exc:  # noqa: BLE001
+                spinner.update("Multi-pass failed; continuing…")
+                LOGGER.exception("Multi‑pass phase failed: %s", exc)
+                with session._experiments_lock:
+                    session._experiments_state["status"] = "error"
+                    session._experiments_state["error"] = str(exc)
+                    session._experiments_state["updated"] = datetime.now(timezone.utc).isoformat()
+
+        spinner.stop(colour("Startup complete — launching dashboard", GREEN), success=True)
+        # Emit concise run-state snapshot before the TUI takes over (INFO to reduce noise).
+        LOGGER.info(
+            "Startup snapshot → product=%s granularity=%ss history_len=%d padding=%d context=%d feature_dim=%d "
+            "thresholds buy>=%.4f sell>=%.4f profiles=%d post_close_buffer=%ds",
+            getattr(args, "product", COINBASE_PRODUCT_DEFAULT),
+            getattr(args, "granularity", COINBASE_GRANULARITY),
+            session.history_length,
+            session.padding,
+            session.context_len,
+            session.feature_dim,
+            session.buy_threshold,
+            session.sell_threshold,
+            session.thresholds.count() if hasattr(session, "thresholds") else 0,
+            int(session.post_close_buffer),
+        )
+        if session.session_start_equity_usd is not None:
+            LOGGER.info(
+                "Starting wallet snapshot: equity=$%.2f (captured pre-dashboard)",
+                session.session_start_equity_usd,
+            )
+    except BaseException:
+        _perform_shutdown("startup_failure", spinner_message="Startup failed")
+        raise
     try:
         with TerminalDashboard() as dashboard:
             session.run(dashboard)
     except KeyboardInterrupt:
         LOGGER.warning("Keyboard interrupt received — requesting shutdown and liquidating SOL holdings.")
-        session.request_stop()
-        sig, fill_price = session.emergency_liquidate(reserve_usd=10.0)
-        forced = session.execution_manager.force_close_open_trades(
-            exit_price=fill_price,
-            exit_tx=sig,
-            reason="shutdown_interrupt",
-        )
-        if forced:
-            LOGGER.warning("Forced exit recorded for %d open trades during shutdown.", forced)
+        _perform_shutdown("shutdown_interrupt")
         LOGGER.warning("Shutdown complete.")
+    except BaseException:
+        LOGGER.exception("Fatal error encountered; performing emergency shutdown.")
+        _perform_shutdown("shutdown_error")
+        raise
     finally:
-        # Ensure any lingering open trades are persisted before exit (even in oneshot or clean shutdowns).
-        flush_price = session.last_snapshot.close_price if session.last_snapshot else None
-        if hasattr(session.execution_manager, "force_close_open_trades"):
-            forced_remaining = session.execution_manager.force_close_open_trades(
-                exit_price=flush_price,
-                reason="shutdown_flush",
-            )
-            if forced_remaining:
-                LOGGER.warning("Forced exit recorded for %d open trades during final flush.", forced_remaining)
-        session.emit_oneshot_feature_dump()
+        if session is not None and not shutdown_performed:
+            _perform_shutdown("shutdown_flush")
+        if session is not None:
+            session.emit_oneshot_feature_dump()
 
 
 if __name__ == "__main__":

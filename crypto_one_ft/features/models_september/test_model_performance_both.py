@@ -109,6 +109,127 @@ SNIPPET_ZERO_FEATURES = [
     "setup_cont_pos_vs_ema20",
 ]
 
+EXPERIMENT_BUY_LOW_CONF_CUTOFF = 0.05
+_EXPERIMENT_BUY_LOW_CONF_ACTIVE: Optional[float] = None
+
+
+def _set_experiment_buy_low_cutoff(value: Optional[float]) -> None:
+    """Store a sanitized low-confidence buy cutoff for experiment mode."""
+    global _EXPERIMENT_BUY_LOW_CONF_ACTIVE
+    if value is None:
+        _EXPERIMENT_BUY_LOW_CONF_ACTIVE = None
+        return
+    try:
+        cutoff = float(value)
+    except Exception:  # noqa: BLE001
+        _EXPERIMENT_BUY_LOW_CONF_ACTIVE = None
+        return
+    if not np.isfinite(cutoff) or cutoff < 0.0:
+        _EXPERIMENT_BUY_LOW_CONF_ACTIVE = None
+        return
+    _EXPERIMENT_BUY_LOW_CONF_ACTIVE = float(min(cutoff, 1.0))
+
+
+def _resolve_buy_low_cutoff(override: Optional[float] = None) -> Optional[float]:
+    if override is None:
+        return _EXPERIMENT_BUY_LOW_CONF_ACTIVE
+    try:
+        cutoff = float(override)
+    except Exception:  # noqa: BLE001
+        return _EXPERIMENT_BUY_LOW_CONF_ACTIVE
+    if not np.isfinite(cutoff) or cutoff < 0.0:
+        return _EXPERIMENT_BUY_LOW_CONF_ACTIVE
+    return float(min(cutoff, 1.0))
+
+
+def _buy_signal_hit(score: float, threshold: float, *, extra_buy_below: Optional[float] = None) -> bool:
+    cutoff = _resolve_buy_low_cutoff(extra_buy_below)
+    if cutoff is not None and np.isfinite(score) and score <= cutoff:
+        return True
+    return bool(score >= threshold)
+
+
+def _buy_signal_mask(
+    scores: np.ndarray | Iterable[float],
+    threshold: float,
+    *,
+    extra_buy_below: Optional[float] = None,
+) -> np.ndarray:
+    arr = np.asarray(scores, dtype=np.float64)
+    preds = arr >= threshold
+    cutoff = _resolve_buy_low_cutoff(extra_buy_below)
+    if cutoff is not None:
+        preds = preds | (arr <= cutoff)
+    preds = preds & np.isfinite(arr)
+    return preds
+
+def _experiment_cutoff_candidates(scores: np.ndarray, buy_threshold: float) -> List[float]:
+    finite = scores[np.isfinite(scores)]
+    if finite.size == 0:
+        return []
+    quantiles = np.quantile(finite, np.linspace(0.0, 0.25, 8))
+    absolute = list(np.linspace(0.10, 0.0, 21)) + [0.005, 0.015, 0.025, 0.035, 0.045, 0.055, 0.065, 0.075, 0.085, 0.095]
+    candidates = sorted(
+        {
+            float(np.clip(val, 0.0, 1.0))
+            for val in list(quantiles) + absolute
+            if np.isfinite(val) and val <= 0.10 and val < buy_threshold
+        }
+    )
+    return candidates
+
+
+def _find_experiment_cutoff(
+    pred_df: pd.DataFrame,
+    buy_threshold: float,
+    sell_threshold: float,
+    *,
+    simulate_fn: Optional[Callable[..., Tuple[pd.DataFrame, Any]]] = None,
+    objective_fn: Optional[Callable[[Dict[str, Any]], float]] = None,
+) -> Tuple[Optional[float], Optional[Dict[str, Any]]]:
+    if simulate_fn is None:
+        simulate_fn = _simulate_trades
+    buy_scores = pd.to_numeric(pred_df.get("buy_confidence"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
+    candidates = _experiment_cutoff_candidates(buy_scores, buy_threshold)
+    if not candidates:
+        return None, None
+
+    best_cutoff: Optional[float] = None
+    best_summary: Optional[Dict[str, Any]] = None
+    best_key: Optional[Tuple[float, float, int]] = None
+
+    if objective_fn is None:
+        def objective_fn(summary: Dict[str, Any]) -> float:
+            return summary.get("total_profit", float("-inf"))
+
+    for cutoff in candidates:
+        trades, _ = simulate_fn(pred_df, buy_threshold, sell_threshold, extra_buy_below=cutoff)
+        if trades.empty:
+            continue
+        summary = summarize_trades(trades)
+        val = objective_fn(summary)
+        total = summary.get("total_profit", float("-inf"))
+        trades_count = summary.get("trades", 0)
+        key = (val, total, trades_count)
+        if best_key is None or key > best_key:
+            best_key = key
+            best_cutoff = cutoff
+            best_summary = summary
+
+    return best_cutoff, best_summary
+
+
+def _objective_value(summary: Optional[Dict[str, Any]], objective: str) -> float:
+    if summary is None:
+        return float("-inf")
+    if objective == "profit_factor":
+        return float(summary.get("profit_factor", float("-inf")))
+    if objective == "mean_roi":
+        return float(summary.get("raw_mean", float("-inf")))
+    if objective == "trades":
+        return float(summary.get("trades", float("-inf")))
+    return float(summary.get("total_profit", float("-inf")))
+
 _GRID_SEARCH_WORKER_STATE: Dict[str, Any] = {}
 
 
@@ -322,6 +443,8 @@ def _compute_threshold_metrics_from_arrays(
     scores: np.ndarray,
     labels: Optional[np.ndarray],
     threshold: float,
+    *,
+    low_positive: Optional[float] = None,
 ) -> Optional[Dict[str, float]]:
     if scores is None:
         return None
@@ -331,6 +454,8 @@ def _compute_threshold_metrics_from_arrays(
         return None
     scores = scores[mask]
     preds = scores >= threshold
+    if low_positive is not None and np.isfinite(low_positive):
+        preds = preds | (scores <= low_positive)
     if labels is None:
         return None
     labels = labels.astype(bool, copy=False)
@@ -392,6 +517,8 @@ def _compute_variable_threshold_metrics(
     scores: np.ndarray,
     labels: Optional[np.ndarray],
     thresholds: np.ndarray,
+    *,
+    low_positive: Optional[float] = None,
 ) -> Optional[Dict[str, float]]:
     if labels is None:
         return None
@@ -404,6 +531,8 @@ def _compute_variable_threshold_metrics(
     thresholds = thresholds[mask]
     labels = labels[mask]
     preds = scores >= thresholds
+    if low_positive is not None and np.isfinite(low_positive):
+        preds = preds | (scores <= low_positive)
     tp = float(np.sum(preds & labels))
     fp = float(np.sum(preds & ~labels))
     fn = float(np.sum(~preds & labels))
@@ -447,7 +576,8 @@ def _compute_buy_threshold_metrics(predictions: Predictions, threshold: float) -
     if labels is None:
         return None
     scores = predictions.confidence.astype(np.float32)
-    return _compute_threshold_metrics_from_arrays(scores, labels, threshold)
+    low_cutoff = _resolve_buy_low_cutoff(None)
+    return _compute_threshold_metrics_from_arrays(scores, labels, threshold, low_positive=low_cutoff)
 
 
 def _compute_sell_threshold_metrics(predictions: Predictions, threshold: float) -> Optional[Dict[str, float]]:
@@ -487,7 +617,13 @@ def compute_adaptive_classification_metrics(
     sell_thresholds = _threshold_array(sell_predictions, sell_thr)
     buy_labels, _ = _extract_buy_labels(buy_predictions)
     sell_labels, _ = _extract_sell_labels(sell_predictions)
-    metrics_buy = _compute_variable_threshold_metrics(buy_predictions.confidence, buy_labels, buy_thresholds)
+    low_cutoff = _resolve_buy_low_cutoff(None)
+    metrics_buy = _compute_variable_threshold_metrics(
+        buy_predictions.confidence,
+        buy_labels,
+        buy_thresholds,
+        low_positive=low_cutoff,
+    )
     metrics_sell = _compute_variable_threshold_metrics(sell_predictions.confidence, sell_labels, sell_thresholds)
     if metrics_buy is None and metrics_sell is None:
         return None
@@ -1862,7 +1998,12 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
     else:
         buy_threshold, sell_threshold, threshold_source = _resolve_thresholds(args, buy_aligned, sell_aligned)
 
-    combined["buy_threshold_hit"] = combined["buy_confidence"] >= buy_threshold
+    buy_low_cutoff = _resolve_buy_low_cutoff(None)
+    combined["buy_threshold_hit"] = _buy_signal_mask(
+        combined["buy_confidence"].to_numpy(dtype=np.float64, copy=False),
+        buy_threshold,
+        extra_buy_below=buy_low_cutoff,
+    )
     combined["sell_threshold_hit"] = combined["sell_confidence"] >= sell_threshold
 
     buy_hits_total = int(combined["buy_threshold_hit"].sum())
@@ -1879,9 +2020,14 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         f"  • Coverage: {start_ts} → {end_ts} "
         f"({len(combined)} candles; history window {buy_bundle.X.shape[1]} bars)"
     )
+    buy_clause = f"buy conf≥{buy_threshold:.4f}"
+    if buy_low_cutoff is not None:
+        buy_clause += f" or conf≤{buy_low_cutoff:.2f}"
     print(
-        "  • Thresholds: buy conf≥{:.4f} | sell conf≥{:.4f} (source: {})".format(
-            buy_threshold, sell_threshold, threshold_source
+        "  • Thresholds: {buy_clause} | sell conf≥{sell_thr:.4f} (source: {source})".format(
+            buy_clause=buy_clause,
+            sell_thr=sell_threshold,
+            source=threshold_source,
         )
     )
     print(
@@ -1913,19 +2059,23 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         sell_roi = row["sell_expected_roi"]
         buy_hit = bool(row["buy_threshold_hit"])
         sell_hit = bool(row["sell_threshold_hit"])
+        low_hit = bool(
+            buy_hit and buy_low_cutoff is not None and np.isfinite(buy_conf) and buy_conf <= buy_low_cutoff
+        )
         if buy_hit:
             action = "enter (sell<thr)" if not sell_hit else "enter (sell≥thr)"
         elif sell_hit:
             action = "prepare exit"
         else:
             action = "hold"
+        buy_flag = f"≤{buy_low_cutoff:.2f}" if low_hit else ("≥thr" if buy_hit else "<thr")
         print(
             "  • {ts} | close {close:.4f} | buy conf {b_conf:.3f} ({b_flag}) | buy ROI {b_roi:.4f} | "
             "sell conf {s_conf:.3f} ({s_flag}) | sell ROI {s_roi:.4f} | action {action}".format(
                 ts=ts_str,
                 close=close_price,
                 b_conf=buy_conf,
-                b_flag="≥thr" if buy_hit else "<thr",
+                b_flag=buy_flag,
                 b_roi=buy_roi,
                 s_conf=sell_conf,
                 s_flag="≥thr" if sell_hit else "<thr",
@@ -1949,12 +2099,17 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
                 ts_str = str(ts)
             action = "sell<thr" if not row["sell_threshold_hit"] else "sell≥thr"
             sell_conf = row["sell_confidence"]
+            low_hit = bool(
+                buy_low_cutoff is not None and np.isfinite(row["buy_confidence"]) and row["buy_confidence"] <= buy_low_cutoff
+            )
+            buy_flag = f"≤{buy_low_cutoff:.2f}" if low_hit else "≥thr"
             print(
-                "  • {ts} | close {close:.4f} | buy conf {b_conf:.3f} | buy ROI {b_roi:.4f} | "
+                "  • {ts} | close {close:.4f} | buy conf {b_conf:.3f} ({b_flag}) | buy ROI {b_roi:.4f} | "
                 "sell conf {s_conf:.3f} | sell ROI {s_roi:.4f} | status {action}".format(
                     ts=ts_str,
                     close=row.get("entry_price", float("nan")),
                     b_conf=row["buy_confidence"],
+                    b_flag=buy_flag,
                     b_roi=row["buy_expected_roi"],
                     s_conf=sell_conf,
                     s_roi=row["sell_expected_roi"],
@@ -2003,12 +2158,19 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         )
 
     stacked_debug_events = [] if args.stacked_debug_log else None
+    stacked_cutoff = _select_experiment_cutoff(
+        stacked_buy_best,
+        stacked_sell_best,
+        objective="total_roi",
+        simulate_fn=_simulate_trades_stacked,
+    )
     stacked_buy_best = float(stacked_best.get("buy_threshold", buy_threshold)) if stacked_best else buy_threshold
     stacked_sell_best = float(stacked_best.get("sell_threshold", sell_threshold)) if stacked_best else sell_threshold
     stacked_df, stacked_open_trades = _simulate_trades_stacked(
         combined,
         stacked_buy_best,
         stacked_sell_best,
+        extra_buy_below=stacked_cutoff,
         debug_events=stacked_debug_events,
     )
     if stacked_df.empty:
@@ -2029,6 +2191,7 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
             sell_aligned=sell_aligned,
             sell_threshold=stacked_sell_best,
         )
+        stacked_summary["experiment_cutoff"] = stacked_cutoff
         print_summary(
             stacked_summary,
             stacked_buy_best,
@@ -2107,6 +2270,7 @@ def _simulate_trades(
     sell_threshold: float,
     tp_weight: Optional[float] = None,
     hazard_weight: Optional[float] = None,
+    extra_buy_below: Optional[float] = None,
 ) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
     if df.empty:
         return pd.DataFrame(), None
@@ -2128,7 +2292,10 @@ def _simulate_trades(
     price_primary = pd.to_numeric(sorted_df.get("entry_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
     price_fallback = pd.to_numeric(sorted_df.get("exit_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
     price_series = np.where(np.isfinite(price_primary), price_primary, price_fallback)
+    low_cutoff = _resolve_buy_low_cutoff(extra_buy_below)
+    low_cutoff = _resolve_buy_low_cutoff(extra_buy_below)
     ts_series = pd.to_datetime(sorted_df["timestamp"], utc=True, errors="coerce")
+    low_cutoff = _resolve_buy_low_cutoff(extra_buy_below)
 
     def _gap_and_delay(
         entry_idx: Optional[int],
@@ -2190,9 +2357,11 @@ def _simulate_trades(
         exit_base_row_id = row.get("exit_base_row_id", base_row_id)
         mint = row.get("mint", "SOL-USD")
 
-        if buy_score >= buy_threshold:
+        buy_signal = _buy_signal_hit(buy_score, buy_threshold, extra_buy_below=low_cutoff)
+        low_hit = bool(np.isfinite(buy_score) and low_cutoff is not None and buy_score <= low_cutoff)
+        if buy_signal:
             stats["raw_entries"] += 1
-        if entry is None and buy_score >= buy_threshold:
+        if entry is None and buy_signal:
             if not np.isfinite(entry_price):
                 stats["entry_skipped_price"] += 1
                 continue
@@ -2208,6 +2377,7 @@ def _simulate_trades(
                 "mint": mint,
                 "idx": idx,
                 "entry_price_source": entry_price_source,
+                "buy_experiment_hit": low_hit,
             }
             stats["opened_entries"] += 1
             continue
@@ -2275,6 +2445,7 @@ def _simulate_trades(
                     "exit_index": idx,
                     "entry_price_source": entry.get("entry_price_source"),
                     "exit_price_source": exit_price_source,
+                    "buy_experiment_hit": bool(entry.get("buy_experiment_hit", False)),
                 }
             )
             entry = None
@@ -2296,6 +2467,7 @@ def _simulate_trades(
              "entry_base_row_id": entry.get("base_row_id"),
              "mint": entry.get("mint", "SOL-USD"),
             "hold_minutes": hold_minutes,
+            "buy_experiment_hit": bool(entry.get("buy_experiment_hit", False)),
         }
 
     stats["completed_trades"] = len(records)
@@ -2328,6 +2500,7 @@ def _simulate_trades(
         "exit_index",
         "entry_price_source",
         "exit_price_source",
+        "buy_experiment_hit",
     ]
     trade_df = pd.DataFrame.from_records(records, columns=trade_columns)
     if trade_df.empty:
@@ -2342,6 +2515,7 @@ def _simulate_trades_stacked(
     sell_threshold: float,
     tp_weight: Optional[float] = None,
     hazard_weight: Optional[float] = None,
+    extra_buy_below: Optional[float] = None,
     *,
     debug_events: Optional[List[Dict[str, Any]]] = None,
 ) -> Tuple[pd.DataFrame, List[Dict[str, Any]]]:
@@ -2369,6 +2543,7 @@ def _simulate_trades_stacked(
     price_primary = pd.to_numeric(sorted_df.get("entry_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
     price_fallback = pd.to_numeric(sorted_df.get("exit_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
     price_series = np.where(np.isfinite(price_primary), price_primary, price_fallback)
+    low_cutoff = _resolve_buy_low_cutoff(extra_buy_below)
 
     def _gap_and_delay(
         entry_idx: Optional[int],
@@ -2475,6 +2650,7 @@ def _simulate_trades_stacked(
             "exit_index": exit_index,
             "entry_price_source": entry.get("entry_price_source"),
             "exit_price_source": exit_price_source_val,
+            "buy_experiment_hit": bool(entry.get("buy_experiment_hit", False)),
         }
         if forced_reason:
             record["forced_exit"] = True
@@ -2515,6 +2691,7 @@ def _simulate_trades_stacked(
         base_row_id = row.get("base_row_id")
         exit_base_row_id = row.get("exit_base_row_id", base_row_id)
         mint = row.get("mint", "SOL-USD")
+        low_hit = bool(np.isfinite(buy_score) and low_cutoff is not None and buy_score <= low_cutoff)
 
         if max_hold_minutes is not None and open_entries:
             while open_entries:
@@ -2541,9 +2718,10 @@ def _simulate_trades_stacked(
                     forced_reason="max_hold",
                 )
 
-        if buy_score >= buy_threshold:
+        buy_signal = _buy_signal_hit(buy_score, buy_threshold, extra_buy_below=low_cutoff)
+        if buy_signal:
             stats["raw_entries"] += 1
-        if buy_score >= buy_threshold:
+        if buy_signal:
             if not np.isfinite(entry_price):
                 stats["entry_skipped_price"] += 1
                 continue
@@ -2562,6 +2740,7 @@ def _simulate_trades_stacked(
                     "idx": idx,
                     "entry_id": entry_counter,
                     "entry_price_source": entry_price_source,
+                    "buy_experiment_hit": low_hit,
                 }
             )
             stats["opened_entries"] += 1
@@ -2633,6 +2812,7 @@ def _simulate_trades_stacked(
                     "mint": entry.get("mint", "SOL-USD"),
                     "hold_minutes": hold_minutes,
                     "entry_price_source": entry.get("entry_price_source"),
+                    "buy_experiment_hit": bool(entry.get("buy_experiment_hit", False)),
                 }
             )
             if debug_events is not None:
@@ -3270,6 +3450,58 @@ def summarize_trades(
         if exposure_pct > 1.0:
             exposure_pct = 1.0
 
+    # Experiment-only slice (low-confidence buys)
+    exp_mask_series = df.get("buy_experiment_hit")
+    if exp_mask_series is None:
+        exp_mask = pd.Series(False, index=df.index, dtype=bool)
+    else:
+        exp_mask = pd.Series(exp_mask_series, index=df.index).fillna(False).astype(bool)
+    exp_df = df.loc[exp_mask].copy()
+    exp_returns_series = pd.to_numeric(exp_df.get("net_return", pd.Series(dtype=float)), errors="coerce")
+    exp_returns = exp_returns_series.to_numpy(dtype=np.float64, copy=False)
+    exp_returns = exp_returns[np.isfinite(exp_returns)]
+    exp_trades = int(len(exp_df))
+    exp_total = float(np.nansum(exp_returns)) if exp_returns.size or exp_trades else 0.0
+    exp_mean = float(np.nanmean(exp_returns)) if exp_returns.size else float("nan")
+    exp_win_rate = float((exp_returns > 0).mean()) if exp_returns.size else float("nan")
+    exp_pos_sum = float(np.nansum(exp_returns[exp_returns > 0])) if exp_returns.size else 0.0
+    exp_neg_sum = float(np.nansum(exp_returns[exp_returns < 0])) if exp_returns.size else 0.0
+    exp_pf = float("nan")
+    if exp_returns.size:
+        denom = abs(exp_neg_sum)
+        if denom > 0:
+            exp_pf = exp_pos_sum / denom
+        elif exp_pos_sum > 0:
+            exp_pf = float("inf")
+        else:
+            exp_pf = 0.0
+    exp_mask_np = exp_mask.to_numpy(dtype=bool)
+    exp_hold = hold_minutes[exp_mask_np] if hold_minutes.size == len(exp_mask_np) else np.array([], dtype=float)
+    exp_hold = exp_hold[np.isfinite(exp_hold)]
+    exp_avg_hold = float(np.nanmean(exp_hold)) if exp_hold.size else float("nan")
+    exp_median_hold = float(np.nanmedian(exp_hold)) if exp_hold.size else float("nan")
+    exp_p90_hold = float(np.nanpercentile(exp_hold, 90)) if exp_hold.size else float("nan")
+    exp_win_mask = exp_mask_np & win_mask if hold_minutes.size == len(exp_mask_np) else np.array([], dtype=bool)
+    exp_loss_mask = exp_mask_np & loss_mask if hold_minutes.size == len(exp_mask_np) else np.array([], dtype=bool)
+    exp_avg_win_hold = float(np.nanmean(hold_minutes[exp_win_mask])) if exp_win_mask.size and exp_win_mask.any() else float("nan")
+    exp_avg_loss_hold = float(np.nanmean(hold_minutes[exp_loss_mask])) if exp_loss_mask.size and exp_loss_mask.any() else float("nan")
+    experiment_stats = {
+        "trades": exp_trades,
+        "total_profit": exp_total,
+        "mean_roi": exp_mean,
+        "median_roi": float(np.nanmedian(exp_returns)) if exp_returns.size else float("nan"),
+        "winsor_mean": float(np.nanmean(winsorize(exp_returns, pct=1.0))) if exp_returns.size else float("nan"),
+        "trimmed_mean": float(trimmed(exp_returns, 0.10)) if exp_returns.size else float("nan"),
+        "win_rate": exp_win_rate,
+        "profit_factor": exp_pf,
+        "positive_rate": float((exp_returns > 0).mean()) if exp_returns.size else float("nan"),
+        "avg_hold_minutes": exp_avg_hold,
+        "median_hold_minutes": exp_median_hold,
+        "p90_hold_minutes": exp_p90_hold,
+        "avg_win_hold_minutes": exp_avg_win_hold,
+        "avg_loss_hold_minutes": exp_avg_loss_hold,
+    }
+
     boot_low = float("nan")
     boot_high = float("nan")
     if returns.size >= 2:
@@ -3543,9 +3775,12 @@ def summarize_trades(
         "median_sell_hazard_conf_at_exit_long_trades": hz_long_median,
         "mean_sell_combined_conf_at_exit_long_trades": comb_long_mean,
         "median_sell_combined_conf_at_exit_long_trades": comb_long_median,
+        "experiment_stats": experiment_stats,
     }
     if buy_aligned is not None and buy_threshold is not None:
-        threshold_hits = int(np.sum(np.asarray(buy_aligned.confidence >= buy_threshold)))
+        threshold_hits = int(
+            np.sum(_buy_signal_mask(buy_aligned.confidence, buy_threshold))
+        )
         summary["threshold_hits"] = threshold_hits
         metrics = _compute_buy_threshold_metrics(buy_aligned, buy_threshold)
         if metrics is not None:
@@ -3592,7 +3827,7 @@ def _evaluate_grid_combo(
     sell_quantile: float,
     *,
     pred_df: pd.DataFrame,
-    simulate_fn: Callable[[pd.DataFrame, float, float], Tuple[pd.DataFrame, Any]],
+    simulate_fn: Callable[..., Tuple[pd.DataFrame, Any]],
     buy_scores: np.ndarray,
     sell_scores: np.ndarray,
     buy_labels: Optional[np.ndarray],
@@ -3619,6 +3854,7 @@ def _evaluate_grid_combo(
 
     sell_thresh = float(np.quantile(blended, float(sell_quantile)))
 
+    low_cutoff = _resolve_buy_low_cutoff(None)
     trades, _ = simulate_fn(
         pred_df,
         buy_thresh,
@@ -3684,7 +3920,12 @@ def _evaluate_grid_combo(
     denom = abs(neg_sum)
     profit_factor = pos_sum / denom if denom > 0 else (float("inf") if pos_sum > 0 else 0.0)
 
-    buy_metrics = _compute_threshold_metrics_from_arrays(buy_scores, buy_labels, buy_thresh)
+    buy_metrics = _compute_threshold_metrics_from_arrays(
+        buy_scores,
+        buy_labels,
+        buy_thresh,
+        low_positive=low_cutoff,
+    )
     sell_metrics = _compute_threshold_metrics_from_arrays(blended, sell_labels, sell_thresh)
 
     if "sell_stability_exit_minutes" in trades.columns:
@@ -3774,9 +4015,11 @@ def _grid_worker_init(
     sell_scores: np.ndarray,
     buy_labels: Optional[np.ndarray],
     sell_labels: Optional[np.ndarray],
-    simulate_fn: Callable[[pd.DataFrame, float, float], Tuple[pd.DataFrame, Any]],
+    simulate_fn: Callable[..., Tuple[pd.DataFrame, Any]],
+    experiment_buy_below: Optional[float] = None,
 ) -> None:
     global _GRID_SEARCH_WORKER_STATE
+    _set_experiment_buy_low_cutoff(experiment_buy_below)
     _GRID_SEARCH_WORKER_STATE = {
         "pred_df": pred_df,
         "buy_scores": buy_scores,
@@ -3784,12 +4027,14 @@ def _grid_worker_init(
         "buy_labels": buy_labels,
         "sell_labels": sell_labels,
         "simulate_fn": simulate_fn,
+        "experiment_buy_below": experiment_buy_below,
     }
 
 
 def _grid_worker_task(args: Tuple[int, float, float, Optional[float], Optional[float]]) -> Tuple[int, Optional[Dict[str, float]], List[str]]:
     idx, buy_thresh, sell_quantile, tp_w, hz_w = args
     state = _GRID_SEARCH_WORKER_STATE
+    _set_experiment_buy_low_cutoff(state.get("experiment_buy_below"))
     row, logs = _evaluate_grid_combo(
         buy_thresh,
         sell_quantile,
@@ -3859,7 +4104,7 @@ def grid_search(
     sell_quantiles: Iterable[float] | None = None,
     progress_fn: Optional[Callable[[int, int], None]] = None,
     *,
-    simulate_fn: Callable[[pd.DataFrame, float, float], Tuple[pd.DataFrame, Any]] = _simulate_trades,
+    simulate_fn: Callable[..., Tuple[pd.DataFrame, Any]] = _simulate_trades,
     allow_relax: bool = True,
     use_absolute_levels: bool = False,
     max_workers: Optional[int] = None,
@@ -3952,6 +4197,7 @@ def grid_search(
         "buy_labels": buy_labels,
         "sell_labels": sell_labels,
         "simulate_fn": simulate_fn,
+        "experiment_buy_below": _EXPERIMENT_BUY_LOW_CONF_ACTIVE,
     }
     _GRID_SEARCH_WORKER_STATE = shared_state
 
@@ -3968,6 +4214,7 @@ def grid_search(
                     buy_labels,
                     sell_labels,
                     simulate_fn,
+                    _EXPERIMENT_BUY_LOW_CONF_ACTIVE,
                 )
             with ProcessPoolExecutor(
                 max_workers=desired_workers,
@@ -5213,8 +5460,12 @@ def print_summary(
         print(trades_line)
     else:
         if buy_threshold is not None and sell_threshold is not None:
+            low_cutoff = _resolve_buy_low_cutoff(None)
+            buy_clause = f"Buy threshold {buy_threshold:.4f} (conf)"
+            if low_cutoff is not None:
+                buy_clause += f" or <= {low_cutoff:.2f}"
             print(
-                f"{trades_line} | Buy threshold {buy_threshold:.4f} (conf) | "
+                f"{trades_line} | {buy_clause} | "
                 f"Sell threshold {sell_threshold:.4f} (conf)"
             )
         else:
@@ -5245,6 +5496,36 @@ def print_summary(
             win=summary.get("win_rate", float("nan")),
         )
     )
+    experiment_cutoff = summary.get("experiment_cutoff", _resolve_buy_low_cutoff(None))
+    if experiment_cutoff is not None:
+        exp_stats = summary.get("experiment_stats") or {}
+        line = (
+            "  • Experiment buy gating (conf <= {cutoff:.2f} or >= grid): trades {trades} | total ROI {total} | "
+            "mean {mean} / winsor {winsor} / trim {trimmed} | median {median} | pos {pos} | win {win} | PF {pf}"
+        ).format(
+            cutoff=experiment_cutoff,
+            trades=exp_stats.get("trades", 0),
+            total=format_number(exp_stats.get("total_profit", float("nan")), suffix="%"),
+            mean=format_number(exp_stats.get("mean_roi", float("nan")), suffix="%"),
+            winsor=format_number(exp_stats.get("winsor_mean", float("nan")), suffix="%"),
+            trimmed=format_number(exp_stats.get("trimmed_mean", float("nan")), suffix="%"),
+            median=format_number(exp_stats.get("median_roi", float("nan")), suffix="%"),
+            pos=format_percent(exp_stats.get("positive_rate", float("nan"))),
+            win=format_percent(exp_stats.get("win_rate", float("nan"))),
+            pf=format_number(exp_stats.get("profit_factor", float("nan")), precision=2),
+        )
+        hold_line = (
+            "    Hold stats: avg {avg_hold:.1f}m | median {med_hold:.1f}m | p90 {p90_hold:.1f}m | "
+            "avg win {avg_win:.1f}m | avg loss {avg_loss:.1f}m"
+        ).format(
+            avg_hold=float(exp_stats.get("avg_hold_minutes", float("nan"))),
+            med_hold=float(exp_stats.get("median_hold_minutes", float("nan"))),
+            p90_hold=float(exp_stats.get("p90_hold_minutes", float("nan"))),
+            avg_win=float(exp_stats.get("avg_win_hold_minutes", float("nan"))),
+            avg_loss=float(exp_stats.get("avg_loss_hold_minutes", float("nan"))),
+        )
+        print(c(line, MAGENTA))
+        print(c(hold_line, MAGENTA))
     hit_rate = summary.get("hit_rate", float("nan"))
     profit_factor = summary.get("profit_factor", float("nan"))
     stress_pf = summary.get("stress_profit_factor", float("nan"))
@@ -5954,6 +6235,13 @@ def parse_args() -> argparse.Namespace:
         help="Manually override the sell confidence threshold (0-1 range).",
     )
     parser.add_argument(
+        "--experiment",
+        type=int,
+        choices=[0, 1],
+        default=0,
+        help="When set to 1, also enter buys when confidence is <= 0.05 (sell logic unchanged).",
+    )
+    parser.add_argument(
         "--sell-tp-weight",
         type=float,
         default=0.7,
@@ -6174,8 +6462,18 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    experiment_requested = getattr(args, "experiment", 0) == 1
+    experiment_buy_below = EXPERIMENT_BUY_LOW_CONF_CUTOFF if experiment_requested else None
+    _set_experiment_buy_low_cutoff(experiment_buy_below)
     device = ensure_device(args.device)
     print(c(f"Device → {device}", CYAN))
+    if experiment_buy_below is not None:
+        print(
+            c(
+                f"Experiment mode enabled: buy entries fire when confidence <= {experiment_buy_below:.2f} or >= grid threshold.",
+                MAGENTA,
+            )
+        )
 
     candles_override: Optional[pd.DataFrame] = None
     adaptive_report: Optional[Dict[str, Any]] = None
@@ -6469,7 +6767,48 @@ def main() -> None:
         max_workers=workers,
     )
 
+    experiment_cutoff_cache: Dict[Tuple[float, float, str], Optional[float]] = {}
+    def _select_experiment_cutoff(
+        buy_thr: float,
+        sell_thr: float,
+        *,
+        objective: str = "total_roi",
+        simulate_fn: Callable[..., Tuple[pd.DataFrame, Any]] = _simulate_trades,
+    ) -> Optional[float]:
+        if not experiment_requested:
+            return None
+        key = (float(buy_thr), float(sell_thr), objective)
+        if key in experiment_cutoff_cache:
+            return experiment_cutoff_cache[key]
+
+        # Baseline performance without experiment
+        baseline_trades, _ = simulate_fn(pred_df, float(buy_thr), float(sell_thr))
+        baseline_summary = summarize_trades(baseline_trades)
+        baseline_value = _objective_value(baseline_summary, objective)
+
+        cutoff, cutoff_summary = _find_experiment_cutoff(
+            pred_df,
+            float(buy_thr),
+            float(sell_thr),
+            simulate_fn=simulate_fn,
+            objective_fn=lambda s: _objective_value(s, objective),
+        )
+        if cutoff is None or cutoff_summary is None:
+            experiment_cutoff_cache[key] = None
+            return None
+
+        cutoff_value = _objective_value(cutoff_summary, objective)
+        if not (np.isfinite(cutoff_value) and cutoff_value > baseline_value):
+            experiment_cutoff_cache[key] = None
+            return None
+
+        experiment_cutoff_cache[key] = cutoff
+        return cutoff
+
+    experiment_cutoff = _resolve_buy_low_cutoff(None)
     pf_best: Optional[Dict[str, Any]] = None
+    pf_low_best: Optional[Dict[str, Any]] = None
+    pf_grid: Optional[pd.DataFrame] = None
     if isinstance(grid, pd.DataFrame) and not grid.empty and "profit_factor" in grid.columns:
         pf_grid = grid.replace([np.inf, -np.inf], np.nan)
         pf_grid = pf_grid[np.isfinite(pf_grid["profit_factor"])]
@@ -6479,6 +6818,13 @@ def main() -> None:
             pf_grid = pf_grid[pf_grid["total_roi"] >= roi_floor]
             if not pf_grid.empty:
                 pf_best = pf_grid.sort_values(
+                    ["profit_factor", "total_roi"],
+                    ascending=[False, False],
+                ).iloc[0].to_dict()
+        if experiment_cutoff is not None:
+            pf_grid_low = pf_grid[pf_grid["buy_threshold"] <= experiment_cutoff]
+            if not pf_grid_low.empty:
+                pf_low_best = pf_grid_low.sort_values(
                     ["profit_factor", "total_roi"],
                     ascending=[False, False],
                 ).iloc[0].to_dict()
@@ -6542,6 +6888,29 @@ def main() -> None:
         threshold_source,
     )
 
+    if experiment_requested:
+        exp_cutoff = _select_experiment_cutoff(buy_thresh, sell_thresh)
+        if exp_cutoff is not None:
+            _set_experiment_buy_low_cutoff(exp_cutoff)
+            experiment_cutoff = exp_cutoff
+            print(
+                c(
+                    f"  • Experiment low-confidence cutoff auto-selected at {exp_cutoff:.4f} (max ROI sweep on low scores).",
+                    MAGENTA,
+                )
+            )
+        else:
+            _set_experiment_buy_low_cutoff(experiment_buy_below)
+            experiment_cutoff = experiment_buy_below
+            print(c("  • Experiment cutoff fallback in use.", MAGENTA))
+        if pf_grid is not None and experiment_cutoff is not None:
+            pf_grid_low = pf_grid[pf_grid["buy_threshold"] <= experiment_cutoff]
+            if not pf_grid_low.empty:
+                pf_low_best = pf_grid_low.sort_values(
+                    ["profit_factor", "total_roi"],
+                    ascending=[False, False],
+                ).iloc[0].to_dict()
+
     stage_idx += 1
     stage = ProgressStage(stage_idx, total_steps, "Adaptive schedule replay")
     stage.start("initialising")
@@ -6574,7 +6943,10 @@ def main() -> None:
     status_detail = "complete" if adaptive_report else "skipped"
     stage.update(ratio=0.95, detail=status_detail)
     stage.update(ratio=0.98, detail="simulating trades")
-    trade_df, open_trade = _simulate_trades(pred_df, buy_thresh, sell_thresh)
+    main_cutoff = _select_experiment_cutoff(buy_thresh, sell_thresh, objective="total_roi")
+    trade_df, open_trade = _simulate_trades(pred_df, buy_thresh, sell_thresh, extra_buy_below=main_cutoff)
+    if experiment_requested:
+        _set_experiment_buy_low_cutoff(main_cutoff)
     stage.end(f"{len(trade_df):,} trades")
     stage_idx += 1
 
@@ -6589,6 +6961,7 @@ def main() -> None:
         sell_aligned=sell_aligned,
         sell_threshold=sell_thresh,
     )
+    summary["experiment_cutoff"] = main_cutoff
     if "threshold_hits" in summary:
         open_hits = 1 if open_trade else 0
         suppressed = max(summary["threshold_hits"] - summary["trades"] - open_hits, 0)
@@ -6598,10 +6971,12 @@ def main() -> None:
     print_summary(summary, buy_thresh, sell_thresh)
 
     # Profit-factor-optimal thresholds (from grid)
+    pf_low_summary = None
     if pf_best is not None:
         pf_buy = float(pf_best.get("buy_threshold", buy_thresh))
         pf_sell = float(pf_best.get("sell_threshold", sell_thresh))
-        pf_df, pf_open = _simulate_trades(pred_df, pf_buy, pf_sell)
+        pf_cutoff = _select_experiment_cutoff(pf_buy, pf_sell, objective="profit_factor")
+        pf_df, pf_open = _simulate_trades(pred_df, pf_buy, pf_sell, extra_buy_below=pf_cutoff)
         if pf_df.empty:
             print(header("Profit Factor-Optimal Trade Summary"))
             print("  ⚠️ Profit-factor grid winner produced no completed trades in this window.")
@@ -6613,6 +6988,7 @@ def main() -> None:
                 sell_aligned=sell_aligned,
                 sell_threshold=pf_sell,
             )
+            pf_summary["experiment_cutoff"] = pf_cutoff
             print_summary(pf_summary, pf_buy, pf_sell, title="Profit Factor-Optimal Trade Summary")
             if pf_open:
                 pf_ts = format_timestamp(pf_open["buy_timestamp"])
@@ -6625,6 +7001,39 @@ def main() -> None:
                 )
     else:
         pf_summary = None
+
+    if pf_low_best is not None:
+        pf_low_buy = float(pf_low_best.get("buy_threshold", buy_thresh))
+        pf_low_sell = float(pf_low_best.get("sell_threshold", sell_thresh))
+        pf_low_cutoff = _select_experiment_cutoff(pf_low_buy, pf_low_sell, objective="profit_factor")
+        pf_low_df, pf_low_open = _simulate_trades(pred_df, pf_low_buy, pf_low_sell, extra_buy_below=pf_low_cutoff)
+        if pf_low_df.empty:
+            print(header("Profit Factor-Optimal (Low Buy Threshold)"))
+            print("  ⚠️ Profit-factor low-threshold winner produced no completed trades in this window.")
+        else:
+            pf_low_summary = summarize_trades(
+                pf_low_df,
+                buy_aligned=buy_aligned,
+                buy_threshold=pf_low_buy,
+                sell_aligned=sell_aligned,
+                sell_threshold=pf_low_sell,
+            )
+            pf_low_summary["experiment_cutoff"] = pf_low_cutoff
+            print_summary(
+                pf_low_summary,
+                pf_low_buy,
+                pf_low_sell,
+                title="Profit Factor-Optimal (Low Buy Threshold)",
+            )
+            if pf_low_open:
+                pf_low_ts = format_timestamp(pf_low_open["buy_timestamp"])
+                print(
+                    "  • Open trade pending since {ts} | entry {price:.4f} | hold {hold:.1f} min".format(
+                        ts=pf_low_ts,
+                        price=pf_low_open["entry_price"],
+                        hold=pf_low_open["hold_minutes"],
+                    )
+                )
 
     # If explicit CLI thresholds were provided, always show their trade summary
     # even when the operating thresholds come from grid search.
@@ -6640,15 +7049,18 @@ def main() -> None:
             cli_buy = float(np.clip(cli_buy, 0.0, 1.0))
             cli_sell = float(np.clip(cli_sell, 0.0, 1.0))
             if not (np.isclose(cli_buy, buy_thresh) and np.isclose(cli_sell, sell_thresh)):
-                cli_trade_df, cli_open = _simulate_trades(pred_df, cli_buy, cli_sell)
+                cli_cutoff = _select_experiment_cutoff(cli_buy, cli_sell, objective="total_roi")
+                cli_trade_df, cli_open = _simulate_trades(pred_df, cli_buy, cli_sell, extra_buy_below=cli_cutoff)
+                cli_summary = summarize_trades(
+                    cli_trade_df,
+                    buy_aligned=buy_aligned,
+                    buy_threshold=cli_buy,
+                    sell_aligned=sell_aligned,
+                    sell_threshold=cli_sell,
+                )
+                cli_summary["experiment_cutoff"] = cli_cutoff
                 print_summary(
-                    summarize_trades(
-                        cli_trade_df,
-                        buy_aligned=buy_aligned,
-                        buy_threshold=cli_buy,
-                        sell_aligned=sell_aligned,
-                        sell_threshold=cli_sell,
-                    ),
+                    cli_summary,
                     cli_buy,
                     cli_sell,
                     title="CLI Trade Summary (explicit thresholds)",
@@ -6669,7 +7081,13 @@ def main() -> None:
     if balanced_best is not None:
         balanced_buy_thresh = float(balanced_best.get("buy_threshold", grid_best_buy))
         balanced_sell_thresh = float(balanced_best.get("sell_threshold", grid_best_sell))
-        balanced_trade_df, _ = _simulate_trades(pred_df, balanced_buy_thresh, balanced_sell_thresh)
+        balanced_cutoff = _select_experiment_cutoff(balanced_buy_thresh, balanced_sell_thresh, objective="total_roi")
+        balanced_trade_df, _ = _simulate_trades(
+            pred_df,
+            balanced_buy_thresh,
+            balanced_sell_thresh,
+            extra_buy_below=balanced_cutoff,
+        )
         if balanced_trade_df.empty:
             print(header("Balanced Trade Summary"))
             print("  ⚠️ Balanced thresholds produced no completed trades in the evaluation window.")
@@ -6681,6 +7099,7 @@ def main() -> None:
                 sell_aligned=sell_aligned,
                 sell_threshold=balanced_sell_thresh,
             )
+            balanced_summary["experiment_cutoff"] = balanced_cutoff
             print_summary(balanced_summary, balanced_buy_thresh, balanced_sell_thresh, title="Balanced Trade Summary")
     else:
         print(header("Balanced Trade Summary"))
@@ -6723,10 +7142,12 @@ def main() -> None:
     stacked_debug_events = [] if args.stacked_debug_log else None
     stacked_buy_best = float(stacked_best.get("buy_threshold", buy_thresh)) if stacked_best else buy_thresh
     stacked_sell_best = float(stacked_best.get("sell_threshold", sell_thresh)) if stacked_best else sell_thresh
+    stacked_cutoff = _select_experiment_cutoff(stacked_buy_best, stacked_sell_best)
     stacked_df, stacked_open_trades = _simulate_trades_stacked(
         pred_df,
         stacked_buy_best,
         stacked_sell_best,
+        extra_buy_below=stacked_cutoff,
         debug_events=stacked_debug_events,
     )
     if stacked_df.empty:
@@ -6877,7 +7298,12 @@ def main() -> None:
         s_val = float(row["sell_threshold"])
         if np.isclose(b_val, buy_thresh) and np.isclose(s_val, sell_thresh):
             return
-        trades_alt, _ = _simulate_trades(pred_df, b_val, s_val)
+        alt_cutoff = _select_experiment_cutoff(
+            b_val,
+            s_val,
+            objective="mean_roi" if title == "Top Mean ROI Threshold" else "trades",
+        )
+        trades_alt, _ = _simulate_trades(pred_df, b_val, s_val, extra_buy_below=alt_cutoff)
         if trades_alt.empty:
             return
         alt_summary = summarize_trades(
@@ -6887,6 +7313,7 @@ def main() -> None:
             sell_aligned=sell_aligned,
             sell_threshold=s_val,
         )
+        alt_summary["experiment_cutoff"] = alt_cutoff
         if "threshold_hits" in alt_summary:
             alt_summary["threshold_open_hits"] = 0
             alt_summary["threshold_closed_hits"] = alt_summary["trades"]
@@ -6965,10 +7392,12 @@ def main() -> None:
                 "best": {
                     "total_roi": best,
                     "profit_factor_filtered": pf_best,
+                    "profit_factor_low_threshold": pf_low_best,
                 },
                 "summaries": {
                     "operating": summary,
                     "profit_factor_optimal": pf_summary,
+                    "profit_factor_low_threshold": pf_low_summary,
                     "stacked": stacked_summary if "stacked_summary" in locals() else None,
                     "balanced": balanced_summary if "balanced_summary" in locals() else None,
                 },
