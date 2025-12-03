@@ -1943,19 +1943,34 @@ def main(argv=None):
     if not horizon_minutes:
         print("WARNING: No return horizons detected; defaulting to 60-candle window (15m increments)")
         horizon_minutes = [STEP_MINUTES * k for k in range(1, WINDOW_FUTURE_CANDLES + 1)]
-    # forward-time split with purge
-    metadata2 = metadata_base.copy(); metadata2['idx'] = np.arange(len(metadata2)); metadata2 = metadata2.sort_values('timestamp')
-    n = len(metadata2); gap = int(0.05 * n); tr_end = int(0.6*n); va_start = tr_end + gap; va_end = int(0.8*n); te_start = va_end + gap
-    tr_idx = metadata2.iloc[:tr_end]['idx'].values; va_idx = metadata2.iloc[va_start:va_end]['idx'].values
-    train_base_ids = set(metadata_base.iloc[tr_idx]['base_row_id'].values if 'base_row_id' in metadata_base.columns else metadata_base.index[tr_idx])
+    # Random validation split across the full dataset; keep holdout rows out of training
+    n_samples = len(metadata_base)
+    perm = np.random.permutation(n_samples)
+    val_size = max(1, int(round(0.2 * n_samples)))
+    if n_samples > 1:
+        val_size = min(val_size, n_samples - 1)
+    val_idx = np.sort(perm[:val_size])
+    train_idx = np.sort(perm[val_size:])
+
+    def _base_ids(frame, idx):
+        if 'base_row_id' in frame.columns:
+            return set(frame.iloc[idx]['base_row_id'].values)
+        return set(frame.index[idx])
+
+    train_base_ids = _base_ids(metadata_base, train_idx)
+    val_base_ids = _base_ids(metadata_base, val_idx)
+    print(f"Random split → train={len(train_idx)}, val={len(val_idx)} (seeded)")
+
     train_prior_base = None
     if 'should_enter_label' in metadata_base.columns:
-        train_prior_base = float(metadata_base.iloc[tr_idx]['should_enter_label'].mean())
+        train_prior_base = float(metadata_base.iloc[train_idx]['should_enter_label'].mean())
 
     if 'base_row_id' in metadata_aug.columns:
         train_mask_series = metadata_aug['base_row_id'].isin(train_base_ids)
+        train_mask_series &= ~metadata_aug['base_row_id'].isin(val_base_ids)
     else:
-        train_mask_series = metadata_aug.index.isin(tr_idx)
+        train_mask_series = metadata_aug.index.isin(train_idx)
+        train_mask_series &= ~metadata_aug.index.isin(val_idx)
     train_mask_aug = np.asarray(train_mask_series, dtype=bool)
     X_train_full = X_aug[train_mask_aug]
     A_train_full = A_aug[train_mask_aug]
@@ -1981,7 +1996,7 @@ def main(argv=None):
             print(f"⚠️ Failed to update {info_path}: {exc}")
 
     val_ds   = CryptoSequenceDataset(
-        X_base[va_idx], A_base[va_idx], metadata_base.iloc[va_idx].reset_index(drop=True),
+        X_base[val_idx], A_base[val_idx], metadata_base.iloc[val_idx].reset_index(drop=True),
         'val', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
         setup_info=setup_info, entry_target=entry_target
     )

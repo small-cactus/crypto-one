@@ -100,6 +100,7 @@ RECENT_ATTENTION_CANDLES = 5
 ATTN_BASE_WEIGHT = 0.2
 ATTN_RECENT_WEIGHT = 1.0
 ROI_FLOOR_ABS_PRICE = 1e-4
+BUY_MIN_PROFIT_PCT = 1.0          # require at least 1% forward profit for a positive buy label
 STRUCT_LOW_LOOKBACK = 96          # 24 hours of 15m candles
 STRUCT_SUPPORT_WINDOW = 5000      # structural support/resistance lookback (15m * 5000 ≈ 52 days)
 STRUCT_SUPPORT_LEFT_BARS = 3      # pivot-left for recent highs/lows (matches Pine script)
@@ -822,12 +823,26 @@ def extract_sequences_from_new_kline(
 
         dip_condition_met = (dip_relative <= 0.35) or (dip_z <= 1.0)
         peak_condition_met = dip_relative >= 0.65
-        rebound_condition_met = short_max >= 0.25
+        rebound_condition_met = short_max >= BUY_MIN_PROFIT_PCT
+        profit_condition_met = full_max >= BUY_MIN_PROFIT_PCT
 
-        should_enter = bool(dip_condition_met and rebound_condition_met)
-        trough_safe_label = bool((trough_minutes_behind <= 1) and (min_return_60m > -0.3) and (short_max > 0.5))
+        momentum_condition_met = profit_condition_met and (
+            (not dip_condition_met and peak_condition_met) or (not rebound_condition_met)
+        )
+
+        should_enter = bool(
+            (dip_condition_met and rebound_condition_met and profit_condition_met)
+            or momentum_condition_met
+        )
+        trough_safe_label = bool(
+            (trough_minutes_behind <= 1)
+            and (min_return_60m > -0.3)
+            and profit_condition_met
+        )
         if should_enter:
-            negative_reason = "dip_rebound"
+            negative_reason = "dip_rebound" if (dip_condition_met and rebound_condition_met) else "momentum"
+        elif not profit_condition_met:
+            negative_reason = "insufficient_profit"
         elif not dip_condition_met and peak_condition_met:
             negative_reason = "peak"
         elif not dip_condition_met:
