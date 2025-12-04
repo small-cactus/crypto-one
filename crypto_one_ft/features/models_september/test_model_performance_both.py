@@ -910,17 +910,35 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
     if not checkpoints_window:
         checkpoints_window = all_ckpts[:1]
 
-    # Then, keep only checkpoints whose timestamps are within ±10 minutes of the newest checkpoint.
+    # Then, keep only the contiguous block of checkpoints whose spacing from the newest run never exceeds 10 minutes.
     TEN_MINUTES = 10 * 60
-    checkpoints_close = [p for p in checkpoints_window if abs(p.stat().st_mtime - newest_mtime) <= TEN_MINUTES]
-    if not checkpoints_close:
-        checkpoints_close = [checkpoints_window[0]]
+    checkpoints_seq: List[Path] = []
+    gap_stop: Optional[Tuple[Path, Path, float]] = None
+    for ckpt in checkpoints_window:
+        if not checkpoints_seq:
+            checkpoints_seq.append(ckpt)
+            continue
+        gap = abs(checkpoints_seq[-1].stat().st_mtime - ckpt.stat().st_mtime)
+        if gap <= TEN_MINUTES:
+            checkpoints_seq.append(ckpt)
+        else:
+            gap_stop = (checkpoints_seq[-1], ckpt, gap)
+            break
+    if not checkpoints_seq:
+        checkpoints_seq = [checkpoints_window[0]]
 
-    checkpoints = checkpoints_close
+    checkpoints = checkpoints_seq
 
-    print(header(f"Ranking {len(checkpoints)} SELL checkpoints (window {horizon}h, newest±10m)"))
+    print(header(f"Ranking {len(checkpoints)} SELL checkpoints (window {horizon}h, contiguous≤10m)"))
     print(f"  • Newest checkpoint {all_ckpts[0].name} at {newest_dt.isoformat()} (age {newest_age_min:.1f}m)")
-    if len(checkpoints) < len(checkpoints_window):
+    if gap_stop is not None:
+        prev_ckpt, skipped_ckpt, gap_seconds = gap_stop
+        print(
+            f"  • Stopped after gap of {gap_seconds/60:.1f}m between {prev_ckpt.name} and {skipped_ckpt.name}; older checkpoints treated as prior run"
+        )
+        if len(checkpoints) < len(checkpoints_window):
+            print(f"  • Skipped {len(checkpoints_window) - len(checkpoints)} older checkpoint(s) beyond the gap")
+    elif len(checkpoints) < len(checkpoints_window):
         skipped = len(checkpoints_window) - len(checkpoints)
         print(f"  • Skipped {skipped} checkpoint(s) more than 10 minutes from newest")
 
@@ -6374,7 +6392,7 @@ def parse_args() -> argparse.Namespace:
         "--markers-path",
         type=Path,
         default=Path("trade_markers.parquet"),
-        help="Where to save candle-level buy/sell markers for downstream visualisation.",
+        help="Base path for candle-level buy/sell markers (also writes *_pf.parquet and *_balanced.parquet when available).",
     )
     parser.add_argument(
         "--stacked-debug-log",
@@ -7009,6 +7027,8 @@ def main() -> None:
     print_summary(summary, buy_thresh, sell_thresh)
 
     # Profit-factor-optimal thresholds (from grid)
+    pf_df: Optional[pd.DataFrame] = None
+    pf_low_df: Optional[pd.DataFrame] = None
     pf_low_summary = None
     if pf_best is not None:
         pf_buy = float(pf_best.get("buy_threshold", buy_thresh))
@@ -7114,6 +7134,7 @@ def main() -> None:
                     )
 
     balanced_summary: Optional[Dict[str, Any]] = None
+    balanced_trade_df: Optional[pd.DataFrame] = None
     balanced_buy_thresh = None
     balanced_sell_thresh = None
     if balanced_best is not None:
@@ -7454,10 +7475,31 @@ def main() -> None:
         except Exception as exc:  # noqa: BLE001
             print(c(f"⚠️ Failed to write trade output to {output_path}: {exc}", YELLOW))
 
-    marker_path = export_trade_markers(pred_df, trade_df, args.markers_path)
-    if marker_path:
+    def _marker_variant_path(base: Path, suffix: str) -> Path:
+        suffix_clean = suffix.strip("_")
+        return base if not suffix_clean else base.with_name(f"{base.stem}_{suffix_clean}{base.suffix}")
+
+    marker_exports: Dict[str, Optional[Path]] = {}
+    marker_exports["operating"] = export_trade_markers(pred_df, trade_df, args.markers_path)
+    if pf_df is not None and not pf_df.empty:
+        marker_exports["profit_factor"] = export_trade_markers(
+            pred_df,
+            pf_df,
+            _marker_variant_path(args.markers_path, "pf"),
+        )
+    if balanced_trade_df is not None and not balanced_trade_df.empty:
+        marker_exports["balanced"] = export_trade_markers(
+            pred_df,
+            balanced_trade_df,
+            _marker_variant_path(args.markers_path, "balanced"),
+        )
+
+    marker_paths = {key: path for key, path in marker_exports.items() if path is not None}
+    marker_path = marker_paths.get("operating")
+    if marker_paths:
         print(header("Marker Export"))
-        print(f"  • {c(str(marker_path), CYAN)}")
+        for label, path in marker_paths.items():
+            print(f"  • {label}: {c(str(path), CYAN)}")
 
     chart_count, chart_paths = generate_trade_charts(trade_df, args.chart_count, candles_override=candles_override)
     if chart_count:
@@ -7506,6 +7548,7 @@ def main() -> None:
         "grid": grid.to_dict(orient="records"),
         "charts": chart_paths,
         "markers_path": str(marker_path) if marker_path else None,
+        "marker_paths": {key: str(path) for key, path in marker_paths.items()},
         "thresholds": {
             "buy": buy_thresh,
             "sell": sell_thresh,

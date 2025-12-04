@@ -791,22 +791,44 @@ class BarRecord:
     markers: List[Tuple[int, str]] = field(default_factory=list)
 
 class FeatureChart:
-    def __init__(self, records, legend_lines, trade_segments=None, trade_index_list=None, sr_levels=None):
-        self.records = records
+    def __init__(
+        self,
+        records,
+        legend_lines,
+        trade_segments=None,
+        trade_index_list=None,
+        sr_levels=None,
+        view_sets=None,
+    ):
         self.legend_lines = list(legend_lines or [])
-        self.trade_segments = trade_segments or []
-        self.sr_levels = sr_levels or []
+        self.view_sets = view_sets or []
+        self.view_total = max(1, len(self.view_sets) or 1)
+        self.current_view_idx = 0
+        self.view_name = ""
+        base_records = records or []
+        base_segments = trade_segments or []
+        base_sr_levels = sr_levels or []
+        base_trade_indices = list(trade_index_list) if trade_index_list else None
+        if self.view_sets:
+            base = self.view_sets[self.current_view_idx]
+            base_records = base.get("records", base_records)
+            base_segments = base.get("trade_segments", base_segments)
+            base_sr_levels = base.get("sr_levels", base_sr_levels)
+            base_trade_indices = base.get("trade_index_list") or base.get("trade_indices") or base_trade_indices
+            self.view_name = base.get("name", f"view{self.current_view_idx + 1}")
+        if not self.view_name:
+            self.view_name = "default"
         self.mode = "candles"
-        self.w, self.h = 1280, 900
-        self.left, self.right = 80, 120
+        self.w, self.h = 1680, 1040
+        self.left, self.right = 70, 70
         self.top = 60
-        self.bottom_margin = 140
-        self.volume_height = 120
+        self.bottom_margin = 170
+        self.volume_height = 140
         self.price_bottom = self.h - self.bottom_margin - self.volume_height
         self.volume_top = self.price_bottom + 30
         self.volume_bottom = self.volume_top + self.volume_height
-        self.idx0 = max(0, len(records) - 220)
-        self.bars = min(220, max(40, len(records)))
+        self.idx0 = 0
+        self.bars = 0
         self.dragging = False
         self.drag_start_px = 0
         self.drag_start_idx0 = 0
@@ -814,18 +836,6 @@ class FeatureChart:
         self.small = None
         self.legend_font = None
         self.help_font = None
-        if trade_index_list:
-            self.trade_indices = list(trade_index_list)
-        else:
-            segment_indices = {seg.get("trade_index") for seg in self.trade_segments if seg.get("trade_index") is not None}
-            marker_indices = {
-                trade_idx
-                for rec in self.records
-                for trade_idx, _ in rec.markers
-                if trade_idx is not None
-            }
-            self.trade_indices = sorted((segment_indices | marker_indices))
-        self.current_trade_ptr = 0
         self.single_trade_mode = False
         self.show_overlay = True
         self.overlay_fields = [
@@ -848,15 +858,57 @@ class FeatureChart:
         self.legend_lines.append("LL markers: blue=buy low, orange=sell low")
         self.legend_lines.append("Support/Res markers: teal=nearest support, magenta=nearest resistance")
         self.legend_lines.append("SR lines: dashed blue = clustered highs, dashed purple = clustered lows")
+        if self.view_sets:
+            self.legend_lines.append("M: cycle marker sets")
         self.show_low_markers = True
         self.show_sr_markers = True
         self.show_sr_lines = True
+        self._apply_view_state(base_records, base_segments, base_trade_indices, base_sr_levels)
 
     def _current_trade_index(self) -> Optional[int]:
         if not self.trade_indices:
             return None
         self.current_trade_ptr %= len(self.trade_indices)
         return self.trade_indices[self.current_trade_ptr]
+
+    def _compute_trade_indices(self, records, trade_segments) -> List[int]:
+        segment_indices = {seg.get("trade_index") for seg in trade_segments if seg.get("trade_index") is not None}
+        marker_indices = {
+            trade_idx
+            for rec in records
+            for trade_idx, _ in rec.markers
+            if trade_idx is not None
+        }
+        return sorted((segment_indices | marker_indices))
+
+    def _apply_view_state(self, records, trade_segments, trade_index_list, sr_levels) -> None:
+        self.records = records or []
+        self.trade_segments = trade_segments or []
+        self.sr_levels = sr_levels or []
+        if trade_index_list:
+            self.trade_indices = list(trade_index_list)
+        else:
+            self.trade_indices = self._compute_trade_indices(self.records, self.trade_segments)
+        span = len(self.records)
+        self.bars = min(260, max(60, span)) if span else 0
+        self.idx0 = max(0, span - self.bars)
+        self.current_trade_ptr = 0
+
+    def _caption_text(self) -> str:
+        suffix = f" [{self.view_name}]" if self.view_name else ""
+        return f"Feature Chart Explorer - {self.mode}{suffix}"
+
+    def _switch_view(self, delta: int) -> None:
+        if not self.view_sets:
+            return
+        self.current_view_idx = (self.current_view_idx + delta) % len(self.view_sets)
+        view = self.view_sets[self.current_view_idx]
+        self.view_name = view.get("name", f"view{self.current_view_idx + 1}")
+        records = view.get("records", [])
+        trade_segments = view.get("trade_segments", [])
+        sr_levels = view.get("sr_levels", [])
+        trade_indices = view.get("trade_index_list") or view.get("trade_indices")
+        self._apply_view_state(records, trade_segments, trade_indices, sr_levels)
 
     def _compute_sr_levels(self, i0: int, i1: int):
         if not self.sr_levels:
@@ -901,18 +953,19 @@ class FeatureChart:
             pygame.quit()
             raise RuntimeError(f"Unable to initialise pygame display: {exc}") from exc
 
-        pygame.display.set_caption("Feature Chart Explorer")
+        pygame.display.set_caption(self._caption_text())
         self.font = pygame.font.SysFont("consolas,menlo,monospace", 18)
         self.small = pygame.font.SysFont("consolas,menlo,monospace", 14)
         self.legend_font = pygame.font.Font(None, 20)
         self.help_font = pygame.font.Font(None, 18)
         clock = pygame.time.Clock()
-        help_text = (
-            "Scroll: zoom  |  Drag: pan  |  Left/Right: pan or cycle trade  |  L: line/candles  |  S: single trade  |  O: all overlays  |  1-9: toggle overlays  |  Z: toggle lows  |  X: toggle support/resistance  |  R: reset  |  Esc: quit"
-        )
+        help_base = "Scroll: zoom  |  Drag: pan  |  Left/Right: pan or cycle trade  |  L: line/candles  |  S: single trade  |  O: all overlays  |  1-9: toggle overlays  |  Z: toggle lows  |  X: toggle support/resistance  |  R: reset  |  Esc: quit"
 
         running = True
         while running:
+            help_text = help_base
+            if self.view_total > 1:
+                help_text += f"  |  Set {self.current_view_idx + 1}/{self.view_total}: {self.view_name or 'default'} (M to cycle)"
             for ev in pygame.event.get():
                 if ev.type == pygame.QUIT:
                     running = False
@@ -931,7 +984,7 @@ class FeatureChart:
                             self.idx0 = min(max(0, len(self.records) - 1), self.idx0 + max(5, self.bars // 10))
                     elif ev.key == pygame.K_l:
                         self.mode = "line" if self.mode == "candles" else "candles"
-                        pygame.display.set_caption(f"Feature Chart Explorer - {self.mode}")
+                        pygame.display.set_caption(self._caption_text())
                     elif ev.key == pygame.K_s:
                         if self.trade_indices:
                             self.single_trade_mode = not self.single_trade_mode
@@ -952,6 +1005,9 @@ class FeatureChart:
                         self.show_low_markers = not self.show_low_markers
                     elif ev.key == pygame.K_x:
                         self.show_sr_markers = not self.show_sr_markers
+                    elif ev.key == pygame.K_m and len(self.view_sets) > 1:
+                        self._switch_view(1)
+                        pygame.display.set_caption(self._caption_text())
                 elif ev.type == pygame.MOUSEBUTTONDOWN:
                     if ev.button == 1:
                         self.dragging = True
@@ -1386,8 +1442,9 @@ class FeatureChart:
             trade_info = f"Trades tracked: {len(self.trade_indices)}"
         else:
             trade_info = "Trades tracked: 0"
+        view_info = f"Set:{self.view_name or 'default'} ({self.current_view_idx + 1}/{self.view_total})"
         header = (
-            f"Feature Chart Explorer  [{self.mode}]  Bars:{self.bars}  Range:{left_ts} -> {right_ts}  "
+            f"Feature Chart Explorer  [{self.mode}]  {view_info}  Bars:{self.bars}  Range:{left_ts} -> {right_ts}  "
             f"Overlays:{overlays_state}  {trade_info}"
         )
         self._blit_left(surf, self.font, header, (10, 10), (235, 235, 245))
@@ -1533,7 +1590,7 @@ def build_chart_entries(art_dir, corr_target_col):
         },
     ]
 
-def launch_pygame_viewer(price_df, feature_df, legend_lines, marker_df=None):
+def launch_pygame_viewer(price_df, feature_df, legend_lines, marker_df=None, marker_views=None):
     if os.environ.get("ANALYZE_SKIP_PYGAME") == "1":
         print("Skipping interactive viewer because ANALYZE_SKIP_PYGAME=1.")
         return
@@ -1553,24 +1610,14 @@ def launch_pygame_viewer(price_df, feature_df, legend_lines, marker_df=None):
         print("Skipping interactive viewer because no graphical display was detected.")
         return
 
-    if price_df.empty:
-        print("No data available for interactive viewer.")
-        return
-
-    records = []
-    feature_df = feature_df.reset_index(drop=True)
-    price_df = price_df.reset_index(drop=True)
-
-    try:
-        sr_levels = compute_filtered_sr_levels(
-            price_df["high"].to_numpy(),
-            price_df["low"].to_numpy(),
-            price_df["close"].to_numpy(),
-        )
-        debug(f"Computed {len(sr_levels)} clustered SR levels for viewer")
-    except Exception as exc:  # noqa: BLE001
-        debug(f"Failed to compute SR levels: {exc}")
-        sr_levels = []
+    view_defs = marker_views if marker_views else [
+        {
+            "name": "default",
+            "price_df": price_df,
+            "feature_df": feature_df,
+            "marker_df": marker_df,
+        }
+    ]
 
     def to_float(val):
         try:
@@ -1587,106 +1634,147 @@ def launch_pygame_viewer(price_df, feature_df, legend_lines, marker_df=None):
         except (TypeError, ValueError):
             return 0
 
-    marker_entries: Dict[object, List[Any]] = {}
-    trade_index_list: List[int] = []
-    if marker_df is not None and not marker_df.empty:
-        markers = marker_df.copy()
-        trade_index_list = sorted(markers["trade_index"].astype(int).unique().tolist())
-        for row in markers.itertuples():
-            ts = row.timestamp.to_pydatetime()
-            marker_entries.setdefault(ts, []).append(row)
-        debug(
-            f"Viewer initialised with {len(price_df)} candles and {len(trade_index_list)} trades"
-        )
+    def build_view(view_def: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        p_df = view_def.get("price_df")
+        f_df = view_def.get("feature_df")
+        m_df = view_def.get("marker_df")
+        name = view_def.get("name", "default")
+        if p_df is None or f_df is None or p_df.empty or f_df.empty:
+            return None
+        p_df = p_df.reset_index(drop=True)
+        f_df = f_df.reset_index(drop=True)
+        try:
+            sr_levels = compute_filtered_sr_levels(
+                p_df["high"].to_numpy(),
+                p_df["low"].to_numpy(),
+                p_df["close"].to_numpy(),
+            )
+            debug(f"Computed {len(sr_levels)} clustered SR levels for viewer ({name})")
+        except Exception as exc:  # noqa: BLE001
+            debug(f"Failed to compute SR levels for {name}: {exc}")
+            sr_levels = []
 
-    timestamp_to_index: Dict[object, int] = {}
-    trade_points: Dict[int, Dict[str, Tuple[int, float]]] = {}
+        marker_entries: Dict[object, List[Any]] = {}
+        trade_index_list: List[int] = []
+        if m_df is not None and not m_df.empty:
+            markers = m_df.copy()
+            trade_index_list = sorted(markers["trade_index"].astype(int).unique().tolist())
+            for row in markers.itertuples():
+                ts = row.timestamp.to_pydatetime()
+                marker_entries.setdefault(ts, []).append(row)
+            debug(f"Viewer initialised with {len(p_df)} candles and {len(trade_index_list)} trades ({name})")
 
-    for idx in range(min(len(price_df), len(feature_df))):
-        base = price_df.iloc[idx]
-        feat = feature_df.iloc[idx]
-        ts = base["timestamp"]
-        if isinstance(ts, pd.Timestamp):
-            ts = ts.to_pydatetime()
-        else:
-            ts = pd.to_datetime(ts, utc=True).to_pydatetime()
-        entries = marker_entries.get(ts, [])
-        marker_list = [(entry.trade_index, entry.marker_type) for entry in entries]
-        records.append(BarRecord(
-            timestamp=ts,
-            open=to_float(base.get("open")),
-            high=to_float(base.get("high")),
-            low=to_float(base.get("low")),
-            close=to_float(base.get("close")),
-            volume=to_float(base.get("volume")),
-            ema20=to_float(feat.get("ema_20")),
-            ema50=to_float(feat.get("ema_50")),
-            bb_up=to_float(feat.get("bb_up_20")),
-            bb_mid=to_float(feat.get("bb_mid_20")),
-            bb_lo=to_float(feat.get("bb_lo_20")),
-            don_up=to_float(feat.get("don_up_20")),
-            don_lo=to_float(feat.get("don_lo_20")),
-            breakout_up=to_flag(feat.get("setup_breakout_up_20")),
-            breakout_dn=to_flag(feat.get("setup_breakout_dn_20")),
-            sfp_up=to_flag(feat.get("setup_sfp_up_20")),
-            sfp_dn=to_flag(feat.get("setup_sfp_dn_20")),
-            trend_adx=to_float(feat.get("trend_adx")),
-            trend_plus_di=to_float(feat.get("trend_plus_di")),
-            trend_minus_di=to_float(feat.get("trend_minus_di")),
-            rsi=to_float(feat.get("mom_rsi_14")),
-            macd=to_float(feat.get("mom_macd")),
-            macd_signal=to_float(feat.get("mom_macd_signal")),
-            macd_hist=to_float(feat.get("mom_macd_hist")),
-            obv=to_float(feat.get("vol_obv")),
-            recent_low_price=to_float(base.get("recent_low_price_raw")),
-            recent_low_distance_pct=to_float(base.get("recent_low_distance_pct")),
-            recent_low_age=to_float(base.get("recent_low_age")),
-            support_price=to_float(base.get("support_price_raw")),
-            resistance_price=to_float(base.get("resistance_price_raw")),
-            support_dist_pct=to_float(base.get("support_dist_pct")),
-            resistance_dist_pct=to_float(base.get("resistance_dist_pct")),
-            linfit_close_60=to_float(base.get("linfit_close_60_raw", base.get("linfit_close_60"))),
-            dir_vol_ratio_60=to_float(base.get("dir_vol_ratio_60_raw", base.get("dir_vol_ratio_60"))),
-            markers=marker_list,
-        ))
-        timestamp_to_index[ts] = idx
-        price_value = to_float(base.get("close"))
-        for entry in entries:
-            trade_rec = trade_points.setdefault(entry.trade_index, {})
-            if entry.marker_type == "buy":
-                trade_rec["buy"] = (idx, price_value)
-            elif entry.marker_type == "sell":
-                trade_rec["sell"] = (idx, price_value)
+        records: List[BarRecord] = []
+        trade_points: Dict[int, Dict[str, Tuple[int, float]]] = {}
 
-    if not records:
-        print("No records available for interactive viewer.")
+        for idx in range(min(len(p_df), len(f_df))):
+            base = p_df.iloc[idx]
+            feat = f_df.iloc[idx]
+            ts = base["timestamp"]
+            if isinstance(ts, pd.Timestamp):
+                ts = ts.to_pydatetime()
+            else:
+                ts = pd.to_datetime(ts, utc=True).to_pydatetime()
+            entries = marker_entries.get(ts, [])
+            marker_list = [(entry.trade_index, entry.marker_type) for entry in entries]
+            records.append(BarRecord(
+                timestamp=ts,
+                open=to_float(base.get("open")),
+                high=to_float(base.get("high")),
+                low=to_float(base.get("low")),
+                close=to_float(base.get("close")),
+                volume=to_float(base.get("volume")),
+                ema20=to_float(feat.get("ema_20")),
+                ema50=to_float(feat.get("ema_50")),
+                bb_up=to_float(feat.get("bb_up_20")),
+                bb_mid=to_float(feat.get("bb_mid_20")),
+                bb_lo=to_float(feat.get("bb_lo_20")),
+                don_up=to_float(feat.get("don_up_20")),
+                don_lo=to_float(feat.get("don_lo_20")),
+                breakout_up=to_flag(feat.get("setup_breakout_up_20")),
+                breakout_dn=to_flag(feat.get("setup_breakout_dn_20")),
+                sfp_up=to_flag(feat.get("setup_sfp_up_20")),
+                sfp_dn=to_flag(feat.get("setup_sfp_dn_20")),
+                trend_adx=to_float(feat.get("trend_adx")),
+                trend_plus_di=to_float(feat.get("trend_plus_di")),
+                trend_minus_di=to_float(feat.get("trend_minus_di")),
+                rsi=to_float(feat.get("mom_rsi_14")),
+                macd=to_float(feat.get("mom_macd")),
+                macd_signal=to_float(feat.get("mom_macd_signal")),
+                macd_hist=to_float(feat.get("mom_macd_hist")),
+                obv=to_float(feat.get("vol_obv")),
+                recent_low_price=to_float(base.get("recent_low_price_raw")),
+                recent_low_distance_pct=to_float(base.get("recent_low_distance_pct")),
+                recent_low_age=to_float(base.get("recent_low_age")),
+                support_price=to_float(base.get("support_price_raw")),
+                resistance_price=to_float(base.get("resistance_price_raw")),
+                support_dist_pct=to_float(base.get("support_dist_pct")),
+                resistance_dist_pct=to_float(base.get("resistance_dist_pct")),
+                linfit_close_60=to_float(base.get("linfit_close_60_raw", base.get("linfit_close_60"))),
+                dir_vol_ratio_60=to_float(base.get("dir_vol_ratio_60_raw", base.get("dir_vol_ratio_60"))),
+                markers=marker_list,
+            ))
+            price_value = to_float(base.get("close"))
+            for entry in entries:
+                trade_rec = trade_points.setdefault(entry.trade_index, {})
+                if entry.marker_type == "buy":
+                    trade_rec["buy"] = (idx, price_value)
+                elif entry.marker_type == "sell":
+                    trade_rec["sell"] = (idx, price_value)
+
+        if not records:
+            return None
+
+        trade_segments: List[Dict[str, Any]] = []
+        if trade_points:
+            offset_tracker: Dict[Tuple[int, int], int] = {}
+            for trade_index, points in trade_points.items():
+                if "buy" not in points or "sell" not in points:
+                    continue
+                start_idx, start_price = points["buy"]
+                end_idx, end_price = points["sell"]
+                key = (start_idx, end_idx)
+                level = offset_tracker.get(key, 0)
+                offset_tracker[key] = level + 1
+                trade_segments.append(
+                    {
+                        "start_idx": start_idx,
+                        "end_idx": end_idx,
+                        "start_price": start_price,
+                        "end_price": end_price,
+                        "color": trade_color(trade_index),
+                        "offset_level": level,
+                        "trade_index": trade_index,
+                    }
+                )
+
+        return {
+            "name": name,
+            "records": records,
+            "trade_segments": trade_segments,
+            "trade_index_list": trade_index_list,
+            "sr_levels": sr_levels,
+        }
+
+    view_sets: List[Dict[str, Any]] = []
+    for view_def in view_defs:
+        built = build_view(view_def)
+        if built is not None:
+            view_sets.append(built)
+
+    if not view_sets:
+        print("No data available for interactive viewer.")
         return
 
-    trade_segments: List[Dict[str, Any]] = []
-    if trade_points:
-        offset_tracker: Dict[Tuple[int, int], int] = {}
-        for trade_index, points in trade_points.items():
-            if "buy" not in points or "sell" not in points:
-                continue
-            start_idx, start_price = points["buy"]
-            end_idx, end_price = points["sell"]
-            key = (start_idx, end_idx)
-            level = offset_tracker.get(key, 0)
-            offset_tracker[key] = level + 1
-            trade_segments.append(
-                {
-                    "start_idx": start_idx,
-                    "end_idx": end_idx,
-                    "start_price": start_price,
-                    "end_price": end_price,
-                    "color": trade_color(trade_index),
-                    "offset_level": level,
-                    "trade_index": trade_index,
-                }
-            )
-
     try:
-        chart = FeatureChart(records, legend_lines, trade_segments, trade_index_list, sr_levels)
+        chart = FeatureChart(
+            view_sets[0]["records"],
+            legend_lines,
+            view_sets[0]["trade_segments"],
+            view_sets[0].get("trade_index_list"),
+            view_sets[0].get("sr_levels"),
+            view_sets=view_sets,
+        )
         chart.run()
     except RuntimeError as exc:
         print(str(exc))
@@ -1697,7 +1785,12 @@ if __name__ == "__main__":
     USE_FULL_DATA = True
     SAMPLE_SIZE = 800
     PLOT_PRICE_BARS = 220
-    MARKERS_PATH = Path("trade_markers.parquet")
+    MARKERS_BASE = Path("trade_markers.parquet")
+    MARKER_CANDIDATES = [
+        ("operating", MARKERS_BASE),
+        ("profit_factor", MARKERS_BASE.with_name(f"{MARKERS_BASE.stem}_pf{MARKERS_BASE.suffix}")),
+        ("balanced", MARKERS_BASE.with_name(f"{MARKERS_BASE.stem}_balanced{MARKERS_BASE.suffix}")),
+    ]
 
     raw = load_price_data()
     raw["timestamp"] = pd.to_datetime(raw["timestamp"], utc=True)
@@ -1706,21 +1799,40 @@ if __name__ == "__main__":
         f"Loaded {len(raw)} price rows spanning {raw['timestamp'].min()} → {raw['timestamp'].max()}"
     )
 
-    markers_df = load_markers(MARKERS_PATH)
-    if markers_df.empty:
-        debug(f"No trade markers found at {MARKERS_PATH}")
-    else:
+    marker_sets: List[Dict[str, Any]] = []
+    combined_marker_frames: List[pd.DataFrame] = []
+    for name, path in MARKER_CANDIDATES:
+        df = load_markers(path)
+        if df.empty:
+            continue
+        marker_sets.append({"name": name, "path": path, "df": df})
+        combined_marker_frames.append(df.assign(marker_set=name))
         debug(
-            f"Loaded {len(markers_df)} marker points covering {markers_df['trade_index'].nunique()} trades"
-        )
-        raw = ensure_price_covers_markers(raw, markers_df)
-        raw["timestamp"] = pd.to_datetime(raw["timestamp"], utc=True)
-        raw = raw.sort_values("timestamp").reset_index(drop=True)
-        debug(
-            f"Price coverage after extension: {raw['timestamp'].min()} → {raw['timestamp'].max()}"
+            f"Loaded {len(df)} marker points covering {df['trade_index'].nunique()} trades ({name}) from {path}"
         )
 
-    if USE_FULL_DATA or len(raw) <= SAMPLE_SIZE:
+    combined_markers = (
+        pd.concat(combined_marker_frames, ignore_index=True) if combined_marker_frames else pd.DataFrame()
+    )
+    if not combined_markers.empty:
+        raw = ensure_price_covers_markers(raw, combined_markers)
+        raw["timestamp"] = pd.to_datetime(raw["timestamp"], utc=True)
+        raw = raw.sort_values("timestamp").reset_index(drop=True)
+        marker_ts_min = combined_markers["timestamp"].min()
+        marker_ts_max = combined_markers["timestamp"].max()
+        raw = raw[
+            (raw["timestamp"] >= marker_ts_min)
+            & (raw["timestamp"] <= marker_ts_max)
+        ].reset_index(drop=True)
+        debug(f"Price coverage after extension: {raw['timestamp'].min()} → {raw['timestamp'].max()}")
+        debug(f"Trimmed to marker range {marker_ts_min} → {marker_ts_max} ({len(raw)} rows)")
+    else:
+        debug("No trade markers found; using raw price span")
+
+    if marker_sets:
+        sample = raw.copy()
+        debug("Using marker-bounded dataset for analysis")
+    elif USE_FULL_DATA or len(raw) <= SAMPLE_SIZE:
         sample = raw.copy()
         debug("Using full dataset for analysis")
     else:
@@ -1730,12 +1842,13 @@ if __name__ == "__main__":
         debug(f"Using window rows [{start}:{end}] for analysis")
 
     sample["timestamp"] = pd.to_datetime(sample["timestamp"], utc=True)
-    if not markers_df.empty:
+    primary_markers = marker_sets[0]["df"] if marker_sets else pd.DataFrame()
+    if not primary_markers.empty:
         ts_min = sample["timestamp"].min()
         ts_max = sample["timestamp"].max()
-        markers_for_sample = markers_df[
-            (markers_df["timestamp"] >= ts_min)
-            & (markers_df["timestamp"] <= ts_max)
+        markers_for_sample = primary_markers[
+            (primary_markers["timestamp"] >= ts_min)
+            & (primary_markers["timestamp"] <= ts_max)
         ].copy()
         debug(
             f"Filtered markers to {len(markers_for_sample)} rows within sample range {ts_min} → {ts_max}"
@@ -1744,7 +1857,40 @@ if __name__ == "__main__":
         markers_for_sample = pd.DataFrame()
         debug("No markers available within sample range")
 
-    features = engineer_features(sample)
+    features = engineer_features(sample).reset_index(drop=True)
+    if "timestamp" not in features.columns and "timestamp" in sample.columns:
+        features["timestamp"] = pd.to_datetime(sample["timestamp"], utc=True).reset_index(drop=True)
+    marker_views: List[Dict[str, Any]] = []
+    if marker_sets:
+        for marker_set in marker_sets:
+            m_df = marker_set["df"]
+            ts_min = m_df["timestamp"].min()
+            ts_max = m_df["timestamp"].max()
+            price_slice = sample[
+                (sample["timestamp"] >= ts_min)
+                & (sample["timestamp"] <= ts_max)
+            ].reset_index(drop=True)
+            feature_slice = features[
+                (features["timestamp"] >= ts_min)
+                & (features["timestamp"] <= ts_max)
+            ].reset_index(drop=True)
+            marker_views.append(
+                {
+                    "name": marker_set["name"],
+                    "price_df": price_slice,
+                    "feature_df": feature_slice,
+                    "marker_df": m_df,
+                }
+            )
+    else:
+        marker_views.append(
+            {
+                "name": "all",
+                "price_df": sample.reset_index(drop=True),
+                "feature_df": features.reset_index(drop=True),
+                "marker_df": pd.DataFrame(),
+            }
+        )
 
     ART_DIR = os.path.join(os.getcwd(), "artifacts")
     ensure_dir(ART_DIR)
@@ -2043,4 +2189,5 @@ if __name__ == "__main__":
         features.reset_index(drop=True),
         price_legend,
         markers_for_sample,
+        marker_views=marker_views,
     )
