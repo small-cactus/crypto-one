@@ -1067,6 +1067,44 @@ def _grid_worker_count(args: argparse.Namespace) -> int:
 
 
 def align_buy_sell(buy: Predictions, sell: Predictions) -> Tuple[Predictions, Predictions]:
+    # If sell metadata carries linked_buy_row_id, align sells to those buys
+    if "linked_buy_row_id" in sell.metadata.columns:
+        sell_meta = sell.metadata
+        buy_ids = list(buy.row_ids)
+        sell_indices: List[int] = []
+        buy_indices: List[int] = []
+        for buy_id in buy_ids:
+            matches = sell_meta.index[sell_meta["linked_buy_row_id"] == int(buy_id)].tolist()
+            if matches:
+                sell_indices.append(matches[0])
+                buy_indices.append(buy.row_lookup[int(buy_id)])
+        if sell_indices and buy_indices:
+            def _subset_by_idx(pred: Predictions, idx_list: List[int]) -> Predictions:
+                metadata = pred.metadata.iloc[idx_list].reset_index(drop=True)
+                expected = pred.expected_roi[idx_list]
+                conf = pred.confidence[idx_list]
+                extras = {key: value[idx_list] for key, value in pred.extras.items()}
+                subset_bundle = Bundle(
+                    mode=pred.bundle.mode,
+                    X=pred.bundle.X[idx_list],
+                    A=pred.bundle.A[idx_list],
+                    metadata=metadata,
+                    setup_info=pred.bundle.setup_info,
+                )
+                row_ids = metadata["base_row_id"].to_numpy(dtype=np.int64)
+                row_lookup = {int(row_id): pos for pos, row_id in enumerate(row_ids)}
+                return Predictions(
+                    metadata=metadata,
+                    expected_roi=expected,
+                    confidence=conf,
+                    bundle=subset_bundle,
+                    extras=extras,
+                    row_lookup=row_lookup,
+                    row_ids=row_ids,
+                )
+
+            return _subset_by_idx(buy, buy_indices), _subset_by_idx(sell, sell_indices)
+
     shared_ids = np.intersect1d(buy.row_ids, sell.row_ids, assume_unique=True)
     shared_ids.sort()
 

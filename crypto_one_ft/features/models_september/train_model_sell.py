@@ -336,8 +336,12 @@ class CryptoSequenceDataset(Dataset):
         if hasattr(config, "print_config"):
             config.print_config()
 
-        # Choose ROI column from metadata, default to stability-based
-        if 'best_exit_return_pct' in self.M.columns:
+        # Choose ROI column from metadata (prefer swing profit-taking if available)
+        if 'buy_to_sell_return_pct' in self.M.columns:
+            roi_col = 'buy_to_sell_return_pct'
+        elif 'swing_exit_return_pct' in self.M.columns:
+            roi_col = 'swing_exit_return_pct'
+        elif 'best_exit_return_pct' in self.M.columns:
             roi_col = 'best_exit_return_pct'
         elif 'stability_exit_return_pct' in self.M.columns:
             roi_col = 'stability_exit_return_pct'
@@ -354,12 +358,18 @@ class CryptoSequenceDataset(Dataset):
         # Compute arrays from current M
         roi_values = self.M[roi_col].values.astype(np.float32)
         actual_roi = np.clip(roi_values, config.ROI_CLIP_MIN, config.ROI_CLIP_MAX)
+        self.profit_is_positive = bool(np.nanmean(actual_roi) >= 0)
 
-        if 'should_exit_label' in self.M.columns:
+        if 'swing_should_exit_label' in self.M.columns:
+            should_exit = self.M['swing_should_exit_label'].astype(np.float32).values
+        elif 'should_exit_label' in self.M.columns:
             should_exit = self.M['should_exit_label'].astype(np.float32).values
         else:
             profitable_threshold = float(config.PROFITABLE_THRESHOLD)
-            should_exit = (actual_roi <= -profitable_threshold).astype(np.float32)
+            if self.profit_is_positive:
+                should_exit = (actual_roi >= profitable_threshold).astype(np.float32)
+            else:
+                should_exit = (actual_roi <= -profitable_threshold).astype(np.float32)
 
         # Save base stats
         original_total_count = len(should_exit)
@@ -375,10 +385,16 @@ class CryptoSequenceDataset(Dataset):
             # RECOMPUTE arrays from updated self.M to maintain alignment
             roi_values = self.M[roi_col].values.astype(np.float32)
             actual_roi = np.clip(roi_values, config.ROI_CLIP_MIN, config.ROI_CLIP_MAX)
-            if 'should_exit_label' in self.M.columns:
+            self.profit_is_positive = bool(np.nanmean(actual_roi) >= 0)
+            if 'swing_should_exit_label' in self.M.columns:
+                should_exit = self.M['swing_should_exit_label'].astype(np.float32).values
+            elif 'should_exit_label' in self.M.columns:
                 should_exit = self.M['should_exit_label'].astype(np.float32).values
             else:
-                should_exit = (actual_roi <= -self.profit_threshold).astype(np.float32)
+                if self.profit_is_positive:
+                    should_exit = (actual_roi >= self.profit_threshold).astype(np.float32)
+                else:
+                    should_exit = (actual_roi <= -self.profit_threshold).astype(np.float32)
 
         # Persist final arrays
         self.M['actual_roi_window'] = actual_roi
@@ -391,7 +407,10 @@ class CryptoSequenceDataset(Dataset):
             mint_mask = (self.M['mint'] == mint).values
             vals = actual_roi[mint_mask]
             if vals.size > 1:
-                ranks = np.argsort(np.argsort(-vals))  # descending by negativity
+                if getattr(self, "profit_is_positive", False):
+                    ranks = np.argsort(np.argsort(vals))  # ascending; higher ROI => higher quality
+                else:
+                    ranks = np.argsort(np.argsort(-vals))  # more negative => higher quality (drawdown severity)
                 quality_scores[mint_mask] = ranks / max(1, (vals.size - 1))
             else:
                 quality_scores[mint_mask] = 0.5
@@ -412,8 +431,10 @@ class CryptoSequenceDataset(Dataset):
             minute_to_class = {}
             step_gcd = 1
 
-        # exit step class from stability minute if available, else best minute
-        if 'stability_exit_minutes' in self.M.columns:
+        # exit step class from swing minute if present (profit-taking), else stability/best minute
+        if 'swing_exit_minutes' in self.M.columns:
+            minutes_series = self.M['swing_exit_minutes'].fillna(0).astype(np.int64).values
+        elif 'stability_exit_minutes' in self.M.columns:
             minutes_series = self.M['stability_exit_minutes'].fillna(0).astype(np.int64).values
         elif 'best_exit_minutes' in self.M.columns:
             minutes_series = self.M['best_exit_minutes'].fillna(0).astype(np.int64).values
@@ -437,8 +458,11 @@ class CryptoSequenceDataset(Dataset):
         else:
             step_returns = np.zeros((total_samples, len(self.horizon_minutes) or 1), dtype=np.float32)
 
-        # Positive mask = drawdown breach at each step
-        positive_mask = (step_returns <= -self.profit_threshold).astype(np.float32)
+        # Positive mask = hit target direction at each step
+        if self.profit_is_positive:
+            positive_mask = (step_returns >= self.profit_threshold).astype(np.float32)
+        else:
+            positive_mask = (step_returns <= -self.profit_threshold).astype(np.float32)
 
         # Take-profit soft targets (Option A)
         tp_distributions = np.zeros((total_samples, step_returns.shape[1] + 1), dtype=np.float32)
@@ -730,11 +754,13 @@ class ROIOptimizedLoss(nn.Module):
         w_timing=1.0,
         quantile_levels=None,
         profit_threshold=0.5,
+        profit_is_positive: bool = False,
     ):
         super().__init__()
         self.roi_horizon = roi_horizon
         self.horizons = horizons or []
         self.hazard_horizon = hazard_horizon
+        self.profit_is_positive = bool(profit_is_positive)
 
         self.base_w_roi = w_roi
         self.base_w_exit = w_entry
@@ -1000,11 +1026,16 @@ class ROIOptimizedLoss(nn.Module):
             step_returns = torch.nan_to_num(step_returns, nan=0.0)
             profit_thr = self.profit_threshold.to(step_returns.device, step_returns.dtype)
 
-            has_positive = (step_returns <= -profit_thr).any(dim=1)  # any drawdown breach
-            temp = 5.0
-            centered = step_returns - step_returns.max(dim=1, keepdim=True)[0]
-            # Favor more negative steps (drawdowns).
-            target_probs = torch.softmax(-centered / temp, dim=1)
+            if self.profit_is_positive:
+                has_positive = (step_returns >= profit_thr).any(dim=1)
+                temp = 5.0
+                centered = step_returns - step_returns.max(dim=1, keepdim=True)[0]
+                target_probs = torch.softmax(centered / temp, dim=1)  # favor larger positives
+            else:
+                has_positive = (step_returns <= -profit_thr).any(dim=1)  # any drawdown breach
+                temp = 5.0
+                centered = step_returns - step_returns.max(dim=1, keepdim=True)[0]
+                target_probs = torch.softmax(-centered / temp, dim=1)  # favor larger negatives
 
             full_target = torch.zeros_like(exit_probs)
             if (~has_positive).any():
@@ -1034,7 +1065,10 @@ class ROIOptimizedLoss(nn.Module):
         if w_risk > 0 and 'roi_risk_probability' in predictions and roi_key is not None:
             risk_logits = predictions['roi_risk_probability']
             actual_roi = targets[roi_key].squeeze()
-            actual_negative = (actual_roi < 0).to(dtype=risk_logits.dtype)
+            if self.profit_is_positive:
+                actual_negative = (actual_roi < 0).to(dtype=risk_logits.dtype)
+            else:
+                actual_negative = (actual_roi < 0).to(dtype=risk_logits.dtype)
             risk_loss = self.risk_assessment_loss(risk_logits, actual_negative)
             total = total + w_risk * risk_loss
             parts['risk_assessment'] = float(risk_loss.item())
@@ -1213,7 +1247,8 @@ class TrainingManager:
                     exit_step_minutes=exit_step_minutes,
                     w_timing=1.0,
                     quantile_levels=quantile_levels,
-                    profit_threshold=profit_threshold
+                    profit_threshold=profit_threshold,
+                    profit_is_positive=getattr(train_dataset, 'profit_is_positive', False),
                 ).to(device)
             else:
                 self.loss_fn = ROIOptimizedLoss(
@@ -1228,7 +1263,8 @@ class TrainingManager:
                     exit_step_minutes=exit_step_minutes,
                     w_timing=1.0,
                     quantile_levels=quantile_levels,
-                    profit_threshold=profit_threshold
+                    profit_threshold=profit_threshold,
+                    profit_is_positive=getattr(train_dataset, 'profit_is_positive', False),
                 ).to(device)
         else:
             print("Using traditional hazard-based training loss")

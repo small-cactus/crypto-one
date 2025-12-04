@@ -96,6 +96,7 @@ STRUCT_SUPPORT_CLUSTER_BARS = 30
 STRUCT_SUPPORT_MAX_LEVELS = 20
 STRUCT_SUPPORT_MAX_PCT = 0.10
 LINFIT_WINDOW = 60
+BUY_META_PATH = Path("sequence_metadata_15m_buy_base.parquet")
 
 # Resistance-aware bonus shaping
 RESIST_NEAR_TOL_PCT = 1.0    # within 1% of nearest resistance counts as "near" (spec requirement)
@@ -109,6 +110,12 @@ EXIT_MIN_RETURN_PCT = 0.10            # trigger for stability search (percent)
 EXIT_STABILITY_STEPS = 12             # lookahead bars to confirm "no bounce"
 EXIT_STABILITY_EPSILON = 0.0005       # ~5 bps wiggle tolerance
 EXIT_TIME_STOP_STEPS = 24             # fallback if no stability found
+
+# Swing-based profit-taking (aims for >=1% moves, avoids churn)
+SWING_PROFIT_FLOOR_PCT = 1.2          # must see at least this peak before exiting
+SWING_GIVEBACK_PCT = 0.2              # exit when giveback from peak >= this
+SWING_FLAT_BARS = 3                   # bars without new high to allow half-giveback exit
+SWING_MIN_REALIZED_PCT = 1.0          # require realized at exit to be >= this
 
 # Take‑profit target shaping (Option A)
 TP_ALPHA_PROFIT = 1.0
@@ -780,8 +787,26 @@ def extract_sequences_from_new_kline(
     base_features = candles[NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
     close_raw = candles["close_raw"].astype(np.float32).values
     volume_raw = candles.get("quote_asset_volume_raw", candles["quote_asset_volume"]).astype(np.float32).values
+    high_raw = candles.get("high_raw", candles["high"]).astype(np.float32).values
 
     setup_bin_df, setup_cont_df = compute_setup_vectors(candles)
+
+    # Optional link to profitable buys
+    buy_meta: Optional[pd.DataFrame]
+    if BUY_META_PATH.exists():
+        raw_buy = pd.read_parquet(
+            BUY_META_PATH,
+            columns=["timestamp", "base_row_id", "entry_price", "should_enter_label", "max_future_return_pct"],
+        )
+        raw_buy["timestamp"] = pd.to_datetime(raw_buy["timestamp"], utc=True, errors="coerce")
+        buy_meta = raw_buy[
+            (raw_buy["should_enter_label"].astype(bool))
+            & (pd.to_numeric(raw_buy["max_future_return_pct"], errors="coerce") >= 1.0)
+        ].sort_values("timestamp").reset_index(drop=True)
+    else:
+        buy_meta = None
+
+    ts_values = candles["timestamp"].to_numpy()
 
     # Drawdown hazard: time to drop of bps
     hazard = event_time_labels_drawdown(close_raw, hist, horizon, hold_minutes, bps)
@@ -799,6 +824,7 @@ def extract_sequences_from_new_kline(
     for seq_start in range(total_sequences):
         seq_end = seq_start + hist
         future_end = seq_end + horizon
+        cur_ts = candles["timestamp"].iloc[seq_end - 1]
 
         if seq_end < STRUCT_SUPPORT_WINDOW:
             continue
@@ -806,6 +832,7 @@ def extract_sequences_from_new_kline(
         seq_features = base_features[seq_start:seq_end]
         seq_prices = close_raw[seq_start:seq_end]
         future_prices = close_raw[seq_end:future_end]
+        future_highs = high_raw[seq_end:future_end]
         future_volume = volume_raw[seq_end:future_end]
 
         mean_price = np.mean(seq_prices) if np.any(seq_prices) else 1.0
@@ -820,7 +847,30 @@ def extract_sequences_from_new_kline(
 
         # Token for "entry just happened"
         entry_indicator = np.zeros((hist, 1), dtype=np.float32)
-        entry_indicator[-1, 0] = 1.0
+
+        linked_buy_row = -1
+        linked_buy_ts = pd.NaT
+        linked_buy_price = np.nan
+        buy_to_sell_return = 0.0
+        buy_to_sell_minutes = 0
+
+        if buy_meta is not None and len(buy_meta):
+            idx = buy_meta["timestamp"].searchsorted(cur_ts, side="right") - 1
+            if idx >= 0:
+                buy_row = buy_meta.iloc[int(idx)]
+                linked_buy_row = int(buy_row["base_row_id"])
+                linked_buy_ts = buy_row["timestamp"]
+                linked_buy_price = float(buy_row["entry_price"])
+                buy_pos = ts_values.searchsorted(buy_row["timestamp"])
+                if seq_start <= buy_pos < seq_end:
+                    entry_indicator[buy_pos - seq_start, 0] = 1.0
+                else:
+                    entry_indicator[-1, 0] = 1.0
+            else:
+                entry_indicator[-1, 0] = 1.0
+        else:
+            entry_indicator[-1, 0] = 1.0
+
         seq_tensor = np.concatenate([seq_features, entry_indicator], axis=1)
 
         # Simple recency attention prior
@@ -893,6 +943,84 @@ def extract_sequences_from_new_kline(
         else:
             stability_fallback = False
 
+        # Swing-based profit-taking exit (>=1.2% peak, exit on 0.2% giveback or flatline)
+        swing_peak_return = -np.inf
+        swing_peak_idx = -1
+        swing_exit_idx = None
+        swing_exit_return = 0.0
+        swing_exit_minutes = 0
+        denom_price = max(abs(current_price), ROI_FLOOR_ABS_PRICE)
+
+        for idx, (high_px, close_px) in enumerate(zip(future_highs, future_prices)):
+            if not np.isfinite(high_px) or high_px <= 0 or denom_price <= 0:
+                hi_ret = 0.0
+            else:
+                hi_ret = (high_px - current_price) / denom_price * 100.0
+            if hi_ret > swing_peak_return:
+                swing_peak_return = hi_ret
+                swing_peak_idx = idx
+
+            if swing_peak_return >= SWING_PROFIT_FLOOR_PCT:
+                realized_ret = (
+                    (close_px - current_price) / denom_price * 100.0
+                    if np.isfinite(close_px) and close_px > 0
+                    else 0.0
+                )
+                giveback = swing_peak_return - realized_ret
+                no_new_high = (idx - swing_peak_idx) >= SWING_FLAT_BARS
+                exit_trigger = (giveback >= SWING_GIVEBACK_PCT) or (
+                    giveback >= SWING_GIVEBACK_PCT * 0.5 and no_new_high
+                )
+                if exit_trigger:
+                    swing_exit_idx = idx
+                    swing_exit_return = float(
+                        np.clip(realized_ret, ACTIVE_CONFIG.ROI_CLIP_MIN, ACTIVE_CONFIG.ROI_CLIP_MAX)
+                    )
+                    swing_exit_minutes = (
+                        int(horizon_minutes_list[idx]) if idx < len(horizon_minutes_list) else int((idx + 1) * step_minutes)
+                    )
+                    break
+
+        if swing_exit_idx is None:
+            last_idx = len(future_prices) - 1
+            if last_idx >= 0:
+                realized_ret = (
+                    (future_prices[last_idx] - current_price) / denom_price * 100.0
+                    if np.isfinite(future_prices[last_idx]) and future_prices[last_idx] > 0
+                    else 0.0
+                )
+                swing_exit_return = float(
+                    np.clip(realized_ret, ACTIVE_CONFIG.ROI_CLIP_MIN, ACTIVE_CONFIG.ROI_CLIP_MAX)
+                )
+                swing_exit_minutes = (
+                    int(horizon_minutes_list[last_idx])
+                    if last_idx < len(horizon_minutes_list)
+                    else int((last_idx + 1) * step_minutes)
+                )
+            else:
+                swing_exit_return = 0.0
+                swing_exit_minutes = 0
+
+        if not np.isfinite(swing_peak_return):
+            swing_peak_return = 0.0
+        swing_peak_return = float(np.clip(swing_peak_return, ACTIVE_CONFIG.ROI_CLIP_MIN, ACTIVE_CONFIG.ROI_CLIP_MAX))
+        swing_capture_ratio = float(swing_exit_return / swing_peak_return) if swing_peak_return > 1e-6 else 0.0
+        swing_should_exit = bool(
+            swing_peak_return >= SWING_PROFIT_FLOOR_PCT and swing_exit_return >= SWING_MIN_REALIZED_PCT
+        )
+
+        # ROI from linked buy (if present) to swing exit
+        if linked_buy_row >= 0 and np.isfinite(linked_buy_price):
+            exit_price = current_price * (1 + swing_exit_return / 100.0)
+            buy_to_sell_return = float(
+                (exit_price - linked_buy_price) / max(abs(linked_buy_price), ROI_FLOOR_ABS_PRICE) * 100.0
+            )
+            delta_minutes = int(round((cur_ts - linked_buy_ts).total_seconds() / 60.0)) if pd.notna(linked_buy_ts) else 0
+            buy_to_sell_minutes = max(0, delta_minutes + int(swing_exit_minutes))
+        else:
+            buy_to_sell_return = float(swing_exit_return)
+            buy_to_sell_minutes = int(swing_exit_minutes)
+
         # Time to FIRST drawdown breach at magnitude thr_pct
         breach_idx = next((i for i, r in enumerate(future_returns, start=1) if r <= -thr_pct), 0)
         should_exit = breach_idx > 0
@@ -952,6 +1080,9 @@ def extract_sequences_from_new_kline(
             "hazard_event_index_30m": hazard_idx,
             "hazard_event_index_window": hazard_idx,
             "entry_price": float(current_price),
+            "linked_buy_row_id": int(linked_buy_row),
+            "linked_buy_timestamp": cur_ts if pd.notna(cur_ts) else pd.NaT,
+            "linked_buy_price": float(linked_buy_price) if np.isfinite(linked_buy_price) else np.nan,
 
             # Exit targets (negative is bad for a long)
             "best_exit_return_pct": adjusted_exit_return,  # most negative forward return + bonus when near unbreached resistance
@@ -963,7 +1094,16 @@ def extract_sequences_from_new_kline(
             "window_future_candles": int(len(future_prices)),
             "max_future_return_pct": float(np.max(future_returns_np) if future_returns_np.size else 0.0),
 
-            "should_exit_label": bool(should_exit),
+            # Use swing-based profit-taking as primary exit label; keep drawdown separately
+            "should_exit_label": bool(swing_should_exit),
+            "drawdown_should_exit_label": bool(should_exit),
+            "swing_should_exit_label": bool(swing_should_exit),
+            "swing_exit_return_pct": float(swing_exit_return),
+            "swing_exit_minutes": int(swing_exit_minutes),
+            "swing_peak_return_pct": float(swing_peak_return),
+            "swing_capture_ratio": float(swing_capture_ratio),
+            "buy_to_sell_return_pct": float(buy_to_sell_return),
+            "buy_to_sell_minutes": int(buy_to_sell_minutes),
 
             "stability_exit_minutes": int(stability_minutes),
             "stability_exit_return_pct": float(stability_return),
@@ -1081,8 +1221,13 @@ def main() -> None:
     M["base_row_id"] = np.arange(len(M), dtype=np.int64)
     M["is_augmented"] = 0
 
-    # Use stability return for ROI column but it's negative when harmful for a long.
-    roi_col = "stability_exit_return_pct"
+    # Use buy-to-sell ROI if present; else swing-based ROI; fallback to stability.
+    if "buy_to_sell_return_pct" in M.columns:
+        roi_col = "buy_to_sell_return_pct"
+    elif "swing_exit_return_pct" in M.columns:
+        roi_col = "swing_exit_return_pct"
+    else:
+        roi_col = "stability_exit_return_pct"
     enable_aug = args.augment or (not args.no_augment and len(M) > 0)
 
     X_base, A_base, M_base = X, A, M.copy()
