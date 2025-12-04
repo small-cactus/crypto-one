@@ -1383,6 +1383,21 @@ class ThresholdManager:
                 return cfg
         return None
 
+    def primary_tracker(self) -> Optional[TradeTracker]:
+        """
+        Return the tracker for the primary threshold profile (first in order).
+        Falls back to any available tracker if order/config is missing so live
+        calls remain resilient after dynamic reconfigurations.
+        """
+        for tid in self.order:
+            tracker = self.trackers.get(tid)
+            if tracker is not None:
+                return tracker
+        for tracker in self.trackers.values():
+            if tracker is not None:
+                return tracker
+        return None
+
     def on_signal(self, signal: SignalSnapshot) -> List[Dict[str, Any]]:
         events: List[Dict[str, Any]] = []
         for tid in self.order:
@@ -4054,9 +4069,9 @@ class LiveTradingSession:
         self.skip_testflight: bool = False
         self.device = ensure_device(args.device)
         LOGGER.info("Using device %s", self.device)
-        # Default SELL blend: 10% take-profit head, 90% hazard head.
-        self.sell_tp_weight = float(getattr(args, "sell_tp_weight", 0.1))
-        self.sell_hazard_weight = float(getattr(args, "sell_hazard_weight", 0.9))
+        # Default SELL blend: hazard-only (tp=0, hazard=1).
+        self.sell_tp_weight = float(getattr(args, "sell_tp_weight", 0.0))
+        self.sell_hazard_weight = float(getattr(args, "sell_hazard_weight", 1.0))
         LOGGER.info("SELL confidence blend → tp_weight=%.3f | hazard_weight=%.3f", self.sell_tp_weight, self.sell_hazard_weight)
 
         self.private_key = getattr(args, "private_key", None)
@@ -5765,9 +5780,13 @@ class LiveTradingSession:
             per_signal_start = time.perf_counter()
             if idx < required_hist - 1:
                 continue
+            primary_tracker = self.thresholds.primary_tracker()
+            active_entry_ts = None
+            if primary_tracker and primary_tracker.active is not None:
+                active_entry_ts = pd.to_datetime(primary_tracker.active.entry_time, utc=True)
+
             buy_entry = self._build_mode_sequence(fb_buy, candles_buy, idx)
-            sell_entry = self._build_mode_sequence(fb_sell, candles_sell, idx)
-            if buy_entry is None or sell_entry is None:
+            if buy_entry is None:
                 _log_timing(
                     f"Loop per-candle pipeline idx={idx} (skipped: insufficient window)",
                     time.perf_counter() - per_signal_start,
@@ -5778,6 +5797,36 @@ class LiveTradingSession:
 
             ts_val = pd.to_datetime(buy_entry[2]["timestamp"], utc=True).to_pydatetime()
             raw_window = self._build_price_window(candles_primary, idx, required_hist)
+
+            inf_start = time.perf_counter()
+            buy_preds = run_inference("buy", self.buy_model, buy_entry[0], buy_entry[1], self.device, batch_size=1)
+            buy_conf = float(torch.sigmoid(torch.from_numpy(buy_preds["logits"])).cpu().numpy().squeeze())
+
+            entry_ts_for_sell = active_entry_ts
+            if entry_ts_for_sell is None and buy_conf >= self.buy_threshold:
+                entry_ts_for_sell = pd.to_datetime(buy_entry[2]["timestamp"], utc=True)
+
+            sell_entry = self._build_mode_sequence(fb_sell, candles_sell, idx, entry_timestamp=entry_ts_for_sell)
+            if sell_entry is None:
+                _log_timing(
+                    f"Loop per-candle pipeline idx={idx} (skipped: insufficient window)",
+                    time.perf_counter() - per_signal_start,
+                    warn_threshold=5.0,
+                    logger=LOGGER,
+                )
+                continue
+
+            sell_preds = run_inference(
+                "sell",
+                self.sell_model,
+                sell_entry[0],
+                sell_entry[1],
+                self.device,
+                batch_size=1,
+                sell_tp_weight=self.sell_tp_weight,
+                sell_hazard_weight=self.sell_hazard_weight,
+            )
+
             signal_snapshot = self._score_sequences(
                 (buy_entry[0], buy_entry[1]),
                 (sell_entry[0], sell_entry[1]),
@@ -5785,6 +5834,9 @@ class LiveTradingSession:
                 sell_entry[2],
                 raw_window,
                 ts_val,
+                buy_preds=buy_preds,
+                sell_preds=sell_preds,
+                inference_elapsed=time.perf_counter() - inf_start,
             )
             allow_trading = True
             if self._startup_guard_active:
@@ -6005,27 +6057,34 @@ class LiveTradingSession:
         meta_sell: pd.Series,
         price_window: pd.DataFrame,
         ts_final: datetime,
+        *,
+        buy_preds: Optional[Dict[str, Any]] = None,
+        sell_preds: Optional[Dict[str, Any]] = None,
+        inference_elapsed: Optional[float] = None,
     ) -> SignalSnapshot:
         X_buy, A_buy = buy_seq
         X_sell, A_sell = sell_seq
-        inf_start = time.perf_counter()
-        buy_preds = run_inference("buy", self.buy_model, X_buy, A_buy, self.device, batch_size=1)
-        sell_preds = run_inference(
-            "sell",
-            self.sell_model,
-            X_sell,
-            A_sell,
-            self.device,
-            batch_size=1,
-            sell_tp_weight=self.sell_tp_weight,
-            sell_hazard_weight=self.sell_hazard_weight,
-        )
-        _log_timing(
-            "Inference (buy+sell)",
-            time.perf_counter() - inf_start,
-            warn_threshold=3.0,
-            logger=LOGGER,
-        )
+        if buy_preds is None or sell_preds is None:
+            inf_start = time.perf_counter()
+            buy_preds = run_inference("buy", self.buy_model, X_buy, A_buy, self.device, batch_size=1)
+            sell_preds = run_inference(
+                "sell",
+                self.sell_model,
+                X_sell,
+                A_sell,
+                self.device,
+                batch_size=1,
+                sell_tp_weight=self.sell_tp_weight,
+                sell_hazard_weight=self.sell_hazard_weight,
+            )
+            inference_elapsed = time.perf_counter() - inf_start
+        if inference_elapsed is not None:
+            _log_timing(
+                "Inference (buy+sell)",
+                inference_elapsed,
+                warn_threshold=3.0,
+                logger=LOGGER,
+            )
 
         buy_conf = float(torch.sigmoid(torch.from_numpy(buy_preds["logits"])).cpu().numpy().squeeze())
         sell_conf = float(torch.sigmoid(torch.from_numpy(sell_preds["logits"])).cpu().numpy().squeeze())
@@ -6080,6 +6139,7 @@ class LiveTradingSession:
         module,
         candles: pd.DataFrame,
         idx: int,
+        entry_timestamp: Optional[pd.Timestamp] = None,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, pd.Series]]:
         hist = module.NEW_HISTORY_CANDLES
         if idx < hist - 1:
@@ -6089,7 +6149,16 @@ class LiveTradingSession:
         window = candles.iloc[idx - hist + 1 : idx + 1].copy()
         features = window[module.NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
         entry_indicator = np.zeros((hist, 1), dtype=np.float32)
-        entry_indicator[-1, 0] = 1.0
+        if entry_timestamp is not None:
+            # Place the entry marker where the buy threshold was crossed if it's inside the window
+            ts_window = window["timestamp"].to_numpy()
+            pos = ts_window.searchsorted(entry_timestamp)
+            if 0 <= pos < len(ts_window):
+                entry_indicator[pos, 0] = 1.0
+            else:
+                entry_indicator[-1, 0] = 1.0
+        else:
+            entry_indicator[-1, 0] = 1.0
         seq = np.concatenate([features, entry_indicator], axis=1)
         X = seq[np.newaxis, :, np.newaxis, :]
 
@@ -7433,14 +7502,14 @@ def parse_args(argv: Optional[Iterable[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         "--sell-tp-weight",
         type=float,
-        default=0.1,
-        help="Blend weight for the take-profit head in SELL confidence (default: 0.1).",
+        default=0.0,
+        help="Blend weight for the take-profit head in SELL confidence (default: 0.0).",
     )
     parser.add_argument(
         "--sell-hazard-weight",
         type=float,
-        default=0.9,
-        help="Blend weight for the hazard head in SELL confidence (default: 0.9).",
+        default=1.0,
+        help="Blend weight for the hazard head in SELL confidence (default: 1.0).",
     )
     parser.add_argument(
         "--thresholds-path",
