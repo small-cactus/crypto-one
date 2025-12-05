@@ -1508,10 +1508,12 @@ def _build_inference_bundle(
 
     timestamps = pd.to_datetime(candles["timestamp"], utc=True)
 
-    support_window = getattr(module, "STRUCT_SUPPORT_WINDOW", hist)
-    start_idx = max(hist - 1, support_window - 1)
+    support_window = min(getattr(module, "STRUCT_SUPPORT_WINDOW", hist), len(candles))
     if eval_window is not None and eval_window > 0:
-        start_idx = max(start_idx, len(candles) - eval_window)
+        eval_window = min(eval_window, len(candles))
+        start_idx = max(hist - 1, len(candles) - eval_window)
+    else:
+        start_idx = max(hist - 1, support_window - 1)
     for idx in range(start_idx, len(candles)):
         window = candles.iloc[idx - hist + 1 : idx + 1]
         features = window[numeric_cols].to_numpy(np.float32)
@@ -1632,6 +1634,188 @@ def _zero_missing_live_fields_report(bundle: Bundle, module, fields: Iterable[st
     return "; ".join(notes)
 
 
+def _parse_us_date(value: str, *, end_of_day: bool) -> pd.Timestamp:
+    raw = value.strip()
+    formats = [
+        "%m/%d/%Y %I:%M %p",
+        "%m/%d/%Y %H:%M",
+        "%m/%d/%y %I:%M %p",
+        "%m/%d/%y %H:%M",
+        "%m/%d/%Y",
+        "%m/%d/%y",
+    ]
+    matched_fmt: Optional[str] = None
+    parsed: Optional[datetime] = None
+    for fmt in formats:
+        try:
+            parsed = datetime.strptime(raw, fmt)
+            matched_fmt = fmt
+            break
+        except ValueError:
+            continue
+    if parsed is None or matched_fmt is None:
+        raise ValueError(
+            f"Could not parse '{value}' as a US-formatted date (expected MM/DD/YYYY or MM/DD/YYYY HH:MM)."
+        )
+    if "H" not in matched_fmt and "I" not in matched_fmt:
+        if end_of_day:
+            parsed = parsed.replace(hour=23, minute=59, second=59, microsecond=999_999)
+        else:
+            parsed = parsed.replace(hour=0, minute=0, second=0, microsecond=0)
+    return pd.Timestamp(parsed, tz=timezone.utc)
+
+
+def _parse_unseen_range_spec(raw: Optional[str], granularity: int) -> Optional[Tuple[pd.Timestamp, pd.Timestamp]]:
+    if raw is None:
+        return None
+    text = str(raw).strip()
+    if not text:
+        return None
+    splitter = None
+    for delim in (" to ", " - ", "-"):
+        if delim in text:
+            splitter = delim
+            break
+    if splitter is None:
+        raise ValueError(
+            "Unseen range must be provided as 'start-end' in US format (e.g., 08/01/2024-08/05/2024)."
+        )
+    start_raw, end_raw = text.split(splitter, 1)
+    start_ts = _parse_us_date(start_raw, end_of_day=False)
+    end_ts = _parse_us_date(end_raw, end_of_day=True)
+    if end_ts <= start_ts:
+        raise ValueError("Unseen range end must be after the start.")
+    start_ts = start_ts.floor(f"{granularity}s")
+    end_ts = end_ts.ceil(f"{granularity}s")
+    return start_ts, end_ts
+
+
+def _fetch_binanceus_range(
+    *,
+    product: str,
+    granularity: int,
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+    timeout: int = 10,
+) -> pd.DataFrame:
+    import trading  # noqa: WPF001
+
+    if granularity != 900:
+        raise ValueError("Binance.US fetch supports only 15m (900s) granularity.")
+    start = pd.to_datetime(start_ts, utc=True)
+    end = pd.to_datetime(end_ts, utc=True)
+    if start >= end:
+        raise ValueError("start_ts must be earlier than end_ts for Binance.US range fetch.")
+
+    symbol = trading._binance_symbol(product)  # pylint: disable=protected-access
+    interval = "15m"
+    max_limit = 1500
+    rows: List[Dict[str, Any]] = []
+
+    current_start_ms = int(start.timestamp() * 1000)
+    end_ms = int(end.timestamp() * 1000)
+    step_ms = granularity * 1000
+
+    while current_start_ms < end_ms:
+        current_end_ms = min(end_ms, current_start_ms + step_ms * max_limit)
+        params = {
+            "symbol": symbol,
+            "interval": interval,
+            "startTime": current_start_ms,
+            "endTime": current_end_ms,
+            "limit": max_limit,
+        }
+        resp = requests.get("https://api.binance.us/api/v3/klines", params=params, timeout=timeout)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Binance.US range fetch failed: {resp.status_code} {resp.text}")
+        payload = resp.json()
+        if not isinstance(payload, list):
+            raise RuntimeError(f"Unexpected Binance.US payload for range fetch: {payload}")
+        if not payload:
+            current_start_ms = current_end_ms
+            continue
+
+        for raw in payload:
+            if len(raw) < 11:
+                continue
+            open_time_ms = int(raw[0])
+            close_time_ms = int(raw[6]) if len(raw) > 6 else open_time_ms + step_ms
+            ts = datetime.fromtimestamp(open_time_ms / 1000, tz=timezone.utc)
+            quote_volume = float(raw[7])
+            rows.append(
+                {
+                    "open_time": ts,
+                    "open": float(raw[1]),
+                    "high": float(raw[2]),
+                    "low": float(raw[3]),
+                    "close": float(raw[4]),
+                    "volume": float(raw[5]),
+                    "quote_asset_volume": quote_volume,
+                    "number_of_trades": float(raw[8]),
+                    "taker_buy_base_asset_volume": float(raw[9]),
+                    "taker_buy_quote_asset_volume": float(raw[10]),
+                    "close_time": datetime.fromtimestamp(close_time_ms / 1000, tz=timezone.utc),
+                    "symbol": product,
+                }
+            )
+
+        last_open = int(payload[-1][0])
+        current_start_ms = last_open + step_ms
+        if len(payload) < max_limit and current_start_ms < current_end_ms:
+            current_start_ms = current_end_ms
+
+    if not rows:
+        raise RuntimeError("Binance.US returned no candles for the requested range.")
+
+    df = pd.DataFrame(rows)
+    df.sort_values("open_time", inplace=True)
+    df.reset_index(drop=True, inplace=True)
+    return df
+
+
+def _download_unseen_range_candles(
+    product: str,
+    granularity: int,
+    support_window: int,
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+) -> pd.DataFrame:
+    fetch_start = start_ts - timedelta(seconds=granularity * support_window)
+    df = _fetch_binanceus_range(
+        product=product,
+        granularity=granularity,
+        start_ts=fetch_start,
+        end_ts=end_ts,
+    )
+    for col in (
+        "quote_asset_volume",
+        "number_of_trades",
+        "taker_buy_base_asset_volume",
+        "taker_buy_quote_asset_volume",
+        "symbol",
+    ):
+        if col not in df.columns:
+            df[col] = product if col == "symbol" else 0.0
+    df = df[
+        [
+            "open_time",
+            "open",
+            "high",
+            "low",
+            "close",
+            "volume",
+            "quote_asset_volume",
+            "number_of_trades",
+            "taker_buy_base_asset_volume",
+            "taker_buy_quote_asset_volume",
+            "symbol",
+        ]
+    ].copy()
+    df.sort_values("open_time", inplace=True)
+    df.reset_index(drop=True, inplace=True)
+    return df
+
+
 def build_unseen_inference_bundles(
     limit: int = 350,
     product: str = "SOL-USD",
@@ -1640,38 +1824,87 @@ def build_unseen_inference_bundles(
     trim_latest: bool = False,
     experiment2_zero_missing: bool = False,
     match_trading: bool = False,
+    date_range: Optional[Tuple[pd.Timestamp, pd.Timestamp]] = None,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
     support_window = 5000
-    history_needed = support_window + limit
-    print(header("Unseen Inference Mode"))
-    fetch_total = history_needed + 1  # allow trimming the most recent bar
-    print(
-        f"  • Fetching {fetch_total} candles via live pipeline (Binance.US tail + Bitfinex backbone fallback) "
-        f"for structural context and evaluation ({product}, {granularity}s)…"
-    )
-    import trading  # noqa: WPF001
+    import feature_builder_15m_buy as fb_buy  # noqa: WPF001
+    import feature_builder_15m_sell as fb_sell  # noqa: WPF001
 
-    raw = trading.download_recent_candles(
-        product=product,
-        granularity=granularity,
-        min_count=history_needed,
-        padding=60,
-        logger=None,
-        offline_source=None,
-        prefer_offline=False,
-    )
-    raw = raw.tail(fetch_total).reset_index(drop=True)
-    if len(raw) < history_needed:
-        raise RuntimeError(f"Downloaded only {len(raw)} candles; need {history_needed} for unseen inference.")
+    print(header("Unseen Inference Mode"))
+    trim_buffer = 1 if trim_latest else 0
+    eval_limit = limit
+    if date_range is None:
+        history_needed = support_window + eval_limit
+        fetch_total = history_needed + max(1, trim_buffer)  # allow trimming the most recent bar
+        print(
+            f"  • Fetching {fetch_total} candles via live pipeline (Binance.US tail + Bitfinex backbone fallback) "
+            f"for structural context and evaluation ({product}, {granularity}s)…"
+        )
+        import trading  # noqa: WPF001
+
+        raw = trading.download_recent_candles(
+            product=product,
+            granularity=granularity,
+            min_count=history_needed,
+            padding=60,
+            logger=None,
+            offline_source=None,
+            prefer_offline=False,
+        )
+        raw = raw.tail(fetch_total).reset_index(drop=True)
+        if len(raw) < history_needed:
+            raise RuntimeError(f"Downloaded only {len(raw)} candles; need {history_needed} for unseen inference.")
+        raw["open_time"] = pd.to_datetime(raw["open_time"], utc=True)
+    else:
+        range_start, range_end = date_range
+        print(
+            f"  • Fetching Binance.US candles for {range_start.isoformat()} → {range_end.isoformat()} "
+            f"with {support_window} bars of structural context ({product}, {granularity}s)…"
+        )
+        raw = _download_unseen_range_candles(
+            product,
+            granularity,
+            support_window,
+            range_start,
+            range_end,
+        )
+        if raw.empty:
+            raise RuntimeError("No candles downloaded for the requested unseen date range.")
+        raw["open_time"] = pd.to_datetime(raw["open_time"], utc=True)
+        range_mask = (raw["open_time"] >= range_start) & (raw["open_time"] <= range_end)
+        eval_limit = int(range_mask.sum())
+        if eval_limit <= 0:
+            raise RuntimeError(
+                f"No candles found inside the requested unseen range ({range_start} → {range_end})."
+            )
+        min_context = max(fb_buy.NEW_HISTORY_CANDLES, 1)
+        min_required = eval_limit + min_context + trim_buffer
+        if len(raw) < min_required:
+            raise RuntimeError(
+                f"Downloaded only {len(raw)} candles; need at least {min_required} "
+                f"to cover the requested range ({eval_limit} eval candles + {min_context} context"
+                f"{' +1 trim buffer' if trim_buffer else ''})."
+            )
+        support_possible = len(raw) - eval_limit - trim_buffer
+        support_effective = max(min_context, min(support_window, support_possible))
+        history_needed = eval_limit + support_effective
+        fetch_need = history_needed + trim_buffer
+        if len(raw) < fetch_need:
+            support_effective = max(min_context, len(raw) - eval_limit - trim_buffer)
+            history_needed = eval_limit + support_effective
+            fetch_need = history_needed + trim_buffer
+        if len(raw) < fetch_need:
+            raise RuntimeError(
+                f"Downloaded only {len(raw)} candles; need {fetch_need} to evaluate range "
+                f"{range_start} → {range_end} with structural context (support {support_effective})."
+            )
+        raw = raw.tail(fetch_need).reset_index(drop=True)
     raw["open_time"] = pd.to_datetime(raw["open_time"], utc=True)
     epochs = raw["open_time"].astype("int64") // 10**9
     tail_diffs = np.diff(epochs.to_numpy())
     if len(tail_diffs) >= 60 and not np.all(tail_diffs[-60:] == granularity):
         raise RuntimeError("Gaps detected within final 60-context window after merge; aborting.")
     print(f"  • Downloaded history: {len(raw)} candles. Spans {(len(raw) * granularity) / 3600:.2f} hours.")
-
-    import feature_builder_15m_buy as fb_buy  # noqa: WPF001
-    import feature_builder_15m_sell as fb_sell  # noqa: WPF001
 
     predictive_gen = _TRADING_PREDICTIVE_GENERATOR if match_trading else _LIVE_PREDICTIVE_GENERATOR
 
@@ -1705,7 +1938,7 @@ def build_unseen_inference_bundles(
     buy_candles = buy_candles.reset_index(drop=True)
     sell_candles = sell_candles.reset_index(drop=True)
 
-    eval_window = limit if match_trading else fb_buy.NEW_HISTORY_CANDLES
+    eval_window = eval_limit if (match_trading or date_range is not None) else fb_buy.NEW_HISTORY_CANDLES
     buy_bundle = _build_inference_bundle(
         fb_buy,
         buy_candles,
@@ -1746,6 +1979,7 @@ def build_unseen_bundles(
     *,
     experiment2_zero_missing: bool = False,
     match_trading: bool = False,
+    date_range: Optional[Tuple[pd.Timestamp, pd.Timestamp]] = None,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
     return build_unseen_inference_bundles(
         limit=limit,
@@ -1753,6 +1987,7 @@ def build_unseen_bundles(
         granularity=granularity,
         experiment2_zero_missing=experiment2_zero_missing,
         match_trading=match_trading,
+        date_range=date_range,
     )
 
 
@@ -2156,6 +2391,7 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         trim_latest=True,
         match_trading=bool(getattr(args, "experiment4", False)),
+        date_range=args.unseen_range,
     )
 
     print("Running buy model inference…")
@@ -6600,6 +6836,16 @@ def parse_args() -> argparse.Namespace:
         help="Candle granularity in seconds for unseen modes (default: 900 = 15 minutes).",
     )
     parser.add_argument(
+        "--unseen-range",
+        type=str,
+        default=None,
+        help=(
+            "Optional US-formatted date range for unseen modes, e.g. "
+            "'08/01/2024-08/05/2024' or '08/01/2024 12:00-08/02/2024 18:00'. "
+            "When omitted, the latest candles are used."
+        ),
+    )
+    parser.add_argument(
         "--experiment2",
         action="store_true",
         help="Zero out Coinbase-missing fields (number_of_trades, taker_buy_* ) after building live bundles.",
@@ -6672,6 +6918,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("--unseen and --unseen-inference are mutually exclusive.")
     if args.unseen_limit <= 0:
         parser.error("--unseen-limit must be positive.")
+    try:
+        args.unseen_range = _parse_unseen_range_spec(args.unseen_range, args.unseen_granularity)
+    except ValueError as exc:  # noqa: BLE001
+        parser.error(str(exc))
+    if args.unseen_range and not (args.unseen or args.unseen_inference):
+        parser.error("--unseen-range requires --unseen or --unseen-inference.")
     if args.grid_workers < 0:
         parser.error("--grid-workers must be >= 0")
     args.grid_workers = None if args.grid_workers == 0 else args.grid_workers
@@ -6749,6 +7001,7 @@ def main() -> None:
             experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
             trim_latest=True,
             match_trading=bool(getattr(args, "experiment4", False)),
+            date_range=args.unseen_range,
         )
         stage.end(
             f"buy {buy_bundle_override.X.shape[0]:,} | sell {sell_bundle_override.X.shape[0]:,} sequences"
