@@ -791,21 +791,9 @@ def extract_sequences_from_new_kline(
 
     setup_bin_df, setup_cont_df = compute_setup_vectors(candles)
 
-    # Optional link to profitable buys
-    buy_meta: Optional[pd.DataFrame]
-    if BUY_META_PATH.exists():
-        raw_buy = pd.read_parquet(
-            BUY_META_PATH,
-            columns=["timestamp", "base_row_id", "entry_price", "should_enter_label", "max_future_return_pct"],
-        )
-        raw_buy["timestamp"] = pd.to_datetime(raw_buy["timestamp"], utc=True, errors="coerce")
-        buy_meta = raw_buy[
-            (raw_buy["should_enter_label"].astype(bool))
-            & (pd.to_numeric(raw_buy["max_future_return_pct"], errors="coerce") >= 1.0)
-        ].sort_values("timestamp").reset_index(drop=True)
-    else:
-        buy_meta = None
-
+    # For live-aligned inputs, do not embed historical buy markers (live data
+    # cannot supply them). Keep entry_indicator at the current bar.
+    buy_meta: Optional[pd.DataFrame] = None
     ts_values = candles["timestamp"].to_numpy()
 
     # Drawdown hazard: time to drop of bps
@@ -854,22 +842,7 @@ def extract_sequences_from_new_kline(
         buy_to_sell_return = 0.0
         buy_to_sell_minutes = 0
 
-        if buy_meta is not None and len(buy_meta):
-            idx = buy_meta["timestamp"].searchsorted(cur_ts, side="right") - 1
-            if idx >= 0:
-                buy_row = buy_meta.iloc[int(idx)]
-                linked_buy_row = int(buy_row["base_row_id"])
-                linked_buy_ts = buy_row["timestamp"]
-                linked_buy_price = float(buy_row["entry_price"])
-                buy_pos = ts_values.searchsorted(buy_row["timestamp"])
-                if seq_start <= buy_pos < seq_end:
-                    entry_indicator[buy_pos - seq_start, 0] = 1.0
-                else:
-                    entry_indicator[-1, 0] = 1.0
-            else:
-                entry_indicator[-1, 0] = 1.0
-        else:
-            entry_indicator[-1, 0] = 1.0
+        entry_indicator[-1, 0] = 1.0
 
         seq_tensor = np.concatenate([seq_features, entry_indicator], axis=1)
 
@@ -1054,8 +1027,10 @@ def extract_sequences_from_new_kline(
         no_higher_10 = bool(max_ret_10 <= NO_HIGHER_EPS_PCT)
 
         # Setup vectors at prediction time (t = seq_end)
-        setup_bin_target = setup_bin_df.iloc[seq_end].to_numpy(dtype=np.float32)
-        setup_cont_target = setup_cont_df.iloc[seq_end].to_numpy(dtype=np.float32)
+        # Align with live inference: use current bar's setup row, not the next.
+        setup_idx = max(seq_end - 1, 0)
+        setup_bin_target = setup_bin_df.iloc[setup_idx].to_numpy(dtype=np.float32)
+        setup_cont_target = setup_cont_df.iloc[setup_idx].to_numpy(dtype=np.float32)
 
         # Resistance-aware bonus: reward exits taken near the nearest resistance when that level is not breached later.
         res_price = float(candles.get("resistance_price_raw", pd.Series(dtype=np.float32)).iloc[seq_end - 1])

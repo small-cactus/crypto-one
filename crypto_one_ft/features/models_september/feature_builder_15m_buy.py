@@ -856,8 +856,11 @@ def extract_sequences_from_new_kline(
 
         quant_risk = compute_quantiles_and_barrier(future_returns_np, horizon_minutes_list, profit_threshold)
 
-        setup_bin_target = setup_bin_df.iloc[seq_end].to_numpy(dtype=np.float32)
-        setup_cont_target = setup_cont_df.iloc[seq_end].to_numpy(dtype=np.float32)
+        # Use the current bar's setup row (seq_end-1) so training inputs
+        # match live inference, which cannot look one bar ahead.
+        setup_idx = max(seq_end - 1, 0)
+        setup_bin_target = setup_bin_df.iloc[setup_idx].to_numpy(dtype=np.float32)
+        setup_cont_target = setup_cont_df.iloc[setup_idx].to_numpy(dtype=np.float32)
 
         meta: Dict[str, object] = {
             "mint": candles["mint"].iloc[seq_end - 1],

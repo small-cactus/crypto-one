@@ -1530,6 +1530,7 @@ def _build_inference_bundle(
     *,
     buy_candles: Optional[pd.DataFrame] = None,
     align_live_markers: bool = False,
+    use_next_setup: bool = False,
 ) -> Bundle:
     start_time = time.time()
     hist = module.NEW_HISTORY_CANDLES
@@ -1544,6 +1545,21 @@ def _build_inference_bundle(
     recent = getattr(module, "RECENT_ATTENTION_CANDLES", 0)
 
     timestamps = pd.to_datetime(candles["timestamp"], utc=True)
+
+    # Compute setup vectors once over the full history to match training-time
+    # rolling state (ADX/OBV/RSI/etc) while still being usable live. We reuse
+    # the current candle's setup row; optionally the next candle can be used
+    # when available (use_next_setup=True) to mirror the training extractor
+    # that attaches setup features from the entry bar immediately after the
+    # history window.
+    setup_bin_df: Optional[pd.DataFrame] = None
+    setup_cont_df: Optional[pd.DataFrame] = None
+    if hasattr(module, "compute_setup_vectors"):
+        try:
+            setup_bin_df, setup_cont_df = module.compute_setup_vectors(candles)
+        except Exception as exc:  # noqa: BLE001
+            print(c(f"⚠️  Failed to compute setup vectors for {mode} inference bundle: {exc}", YELLOW))
+            setup_bin_df, setup_cont_df = None, None
 
     support_window = min(getattr(module, "STRUCT_SUPPORT_WINDOW", hist), len(candles))
     if eval_window is not None and eval_window > 0:
@@ -1608,19 +1624,18 @@ def _build_inference_bundle(
         if align_live_markers and mode == "sell" and linked_buy_row_id is not None:
             meta["linked_buy_row_id"] = linked_buy_row_id
 
-        if hasattr(module, "compute_setup_vectors"):
+        if setup_bin_df is not None and setup_cont_df is not None:
+            setup_idx = idx + 1 if (use_next_setup and idx + 1 < len(setup_cont_df)) else idx
+            setup_idx = min(setup_idx, len(setup_cont_df) - 1)
             try:
-                setup_bin_df, setup_cont_df = module.compute_setup_vectors(window)
-                if not setup_cont_df.empty:
-                    cont_last = setup_cont_df.iloc[-1]
-                    for col in module.SETUP_CONT_BASE_COLS:
-                        meta[f"setup_cont_{col}"] = float(cont_last[col])
-                if not setup_bin_df.empty:
-                    bin_last = setup_bin_df.iloc[-1]
-                    for col in module.SETUP_BIN_BASE_COLS:
-                        meta[f"setup_bin_{col}"] = float(bin_last[col])
+                cont_row = setup_cont_df.iloc[setup_idx]
+                for col in module.SETUP_CONT_BASE_COLS:
+                    meta[f"setup_cont_{col}"] = float(cont_row[col])
+                bin_row = setup_bin_df.iloc[setup_idx]
+                for col in module.SETUP_BIN_BASE_COLS:
+                    meta[f"setup_bin_{col}"] = float(bin_row[col])
             except Exception as exc:  # noqa: BLE001
-                print(c(f"⚠️  Failed to compute setup vectors for {mode} inference window: {exc}", YELLOW))
+                print(c(f"⚠️  Failed to attach setup vectors at idx {setup_idx} for {mode}: {exc}", YELLOW))
 
         meta_rows.append(meta)
 
