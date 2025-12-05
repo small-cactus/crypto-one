@@ -1506,16 +1506,9 @@ def _build_inference_bundle(
             "base_row_id": _timestamp_to_base_row_id(ts, granularity),
         }
 
-        next_idx = idx + 1
-        if next_idx < len(candles):
-            next_open_col = "open_raw" if "open_raw" in candles.columns else "open"
-            try:
-                next_open = float(candles[next_open_col].iloc[next_idx])
-            except Exception:
-                next_open = float(candles["open"].iloc[next_idx])
-            meta["entry_price"] = next_open
-        else:
-            meta["entry_price"] = float("nan")
+        # Training-consistent: entry price is the current bar's close (after trimming in-progress bar).
+        meta["entry_price"] = float(window.get("close_raw", window["close"]).iloc[-1])
+        meta["entry_price_source"] = "close"
 
         if hasattr(module, "compute_setup_vectors"):
             try:
@@ -1550,38 +1543,37 @@ def build_unseen_inference_bundles(
     limit: int = 350,
     product: str = "SOL-USD",
     granularity: int = 900,
+    *,
+    trim_latest: bool = False,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
     support_window = 5000
     history_needed = support_window + limit
     print(header("Unseen Inference Mode"))
     fetch_total = history_needed + 1  # allow trimming the most recent bar
-    print(f"  • Fetching {fetch_total} candles from Bitfinex ({product}, {granularity}s granularity) for structural context…")
-    bfx_raw = fetch_bitfinex_candles(limit=fetch_total, product=product, granularity=granularity)
-    if len(bfx_raw) < fetch_total:
-        raise RuntimeError(f"Bitfinex returned only {len(bfx_raw)} candles; need {fetch_total} (5k context + {limit} eval + buffer).")
-    print(f"  • Fetching {limit} latest candles from Coinbase for evaluation ({product}, {granularity}s)…")
-    cb_raw = fetch_coinbase_candles(limit=limit, product=product, granularity=granularity)
-    if len(cb_raw) < limit:
-        raise RuntimeError(f"Coinbase returned only {len(cb_raw)} candles; need {limit} for evaluation.")
+    print(
+        f"  • Fetching {fetch_total} candles via live pipeline (Binance.US tail + Bitfinex backbone fallback) "
+        f"for structural context and evaluation ({product}, {granularity}s)…"
+    )
+    import trading  # noqa: WPF001
 
-    # Merge: Bitfinex backbone, overwrite tail timestamps with Coinbase
-    bfx_raw = bfx_raw.copy()
-    bfx_raw["open_time"] = pd.to_datetime(bfx_raw["open_time"], utc=True)
-    cb_raw = cb_raw.copy()
-    cb_raw["open_time"] = pd.to_datetime(cb_raw["open_time"], utc=True)
-    combined = bfx_raw.set_index("open_time")
-    combined.update(cb_raw.set_index("open_time"))
-    combined = combined.reset_index().sort_values("open_time").reset_index(drop=True)
-    if len(combined) > history_needed:
-        combined = combined.tail(history_needed).reset_index(drop=True)
-
-    epochs = combined["open_time"].astype("int64") // 10**9
+    raw = trading.download_recent_candles(
+        product=product,
+        granularity=granularity,
+        min_count=history_needed,
+        padding=60,
+        logger=None,
+        offline_source=None,
+        prefer_offline=False,
+    )
+    raw = raw.tail(fetch_total).reset_index(drop=True)
+    if len(raw) < history_needed:
+        raise RuntimeError(f"Downloaded only {len(raw)} candles; need {history_needed} for unseen inference.")
+    raw["open_time"] = pd.to_datetime(raw["open_time"], utc=True)
+    epochs = raw["open_time"].astype("int64") // 10**9
     tail_diffs = np.diff(epochs.to_numpy())
     if len(tail_diffs) >= 60 and not np.all(tail_diffs[-60:] == granularity):
         raise RuntimeError("Gaps detected within final 60-context window after merge; aborting.")
-
-    raw = combined
-    print(f"  • Merged history: {len(raw)} candles (Bitfinex backbone + Coinbase tail). Spans {(len(raw) * granularity) / 3600:.2f} hours.")
+    print(f"  • Downloaded history: {len(raw)} candles. Spans {(len(raw) * granularity) / 3600:.2f} hours.")
 
     import feature_builder_15m_buy as fb_buy  # noqa: WPF001
     import feature_builder_15m_sell as fb_sell  # noqa: WPF001
@@ -1597,6 +1589,13 @@ def build_unseen_inference_bundles(
         predictive_generator=_LIVE_PREDICTIVE_GENERATOR,
     )
     sell_candles = fb_sell.normalize_new_kline_features(sell_candles)
+
+    # Optional: trim the in-progress candle (Coinbase supplies the current forming bar) for live-style unseen runs.
+    if trim_latest:
+        if len(buy_candles) > 0:
+            buy_candles = buy_candles.iloc[:-1].reset_index(drop=True)
+        if len(sell_candles) > 0:
+            sell_candles = sell_candles.iloc[:-1].reset_index(drop=True)
 
     if len(buy_candles) > history_needed:
         buy_candles = buy_candles.tail(history_needed)
@@ -2007,6 +2006,7 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         limit=args.unseen_limit,
         product=args.unseen_product,
         granularity=args.unseen_granularity,
+        trim_latest=True,
     )
 
     print("Running buy model inference…")
@@ -6563,6 +6563,7 @@ def main() -> None:
             limit=args.unseen_limit,
             product=args.unseen_product,
             granularity=args.unseen_granularity,
+            trim_latest=True,
         )
         stage.end(
             f"buy {buy_bundle_override.X.shape[0]:,} | sell {sell_bundle_override.X.shape[0]:,} sequences"

@@ -191,6 +191,7 @@ COINBASE_GRANULARITY = 900  # 15 minutes
 COINBASE_MAX_POINTS = 300
 COINBASE_TIMEOUT = 10
 BITFINEX_TIMEOUT = 10
+BINANCEUS_TIMEOUT = 10
 DEFAULT_HISTORY_MULTIPLIER = 4  # fetch 4× the context length for robust normalisation
 FEE_PERCENT_PER_SIDE = 0.10  # percent, matches evaluation script
 COINBASE_POST_CLOSE_DELAY = 60  # seconds after candle boundary before data appears
@@ -628,7 +629,7 @@ class ThresholdConfig:
 
 
 # --------------------------------------------------------------------------------------
-# Coinbase helpers
+# Coinbase / Binance helpers
 # --------------------------------------------------------------------------------------
 
 
@@ -711,6 +712,135 @@ def _fetch_coinbase_slice(
 def _bitfinex_symbol(product: str) -> str:
     base = product.replace("-", "").upper()
     return f"t{base}"
+
+
+def _binance_symbol(product: str) -> str:
+    # Binance.US uses e.g., SOLUSD / SOLUSDT (no dash).
+    return product.replace("-", "").upper()
+
+
+def _fetch_binanceus_slice(
+    *,
+    product: str,
+    limit: int,
+    granularity: int,
+    timeout: int = BINANCEUS_TIMEOUT,
+) -> pd.DataFrame:
+    """
+    Fetch klines from Binance.US to obtain trade counts and taker-buy volumes.
+    """
+    if granularity != 900:
+        raise ValueError("Binance.US fetch supports only 15m (900s) granularity.")
+    symbol = _binance_symbol(product)
+    url = "https://api.binance.us/api/v3/klines"
+    params = {"symbol": symbol, "interval": "15m", "limit": int(limit)}
+    resp = requests.get(url, params=params, timeout=timeout)
+    if resp.status_code != 200:
+        raise RuntimeError(f"Binance.US API returned {resp.status_code}: {resp.text}")
+    payload = resp.json()
+    if not isinstance(payload, list) or not payload:
+        raise RuntimeError("Binance.US response contained no candles.")
+
+    rows: List[Dict[str, Any]] = []
+    for raw in payload:
+        if len(raw) < 11:
+            continue
+        open_time_ms = int(raw[0])
+        close_time_ms = int(raw[6]) if len(raw) > 6 else open_time_ms + granularity * 1000
+        ts = datetime.fromtimestamp(open_time_ms / 1000, tz=timezone.utc)
+        quote_volume = float(raw[7])
+        rows.append(
+            {
+                "open_time": ts,
+                "open": float(raw[1]),
+                "high": float(raw[2]),
+                "low": float(raw[3]),
+                "close": float(raw[4]),
+                "volume": float(raw[5]),
+                "quote_asset_volume": quote_volume,
+                "number_of_trades": float(raw[8]),
+                "taker_buy_base_asset_volume": float(raw[9]),
+                "taker_buy_quote_asset_volume": float(raw[10]),
+                "close_time": datetime.fromtimestamp(close_time_ms / 1000, tz=timezone.utc),
+                "symbol": product,
+            }
+        )
+
+    if not rows:
+        raise RuntimeError("Binance.US response contained no usable candles.")
+
+    df = pd.DataFrame(rows)
+    df.sort_values("open_time", inplace=True)
+    df.reset_index(drop=True, inplace=True)
+    return df
+
+
+def _fetch_binanceus_history(
+    *,
+    product: str,
+    target: int,
+    granularity: int,
+    timeout: int = BINANCEUS_TIMEOUT,
+) -> pd.DataFrame:
+    """
+    Fetch a longer contiguous history from Binance.US by paging backward.
+    """
+    if granularity != 900:
+        raise ValueError("Binance.US fetch supports only 15m (900s) granularity.")
+    symbol = _binance_symbol(product)
+    interval = "15m"
+    max_limit = 1500  # Binance.US hard limit
+    rows: List[Dict[str, Any]] = []
+
+    end_time = int(time.time() // granularity * granularity * 1000)  # ms aligned to granularity
+    while len(rows) < target:
+        start_time = end_time - granularity * max_limit * 1000
+        params = {
+            "symbol": symbol,
+            "interval": interval,
+            "limit": max_limit,
+            "endTime": end_time,
+            "startTime": max(start_time, 0),
+        }
+        resp = requests.get("https://api.binance.us/api/v3/klines", params=params, timeout=timeout)
+        if resp.status_code != 200:
+            raise RuntimeError(f"Binance.US history fetch failed: {resp.status_code} {resp.text}")
+        payload = resp.json()
+        if not isinstance(payload, list) or not payload:
+            break
+        chunk: List[Dict[str, Any]] = []
+        for raw in payload:
+            if len(raw) < 11:
+                continue
+            ts = datetime.fromtimestamp(int(raw[0]) / 1000, tz=timezone.utc)
+            quote_volume = float(raw[7])
+            chunk.append(
+                {
+                    "open_time": ts,
+                    "open": float(raw[1]),
+                    "high": float(raw[2]),
+                    "low": float(raw[3]),
+                    "close": float(raw[4]),
+                    "volume": float(raw[5]),
+                    "quote_asset_volume": quote_volume,
+                    "number_of_trades": float(raw[8]),
+                    "taker_buy_base_asset_volume": float(raw[9]),
+                    "taker_buy_quote_asset_volume": float(raw[10]),
+                    "symbol": product,
+                }
+            )
+        rows = chunk + rows
+        if len(payload) < max_limit:
+            break
+        end_time = int(payload[0][0]) - granularity * 1000
+
+    if not rows:
+        raise RuntimeError("Binance.US response contained no usable candles for history fetch.")
+
+    df = pd.DataFrame(rows)
+    df.sort_values("open_time", inplace=True)
+    df.reset_index(drop=True, inplace=True)
+    return df
 
 
 def _fetch_bitfinex_slice(
@@ -923,32 +1053,50 @@ def download_recent_candles(
             limit=max(fb_buy.STRUCT_SUPPORT_WINDOW + 1, target + 1),
             granularity=granularity,
         )
+        if logger:
+            _log_timing(
+                "Bitfinex backbone download",
+                time.perf_counter() - bitfinex_start,
+                rows=len(raw),
+                warn_threshold=8.0,
+                logger=logger,
+            )
     except Exception as exc:  # noqa: BLE001
-        raise RuntimeError(f"Failed to fetch required 5,000 candles from Bitfinex: {exc}") from exc
-    if logger:
-        _log_timing(
-            "Bitfinex backbone download",
-            time.perf_counter() - bitfinex_start,
-            rows=len(raw),
-            warn_threshold=8.0,
-            logger=logger,
+        if logger:
+            logger.warning("Bitfinex backbone fetch failed: %s — falling back to Binance.US history.", exc)
+        raw = _fetch_binanceus_history(
+            product=product,
+            target=max(fb_buy.STRUCT_SUPPORT_WINDOW + 1, target + 1),
+            granularity=granularity,
         )
 
     if len(raw) < fb_buy.STRUCT_SUPPORT_WINDOW:
         raise RuntimeError(
-            f"Bitfinex returned only {len(raw)} candles (need {fb_buy.STRUCT_SUPPORT_WINDOW}). Aborting."
+            f"Backbone source returned only {len(raw)} candles (need {fb_buy.STRUCT_SUPPORT_WINDOW}). Aborting."
         )
 
-    # Replace the most recent segment with Coinbase candles to ensure context history uses Coinbase.
+    # Replace the most recent segment with Binance.US candles to capture trade-count/taker-buy fields.
     cb_slice_start = time.perf_counter()
-    cb_recent = _fetch_coinbase_slice(
-        product=product,
-        limit=COINBASE_REPLACEMENT_ROWS,
-        granularity=granularity,
-        timeout=COINBASE_TIMEOUT,
-    )
+    try:
+        cb_recent = _fetch_binanceus_slice(
+            product=product,
+            limit=COINBASE_REPLACEMENT_ROWS,
+            granularity=granularity,
+            timeout=BINANCEUS_TIMEOUT,
+        )
+        source_label = "Binance.US"
+    except Exception as exc:  # noqa: BLE001
+        if logger:
+            logger.warning("Binance.US replacement slice failed: %s — falling back to Coinbase.", exc)
+        cb_recent = _fetch_coinbase_slice(
+            product=product,
+            limit=COINBASE_REPLACEMENT_ROWS,
+            granularity=granularity,
+            timeout=COINBASE_TIMEOUT,
+        )
+        source_label = "Coinbase"
     _log_timing(
-        f"Coinbase replacement slice (last {COINBASE_REPLACEMENT_ROWS})",
+        f"{source_label} replacement slice (last {COINBASE_REPLACEMENT_ROWS})",
         time.perf_counter() - cb_slice_start,
         rows=len(cb_recent) if cb_recent is not None else None,
         warn_threshold=5.0,
@@ -3356,6 +3504,13 @@ class ExecutionManager:
             size = trade.exit_size_sol or trade.entry_size_sol or self.trade_size_sol or 0.0
             trade.exit_notional_usd = (trade.exit_fill_price or exit_reference) * size if size else None
         trade.realized_pnl_sol, trade.realized_pnl_pct = self._compute_realized(trade)
+        # Override realized PnL with wallet delta when available (more reliable).
+        if trade.equity_at_entry_usd:
+            wallet = self.wallet_status(price_usd=fill_price, force_refresh=False)
+            if wallet and wallet.get("total_value_usd") is not None:
+                delta = wallet["total_value_usd"] - trade.equity_at_entry_usd
+                trade.realized_pnl_usd = delta
+                trade.realized_pnl_pct = (delta / trade.equity_at_entry_usd) * 100.0 if trade.equity_at_entry_usd else trade.realized_pnl_pct
         if trade.realized_pnl_pct is not None:
             previous_sim = trade.net_return_pct if trade.net_return_pct is not None else 0.0
             trade.simulated_real_diff_pct = trade.realized_pnl_pct - previous_sim
@@ -3641,42 +3796,62 @@ class ExecutionManager:
         finally:
             self.jupiter.slippage_bps = previous
 
-    def retry_pending_orders(self) -> None:
+    def retry_pending_orders(self) -> List[Dict[str, Any]]:
+        """
+        Continuously retry any pending live entries/exits until they succeed.
+        Uses a backoff window but never stops scheduling retries until success.
+        """
+        events: List[Dict[str, Any]] = []
         if not self.real_trading_enabled or self.jupiter is None:
-            return
+            return events
         now = time.time()
         for trade in list(self.session.thresholds.active_trades()):
             if not trade.entry_live_filled:
-                if trade.next_entry_retry_ts and now >= trade.next_entry_retry_ts:
-                    snapshot = trade.entry_snapshot or self.session.last_snapshot
-                    if snapshot is None:
-                        continue
-                    self._reset_pending_budget_state(snapshot)
-                    LOGGER.info(
-                        "Retrying live entry for %s #%s (attempt %s).",
+                due = trade.next_entry_retry_ts is None or now >= trade.next_entry_retry_ts
+                if not due:
+                    continue
+                snapshot = trade.entry_snapshot or self.session.last_snapshot
+                if snapshot is None:
+                    # Reschedule immediately until a snapshot exists.
+                    trade.next_entry_retry_ts = time.time() + self.entry_retry_interval
+                    continue
+                self._reset_pending_budget_state(snapshot)
+                LOGGER.info(
+                    "Retrying live entry for %s #%s (attempt %s).",
+                    trade.profile_label,
+                    trade.index,
+                    trade.entry_retry_count + 1,
+                )
+                success, note = self._handle_entry(trade, snapshot)
+                if success:
+                    trade.entry_live_filled = True
+                    trade.next_entry_retry_ts = None
+                    LOGGER.info("Entry retry for %s #%s succeeded.", trade.profile_label, trade.index)
+                    events.append(
+                        {
+                            "kind": "open",
+                            "message": f"[{trade.profile_label}] Entry retry for trade #{trade.index} succeeded.",
+                            "profile_id": trade.profile_id,
+                            "profile_label": trade.profile_label,
+                            "trade": trade,
+                        }
+                    )
+                else:
+                    trade.next_entry_retry_ts = time.time() + self.entry_retry_interval
+                    LOGGER.warning(
+                        "Entry retry for %s #%s failed (%s); next attempt in %.0fs.",
                         trade.profile_label,
                         trade.index,
-                        trade.entry_retry_count + 1,
+                        note,
+                        self.entry_retry_interval,
                     )
-                    success, note = self._handle_entry(trade, snapshot)
-                    if success:
-                        trade.entry_live_filled = True
-                        trade.next_entry_retry_ts = None
-                        LOGGER.info("Entry retry for %s #%s succeeded.", trade.profile_label, trade.index)
-                    else:
-                        trade.next_entry_retry_ts = time.time() + self.entry_retry_interval
-                        LOGGER.warning(
-                            "Entry retry for %s #%s failed (%s); next attempt in %.0fs.",
-                            trade.profile_label,
-                            trade.index,
-                            note,
-                            self.entry_retry_interval,
-                        )
             elif trade.exit_pending or (trade.next_exit_retry_ts and now >= trade.next_exit_retry_ts):
-                if trade.next_exit_retry_ts and now < trade.next_exit_retry_ts:
+                due = trade.next_exit_retry_ts is None or now >= trade.next_exit_retry_ts
+                if not due:
                     continue
                 snapshot = trade.exit_snapshot or self.session.last_snapshot
                 if snapshot is None:
+                    trade.next_exit_retry_ts = time.time() + self.exit_retry_interval
                     continue
                 LOGGER.info(
                     "Retrying live exit for %s #%s (attempt %s).",
@@ -3690,6 +3865,15 @@ class ExecutionManager:
                     trade.next_exit_retry_ts = None
                     trade.exit_snapshot = None
                     LOGGER.info("Exit retry for %s #%s succeeded.", trade.profile_label, trade.index)
+                    events.append(
+                        {
+                            "kind": "close",
+                            "message": f"[{trade.profile_label}] Exit retry for trade #{trade.index} succeeded.",
+                            "profile_id": trade.profile_id,
+                            "profile_label": trade.profile_label,
+                            "trade": trade,
+                        }
+                    )
                 else:
                     trade.exit_pending = True
                     trade.exit_snapshot = snapshot
@@ -3701,6 +3885,8 @@ class ExecutionManager:
                         note,
                         self.exit_retry_interval,
                     )
+        return events
+        return events
 
     def emergency_liquidate(
         self, *, reserve_usd: float = 10.0, price_hint: Optional[float] = None
@@ -5678,18 +5864,35 @@ class LiveTradingSession:
         signal.signal(signal.SIGTERM, self._handle_stop)
 
     def _append_setup_features_live(self, X: np.ndarray, setup_info: Dict[str, Any], meta: pd.Series) -> np.ndarray:
-        cont_cols = setup_info.get("cont_columns")
-        if not cont_cols:
+        mode = (setup_info.get("mode") or "").lower()
+        use_bin = mode == "sell"
+        bin_cols = list(setup_info.get("bin_columns", []) or []) if use_bin else []
+        cont_cols = list(setup_info.get("cont_columns", []) or [])
+        if not bin_cols and not cont_cols:
             return X
 
-        mean_arr = np.asarray(setup_info.get("cont_mean", np.zeros(len(cont_cols))), dtype=np.float32)
-        std_arr = np.asarray(setup_info.get("cont_std", np.ones(len(cont_cols))), dtype=np.float32)
-        std_arr = np.where(np.abs(std_arr) < 1e-6, 1.0, std_arr)
+        bin_vals = np.array([meta.get(col, 0.0) for col in bin_cols], dtype=np.float32) if bin_cols else None
 
-        values = np.array([meta.get(col, 0.0) for col in cont_cols], dtype=np.float32)
-        normalized = np.clip((values - mean_arr) / std_arr, -10.0, 10.0)
+        cont_vals: Optional[np.ndarray]
+        if cont_cols:
+            mean_arr = np.asarray(setup_info.get("cont_mean", np.zeros(len(cont_cols))), dtype=np.float32)
+            std_arr = np.asarray(setup_info.get("cont_std", np.ones(len(cont_cols))), dtype=np.float32)
+            std_arr = np.where(np.abs(std_arr) < 1e-6, 1.0, std_arr)
+            raw_vals = np.array([meta.get(col, 0.0) for col in cont_cols], dtype=np.float32)
+            cont_vals = np.clip((raw_vals - mean_arr) / std_arr, -10.0, 10.0)
+        else:
+            cont_vals = None
 
-        setup_feat = normalized[np.newaxis, np.newaxis, np.newaxis, :]
+        parts = []
+        if bin_vals is not None:
+            parts.append(bin_vals.astype(np.float32, copy=False))
+        if cont_vals is not None:
+            parts.append(cont_vals.astype(np.float32, copy=False))
+        if not parts:
+            return X
+        setup_flat = np.concatenate(parts, dtype=np.float32) if len(parts) > 1 else parts[0]
+
+        setup_feat = setup_flat[np.newaxis, np.newaxis, np.newaxis, :]
         setup_feat = np.repeat(setup_feat, X.shape[1], axis=1)
         setup_feat = np.repeat(setup_feat, X.shape[2], axis=2)
         return np.concatenate([X, setup_feat.astype(X.dtype)], axis=-1)
@@ -5752,6 +5955,14 @@ class LiveTradingSession:
 
         if self.last_timestamp is None and not processed:
             return max(5.0, self.post_close_poll)
+
+        # If we failed to process a new candle after the boundary + buffer, poll aggressively.
+        if (
+            not processed
+            and self.last_timestamp is not None
+            and now >= (self.last_timestamp + timedelta(seconds=self.args.granularity + self.post_close_buffer))
+        ):
+            return max(self.post_close_poll, 1.0)
 
         if processed or self.next_poll_ready is None:
             reference = self.last_timestamp or now
@@ -5982,7 +6193,9 @@ class LiveTradingSession:
         if snapshots and self.dynamic_threshold_mode:
             self._maybe_refresh_dynamic_thresholds(snapshots[-1])
 
-        self.execution_manager.retry_pending_orders()
+        retry_events = self.execution_manager.retry_pending_orders()
+        for event in retry_events:
+            events.append({"timestamp": datetime.now(timezone.utc), **event})
 
         if snapshots:
             self.idle_cycles = 0
@@ -6187,9 +6400,8 @@ class LiveTradingSession:
         buy_fill = float(meta_buy.get("entry_price", float("nan")))
         if not np.isfinite(buy_fill):
             buy_fill = float(meta_buy.get("close_price", price_window["close"].iloc[-1]))
-        sell_fill = float(meta_sell.get("entry_price", float("nan")))
-        if not np.isfinite(sell_fill):
-            sell_fill = float(meta_sell.get("close_price", price_window["close"].iloc[-1]))
+        # Training-consistent: sell entry price is the current bar close of the sell window.
+        sell_fill = float(meta_sell.get("close_price", price_window["close"].iloc[-1]))
 
         snapshot = SignalSnapshot(
             timestamp=ts_final,
@@ -6256,6 +6468,15 @@ class LiveTradingSession:
             if len(finite_diffs) > 0:
                 step_ns = int(np.median(finite_diffs))
 
+        # Enforce the same minimum in-window volatility used during training.
+        price_series = window["close_raw"] if "close_raw" in window.columns else window["close"]
+        mean_price = float(np.nanmean(price_series))
+        price_span = float(np.nanmax(price_series) - np.nanmin(price_series)) if len(price_series) else 0.0
+        range_bps = (price_span / mean_price * 10000.0) if mean_price > 0 else 0.0
+        min_range_bps = float(getattr(module, "MIN_WINDOW_RANGE_BPS", getattr(module, "DEFAULT_MIN_WINDOW_RANGE_BPS", 5.0)))
+        if not np.isfinite(range_bps) or range_bps < min_range_bps:
+            return None
+
         features = window[module.NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
         entry_indicator = np.zeros((hist, 1), dtype=np.float32)
         entry_idx: Optional[int] = None
@@ -6266,36 +6487,16 @@ class LiveTradingSession:
             if matches.size:
                 entry_idx = int(matches[0])
             elif step_ns:
-                # Common live case: buy candle is one step behind the newest bar.
+                # Common live case: buy candle is one step behind the newest bar (we trim the in-progress bar).
                 expected_prev = finite_ts[-1] - step_ns if len(finite_ts) else None
                 if expected_prev is not None and abs(entry_val - expected_prev) <= max(step_ns // 4, 1):
                     entry_idx = len(ts_values) - 2 if len(ts_values) >= 2 else None
-            if entry_idx is None and finite_ts.size:
-                finite_indices = np.nonzero(finite_mask)[0]
-                finite_min = finite_ts.min()
-                finite_max = finite_ts.max()
-                if entry_val < finite_min:
-                    # Entry candle fell off the window; pin to oldest bar.
-                    entry_idx = 0
-                    if module is fb_sell:
-                        LOGGER.warning(
-                            "Sell entry candle %s is older than window start %s; pinning label to oldest candle.",
-                            entry_ts,
-                            ts_series.iloc[0],
-                        )
-                elif entry_val > finite_max:
-                    # Future/unknown timestamp — pin to newest closed candle.
-                    entry_idx = len(ts_values) - 1
-                else:
-                    # Within window but not exact; snap to nearest timestamp.
-                    nearest_local = int(np.argmin(np.abs(finite_ts - entry_val)))
-                    entry_idx = int(finite_indices[nearest_local])
+            # Training-consistent fallback: place on the last timestep of the window.
             if entry_idx is None:
-                # Ultimate fallback: keep existing behaviour (newest) for buys, oldest for sells.
-                entry_idx = len(ts_values) - 1 if module is fb_sell else len(ts_values) - 1
+                entry_idx = hist - 1
             entry_indicator[entry_idx, 0] = 1.0
         else:
-            # Before a buy label exists, default sell marker to the most recent fully closed candle (one back).
+            # Before a buy label exists, default sell marker to the most recent fully closed candle (last timestep).
             entry_idx = hist - 1
             entry_indicator[entry_idx, 0] = 1.0
 
@@ -6326,12 +6527,16 @@ class LiveTradingSession:
             "close_price": float(window.get("close_raw", window["close"]).iloc[-1]),
             "volume_raw": float(window.get("quote_asset_volume_raw", window["quote_asset_volume"]).iloc[-1]),
             "base_row_id": self._timestamp_to_base_row_id(ts),
-            "entry_price": next_open,
-            "entry_price_source": "next_open" if np.isfinite(next_open) else "close",
+            # Training-consistent: entry price is the current bar's close (after trimming live in-progress bar).
+            "entry_price": float(window.get("close_raw", window["close"]).iloc[-1]),
+            "entry_price_source": "close",
         }
         if entry_idx is not None:
             meta_dict["entry_marker_ts"] = ts_series.iloc[entry_idx]
             meta_dict["entry_marker_idx"] = entry_idx
+            # Align sells to buys similarly to training metadata.
+            if module is fb_sell:
+                meta_dict["linked_buy_row_id"] = self._timestamp_to_base_row_id(ts_series.iloc[entry_idx])
 
         if hasattr(module, "compute_setup_vectors"):
             try:
@@ -6350,19 +6555,25 @@ class LiveTradingSession:
         setup_info = self.buy_bundle.setup_info if module is fb_buy else self.sell_bundle.setup_info
         record_features = bool(getattr(self.args, "oneshot", False))
         cont_cols: List[str] = []
+        bin_cols: List[str] = []
         if setup_info:
             cont_cols = list(setup_info.get("cont_columns", []) or [])
+            if (setup_info.get("mode") or "").lower() == "sell":
+                bin_cols = list(setup_info.get("bin_columns", []) or [])
         feature_names: Optional[List[str]] = None
         raw_dump: Optional[OrderedDict[str, float]] = None
         if record_features:
             feature_names = list(module.NEW_KLINE_NUMERIC_COLUMNS)
             feature_names.append("entry_indicator")
+            if bin_cols:
+                feature_names.extend(bin_cols)
             if cont_cols:
                 feature_names.extend(cont_cols)
             raw_dump = self._build_raw_feature_dump(
                 module=module,
                 window=window,
                 cont_cols=cont_cols,
+                bin_cols=bin_cols,
                 meta=meta_dict,
             )
 
@@ -6393,12 +6604,23 @@ class LiveTradingSession:
         module,
         window: pd.DataFrame,
         cont_cols: List[str],
+        bin_cols: List[str],
         meta: Dict[str, Any],
     ) -> OrderedDict[str, float]:
         dump: OrderedDict[str, float] = OrderedDict()
         for col in module.NEW_KLINE_NUMERIC_COLUMNS:
             dump[col] = self._safe_number(self._extract_raw_feature_value(window, meta, col))
         dump["entry_indicator"] = 1.0
+        for col in bin_cols:
+            source_keys = [col]
+            if not col.startswith("setup_bin_"):
+                source_keys.append(f"setup_bin_{col}")
+            value = None
+            for key in source_keys:
+                if key in meta:
+                    value = meta[key]
+                    break
+            dump[col] = self._safe_number(value)
         for col in cont_cols:
             source_keys = [col]
             if not col.startswith("setup_cont_"):
