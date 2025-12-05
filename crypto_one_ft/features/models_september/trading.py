@@ -2424,6 +2424,9 @@ class ExecutionManager:
         self._wallet_cache = {"sol_balance": 0.0, "wsol_balance": 0.0, "usdc_balance": 0.0}
         self._wallet_cache_ts: float = 0.0
         self._wallet_cache_dirty: bool = True
+        # Live equity snapshots are delayed 30s after trades so RPC lag can settle.
+        self.wallet_refresh_delay = 30.0
+        self._next_wallet_refresh_ts: float = 0.0
 
     def initialise(self) -> None:
         if self.real_trading_enabled and self.jupiter:
@@ -2481,6 +2484,13 @@ class ExecutionManager:
                     if candle_ref and abs(candle_ref - fill) > 1e-9:
                         msg_parts.append(f"candle {candle_ref:.4f}")
                     event["message"] = " | ".join(msg_parts)
+                    if self.session is not None and hasattr(self.session, "profile_label_ts"):
+                        try:
+                            self.session.profile_label_ts[event["profile_id"]] = pd.to_datetime(
+                                trade.entry_time, utc=True
+                            ).to_pydatetime()
+                        except Exception:
+                            self.session.profile_label_ts[event["profile_id"]] = trade.entry_time
                 if not success:
                     event["failed"] = True
                     fail_reason = note or "live entry failed"
@@ -2623,6 +2633,24 @@ class ExecutionManager:
     def _invalidate_wallet_cache(self) -> None:
         self._wallet_cache = None
         self._wallet_cache_ts = 0.0
+        self._wallet_cache_dirty = True
+        self._next_wallet_refresh_ts = 0.0
+
+    def _schedule_wallet_refresh_delay(self, *, reason: Optional[str] = None) -> None:
+        """
+        Defer the next RPC balance refresh so post-trade equity snapshots wait for RPC
+        settlement. Swap responses update the cache immediately; the RPC poll is delayed.
+        """
+        if not self.real_trading_enabled:
+            return
+        target = time.time() + self.wallet_refresh_delay
+        # Only push the window forward; do not shorten an existing delay.
+        if target > self._next_wallet_refresh_ts:
+            self._next_wallet_refresh_ts = target
+        # Ensure the next refresh actually re-queries RPC once delay expires.
+        self._wallet_cache_dirty = True
+        if reason:
+            LOGGER.debug("Wallet refresh delayed %.0fs after %s", self.wallet_refresh_delay, reason)
 
     def spot_price_usd(self, *, price_hint: Optional[float] = None, force_refresh: bool = False) -> Optional[float]:
         """
@@ -3257,8 +3285,16 @@ class ExecutionManager:
             )
             if response:
                 txid = response.get("signature")
-                out_amount = response.get("out_amount", 0) / USDC_DECIMALS
-                in_amount = response.get("in_amount", 0) / LAMPORTS_PER_SOL
+                raw_out = response.get("out_amount", 0)
+                raw_in = response.get("in_amount", 0)
+                try:
+                    out_amount = float(raw_out) / USDC_DECIMALS
+                except Exception:
+                    out_amount = 0.0
+                try:
+                    in_amount = float(raw_in) / LAMPORTS_PER_SOL
+                except Exception:
+                    in_amount = 0.0
                 if in_amount:
                     trade.exit_size_sol = in_amount
                 if in_amount:
@@ -3430,11 +3466,17 @@ class ExecutionManager:
             for line in lines:
                 handle.write(f"{line}\n")
 
-    def wallet_status(self, price_usd: Optional[float] = None, *, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
+    def wallet_status(
+        self,
+        price_usd: Optional[float] = None,
+        *,
+        force_refresh: bool = False,
+        bypass_delay: bool = False,
+    ) -> Optional[Dict[str, Any]]:
         if not self.real_trading_enabled or self.jupiter is None:
             return None
         now = time.time()
-        cached = None
+        cached = self._wallet_cache if self._wallet_cache is not None else None
         # Always prefer cached balances; RPC is only a fallback when cache is stale and explicitly requested.
         if (
             not force_refresh
@@ -3450,7 +3492,24 @@ class ExecutionManager:
         def _debug_only(msg: str, exc: Exception) -> None:
             LOGGER.debug("%s: %s", msg, exc)
 
-        if force_refresh or cached is None or self._wallet_cache_dirty or now - self._wallet_cache_ts >= self.wallet_cache_ttl:
+        delay_active = False
+        if not bypass_delay and self._next_wallet_refresh_ts:
+            remaining = self._next_wallet_refresh_ts - now
+            if remaining > 0:
+                delay_active = True
+                if force_refresh and cached is not None:
+                    LOGGER.debug(
+                        "Deferring wallet refresh for %.0fs post-trade; using cached balances.",
+                        remaining,
+                    )
+
+        allow_refresh = not delay_active or cached is None
+        if allow_refresh and (
+            force_refresh
+            or cached is None
+            or self._wallet_cache_dirty
+            or now - self._wallet_cache_ts >= self.wallet_cache_ttl
+        ):
             try:
                 sol_balance = float(self.jupiter.get_balance_sol())
             except Exception as exc:  # noqa: BLE001
@@ -3472,6 +3531,7 @@ class ExecutionManager:
             self._wallet_cache = cached
             self._wallet_cache_ts = now
             self._wallet_cache_dirty = False
+            self._next_wallet_refresh_ts = 0.0
         if cached is None:
             cached = {"sol_balance": sol_balance, "wsol_balance": wsol_balance, "usdc_balance": usdc_balance}
             self._wallet_cache = cached
@@ -3498,6 +3558,9 @@ class ExecutionManager:
         rate limits (they're plain RPC).
         """
         if not self.real_trading_enabled or self.jupiter is None:
+            return
+        if self._next_wallet_refresh_ts and time.time() < self._next_wallet_refresh_ts:
+            # Defer RPC polling until the post-trade delay elapses; cache already has swap amounts.
             return
         start = time.time()
         target = abs(expected_sol_delta)
@@ -3563,6 +3626,7 @@ class ExecutionManager:
         self._wallet_cache_ts = time.time()
         # Force a ground-truth refresh on next wallet_status so UI numbers come from RPC once the tx settles.
         self._wallet_cache_dirty = True
+        self._schedule_wallet_refresh_delay(reason="swap")
 
     def _compute_slippage_bps(self, retry_count: int) -> float:
         return min(self.base_slippage_bps + retry_count * self.slippage_step_bps, self.max_slippage_bps)
@@ -3608,34 +3672,35 @@ class ExecutionManager:
                             note,
                             self.entry_retry_interval,
                         )
-            elif trade.exit_pending:
-                if trade.next_exit_retry_ts and now >= trade.next_exit_retry_ts:
-                    snapshot = trade.exit_snapshot or self.session.last_snapshot
-                    if snapshot is None:
-                        continue
-                    LOGGER.info(
-                        "Retrying live exit for %s #%s (attempt %s).",
+            elif trade.exit_pending or (trade.next_exit_retry_ts and now >= trade.next_exit_retry_ts):
+                if trade.next_exit_retry_ts and now < trade.next_exit_retry_ts:
+                    continue
+                snapshot = trade.exit_snapshot or self.session.last_snapshot
+                if snapshot is None:
+                    continue
+                LOGGER.info(
+                    "Retrying live exit for %s #%s (attempt %s).",
+                    trade.profile_label,
+                    trade.index,
+                    trade.exit_retry_count + 1,
+                )
+                success, note = self._handle_exit(trade, snapshot)
+                if success:
+                    trade.exit_pending = False
+                    trade.next_exit_retry_ts = None
+                    trade.exit_snapshot = None
+                    LOGGER.info("Exit retry for %s #%s succeeded.", trade.profile_label, trade.index)
+                else:
+                    trade.exit_pending = True
+                    trade.exit_snapshot = snapshot
+                    trade.next_exit_retry_ts = time.time() + self.exit_retry_interval
+                    LOGGER.warning(
+                        "Exit retry for %s #%s failed (%s); next attempt in %.0fs.",
                         trade.profile_label,
                         trade.index,
-                        trade.exit_retry_count + 1,
+                        note,
+                        self.exit_retry_interval,
                     )
-                    success, note = self._handle_exit(trade, snapshot)
-                    if success:
-                        trade.exit_pending = False
-                        trade.next_exit_retry_ts = None
-                        trade.exit_snapshot = None
-                        LOGGER.info("Exit retry for %s #%s succeeded.", trade.profile_label, trade.index)
-                    else:
-                        trade.exit_pending = True
-                        trade.exit_snapshot = snapshot
-                        trade.next_exit_retry_ts = time.time() + self.exit_retry_interval
-                        LOGGER.warning(
-                            "Exit retry for %s #%s failed (%s); next attempt in %.0fs.",
-                            trade.profile_label,
-                            trade.index,
-                            note,
-                            self.exit_retry_interval,
-                        )
 
     def emergency_liquidate(
         self, *, reserve_usd: float = 10.0, price_hint: Optional[float] = None
@@ -3828,6 +3893,8 @@ class ExecutionManager:
                         "usdc_balance": base_usdc + (out_usd if out_usd is not None else 0.0),
                     }
                     self._wallet_cache_ts = time.time()
+                    self._wallet_cache_dirty = True
+                    self._schedule_wallet_refresh_delay(reason="emergency_exit")
                     status = None
                     try:
                         status = self.jupiter.await_signature_confirmation(sig, timeout=20.0)
@@ -4326,6 +4393,8 @@ class LiveTradingSession:
         self.latest_experiments_lines: List[str] = []
         self.latest_price_window: Optional[pd.DataFrame] = None
         self.latest_feature_window: Optional[pd.DataFrame] = None
+        # Per-profile mapping of sell-model buy-label timestamps for chart overlay.
+        self.profile_label_ts: Dict[str, Optional[datetime]] = {}
         if not self.real_mode_threshold_table:
             self.latest_threshold_lines = self._render_threshold_lines()
         self._threshold_prediction_cache: Optional[Tuple[EvalPredictions, EvalPredictions, pd.DataFrame]] = None
@@ -5608,9 +5677,6 @@ class LiveTradingSession:
         signal.signal(signal.SIGINT, self._handle_stop)
         signal.signal(signal.SIGTERM, self._handle_stop)
 
-        self.latest_price_window: Optional[pd.DataFrame] = None
-        self.latest_feature_window: Optional[pd.DataFrame] = None
-
     def _append_setup_features_live(self, X: np.ndarray, setup_info: Dict[str, Any], meta: pd.Series) -> np.ndarray:
         cont_cols = setup_info.get("cont_columns")
         if not cont_cols:
@@ -5780,6 +5846,15 @@ class LiveTradingSession:
             per_signal_start = time.perf_counter()
             if idx < required_hist - 1:
                 continue
+            fallback_ts = pd.to_datetime(timestamps[idx], utc=True, errors="coerce").to_pydatetime()
+            for pid, tracker in self.thresholds.trackers.items():
+                if tracker and tracker.active and tracker.active.entry_time:
+                    try:
+                        self.profile_label_ts[pid] = pd.to_datetime(tracker.active.entry_time, utc=True).to_pydatetime()
+                    except Exception:
+                        self.profile_label_ts[pid] = tracker.active.entry_time
+                else:
+                    self.profile_label_ts[pid] = fallback_ts
             primary_tracker = self.thresholds.primary_tracker()
             active_entry_ts = None
             if primary_tracker and primary_tracker.active is not None:
@@ -5815,6 +5890,14 @@ class LiveTradingSession:
                     logger=LOGGER,
                 )
                 continue
+            sell_marker_ts = sell_entry[2].get("entry_marker_ts")
+            if sell_marker_ts is not None and pd.notna(sell_marker_ts):
+                try:
+                    marker_dt = pd.to_datetime(sell_marker_ts, utc=True, errors="coerce").to_pydatetime()
+                    if primary_tracker is not None:
+                        self.profile_label_ts[primary_tracker.profile_id] = marker_dt
+                except Exception:
+                    pass
 
             sell_preds = run_inference(
                 "sell",
@@ -5864,6 +5947,15 @@ class LiveTradingSession:
             self.latest_price_window = raw_window
             self.latest_feature_window = compute_indicator_frame(raw_window)
             self.latest_threshold_lines = self._render_threshold_lines()
+            # Update per-profile label positions: active trades use entry_time, otherwise stick to latest closed candle.
+            for pid, tracker in self.thresholds.trackers.items():
+                if tracker.active and tracker.active.entry_time:
+                    try:
+                        self.profile_label_ts[pid] = pd.to_datetime(tracker.active.entry_time, utc=True).to_pydatetime()
+                    except Exception:
+                        self.profile_label_ts[pid] = tracker.active.entry_time
+                elif pid not in self.profile_label_ts or self.profile_label_ts[pid] is None:
+                    self.profile_label_ts[pid] = ts_val
             _log_timing(
                 f"Loop per-candle pipeline ts={ts_val.isoformat()}",
                 time.perf_counter() - per_signal_start,
@@ -6124,6 +6216,10 @@ class LiveTradingSession:
                 "sell_combined_prob": combined_prob,
                 "sell_tp_weight": self.sell_tp_weight,
                 "sell_hazard_weight": self.sell_hazard_weight,
+                "sell_entry_marker_ts": meta_sell.get("entry_marker_ts"),
+                "sell_entry_marker_idx": meta_sell.get("entry_marker_idx"),
+                "buy_entry_marker_ts": meta_buy.get("entry_marker_ts"),
+                "buy_entry_marker_idx": meta_buy.get("entry_marker_idx"),
             },
         )
         buy_dump = meta_buy.get("_feature_dump") if hasattr(meta_buy, "get") else None
@@ -6147,18 +6243,62 @@ class LiveTradingSession:
         if hasattr(module, "STRUCT_SUPPORT_WINDOW") and idx < module.STRUCT_SUPPORT_WINDOW - 1:
             return None
         window = candles.iloc[idx - hist + 1 : idx + 1].copy()
+        # Normalise timestamps to UTC for alignment checks.
+        window["timestamp"] = pd.to_datetime(window["timestamp"], utc=True, errors="coerce")
+        ts_series = window["timestamp"]
+        ts_values = ts_series.view("int64")
+        finite_mask = ts_values != pd.NaT.value
+        finite_ts = ts_values[finite_mask]
+        step_ns: Optional[int] = None
+        if len(finite_ts) > 1:
+            diffs = np.diff(finite_ts[-5:])
+            finite_diffs = diffs[np.isfinite(diffs)]
+            if len(finite_diffs) > 0:
+                step_ns = int(np.median(finite_diffs))
+
         features = window[module.NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
         entry_indicator = np.zeros((hist, 1), dtype=np.float32)
+        entry_idx: Optional[int] = None
         if entry_timestamp is not None:
-            # Place the entry marker where the buy threshold was crossed if it's inside the window
-            ts_window = window["timestamp"].to_numpy()
-            pos = ts_window.searchsorted(entry_timestamp)
-            if 0 <= pos < len(ts_window):
-                entry_indicator[pos, 0] = 1.0
-            else:
-                entry_indicator[-1, 0] = 1.0
+            entry_ts = pd.to_datetime(entry_timestamp, utc=True, errors="coerce")
+            entry_val = entry_ts.value
+            matches = np.nonzero(finite_mask & (ts_values == entry_val))[0]
+            if matches.size:
+                entry_idx = int(matches[0])
+            elif step_ns:
+                # Common live case: buy candle is one step behind the newest bar.
+                expected_prev = finite_ts[-1] - step_ns if len(finite_ts) else None
+                if expected_prev is not None and abs(entry_val - expected_prev) <= max(step_ns // 4, 1):
+                    entry_idx = len(ts_values) - 2 if len(ts_values) >= 2 else None
+            if entry_idx is None and finite_ts.size:
+                finite_indices = np.nonzero(finite_mask)[0]
+                finite_min = finite_ts.min()
+                finite_max = finite_ts.max()
+                if entry_val < finite_min:
+                    # Entry candle fell off the window; pin to oldest bar.
+                    entry_idx = 0
+                    if module is fb_sell:
+                        LOGGER.warning(
+                            "Sell entry candle %s is older than window start %s; pinning label to oldest candle.",
+                            entry_ts,
+                            ts_series.iloc[0],
+                        )
+                elif entry_val > finite_max:
+                    # Future/unknown timestamp — pin to newest closed candle.
+                    entry_idx = len(ts_values) - 1
+                else:
+                    # Within window but not exact; snap to nearest timestamp.
+                    nearest_local = int(np.argmin(np.abs(finite_ts - entry_val)))
+                    entry_idx = int(finite_indices[nearest_local])
+            if entry_idx is None:
+                # Ultimate fallback: keep existing behaviour (newest) for buys, oldest for sells.
+                entry_idx = len(ts_values) - 1 if module is fb_sell else len(ts_values) - 1
+            entry_indicator[entry_idx, 0] = 1.0
         else:
-            entry_indicator[-1, 0] = 1.0
+            # Before a buy label exists, default sell marker to the most recent fully closed candle (one back).
+            entry_idx = hist - 1
+            entry_indicator[entry_idx, 0] = 1.0
+
         seq = np.concatenate([features, entry_indicator], axis=1)
         X = seq[np.newaxis, :, np.newaxis, :]
 
@@ -6168,7 +6308,7 @@ class LiveTradingSession:
             attn[-recent:] = module.ATTN_RECENT_WEIGHT
         A = attn[np.newaxis, :, np.newaxis]
 
-        ts = window["timestamp"].iloc[-1]
+        ts = ts_series.iloc[-1]
         next_idx = idx + 1
         open_col = "open_raw" if "open_raw" in candles.columns else "open"
         next_open = float("nan")
@@ -6189,6 +6329,9 @@ class LiveTradingSession:
             "entry_price": next_open,
             "entry_price_source": "next_open" if np.isfinite(next_open) else "close",
         }
+        if entry_idx is not None:
+            meta_dict["entry_marker_ts"] = ts_series.iloc[entry_idx]
+            meta_dict["entry_marker_idx"] = entry_idx
 
         if hasattr(module, "compute_setup_vectors"):
             try:
@@ -6755,6 +6898,7 @@ class LiveTradingSession:
         step = span / max(levels - 1, 1)
 
         marker_lookup: Dict[datetime, str] = {}
+        label_counts: Dict[datetime, int] = {}
         markers_df = self.thresholds.markers_dataframe()
         for row in markers_df.itertuples(index=False):
             ts = getattr(row, "timestamp")
@@ -6770,6 +6914,13 @@ class LiveTradingSession:
             if current and current != symbol:
                 symbol = "✚"
             marker_lookup[ts_key] = symbol
+        for ts in self.profile_label_ts.values():
+            if ts is None:
+                continue
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            ts_key = ts.astimezone(timezone.utc).replace(second=0, microsecond=0)
+            label_counts[ts_key] = label_counts.get(ts_key, 0) + 1
 
         timestamps: List[datetime] = []
         candles: List[Tuple[float, float, float, float]] = []
@@ -6832,6 +6983,16 @@ class LiveTradingSession:
             else:
                 marker_cells.append(" ")
         marker_row = Text.from_markup(f"        ║ {' '.join(marker_cells)}")
+        label_cells: List[str] = []
+        for ts in timestamps:
+            count = label_counts.get(ts, 0)
+            if count <= 0:
+                label_cells.append(" ")
+            elif count == 1:
+                label_cells.append("[green]●[/]")
+            else:
+                label_cells.append(f"[green]●{count}[/]")
+        label_row = Text.from_markup(f"        ║ {' '.join(label_cells)}")
 
         first_ts = df["timestamp"].iloc[0].to_pydatetime()
         last_ts = df["timestamp"].iloc[-1].to_pydatetime()
@@ -6842,7 +7003,7 @@ class LiveTradingSession:
             f"[grey]{first_ts:%m-%d %H:%M} … {last_ts:%m-%d %H:%M}[/grey]"
         )
 
-        return grid_lines + [marker_row, range_line, times_line]
+        return grid_lines + [marker_row, label_row, range_line, times_line]
 
     def _build_display_info(
         self,
@@ -6892,7 +7053,7 @@ class LiveTradingSession:
         trade_lines = [
             f"[cyan]Profiles[/] {aggregate['profiles']} running",
             f"[cyan]Trades[/] total {aggregate['trades_total']} (closed {aggregate['trades_closed']} / open {aggregate['trades_open']})",
-            f"[cyan]PnL[/] ${aggregate.get('pnl_sum_usd', 0.0):+.2f} "
+            f"[cyan]PnL (sim)[/] ${aggregate.get('pnl_sum_usd', 0.0):+.2f} "
             f"({self._format_percent(aggregate.get('pnl_return_pct_usd', 0.0))}) | "
             f"[cyan]Avg[/] {self._format_percent(aggregate['pnl_avg_pct'])} | "
             f"[cyan]Sim[/] {self._format_percent(aggregate.get('pnl_sum_pct_sim', aggregate['pnl_sum_pct']))}",
@@ -6900,14 +7061,19 @@ class LiveTradingSession:
         ]
         if self.execution_manager.real_trading_enabled and self.session_start_equity_usd is not None:
             wallet_snap = self.execution_manager.wallet_status(
-                price_usd=spot_price, force_refresh=self.execution_manager._wallet_cache_dirty
+                price_usd=spot_price or last.close_price, force_refresh=False
             )
             if wallet_snap and wallet_snap.get("total_value_usd") is not None:
                 current_equity = wallet_snap["total_value_usd"]
                 delta_equity = current_equity - self.session_start_equity_usd
+                pnl_pct_wallet = (delta_equity / self.session_start_equity_usd) * 100.0 if self.session_start_equity_usd else 0.0
                 trade_lines.insert(
                     1,
                     f"[cyan]Equity[/] ${current_equity:,.2f} (Δ {delta_equity:+.2f} from start)",
+                )
+                trade_lines.insert(
+                    2,
+                    f"[cyan]PnL (wallet)[/] {self._format_percent(pnl_pct_wallet)} (delay-aware)",
                 )
         diff_real_sim = aggregate['pnl_sum_pct'] - aggregate.get('pnl_sum_pct_sim', aggregate['pnl_sum_pct'])
         trade_lines.append(f"[cyan]Δ Real−Sim[/] {self._format_percent(diff_real_sim)}")
@@ -6966,7 +7132,7 @@ class LiveTradingSession:
             f"[cyan]Next poll target[/] {eta:4.0f}s (candle {boundary:%H:%M} UTC +{int(self.post_close_buffer)}s)"
         )
         wallet_meta = self.execution_manager.wallet_status(
-            price_usd=spot_price or last.close_price, force_refresh=self.execution_manager._wallet_cache_dirty
+            price_usd=spot_price or last.close_price, force_refresh=False
         )
         meta_lines.append(
             self._format_trade_size_line(
