@@ -112,6 +112,8 @@ SNIPPET_ZERO_FEATURES = [
 EXPERIMENT_BUY_LOW_CONF_CUTOFF = 0.05
 _EXPERIMENT_BUY_LOW_CONF_ACTIVE: Optional[float] = None
 
+EXPERIMENT3_ENTRY_BLOCK = False  # When enabled, suppress buy entries if sell confidence already >= sell threshold.
+
 
 def _set_experiment_buy_low_cutoff(value: Optional[float]) -> None:
     """Store a sanitized low-confidence buy cutoff for experiment mode."""
@@ -696,6 +698,7 @@ def infer(
     sell_tp_weight: Optional[float] = None,
     sell_hazard_weight: Optional[float] = None,
     checkpoint_override: Optional[Path] = None,
+    experiment2_zero_missing: bool = False,
 ) -> Tuple[Predictions, Dict[str, Any], torch.nn.Module]:
     captured_logs: List[str] = []
 
@@ -728,6 +731,20 @@ def infer(
     _log(
         f"Architecture: hidden={getattr(model, 'hidden_dim', 'n/a')} | layers={layer_count} | heads={head_count if head_count is not None else 'n/a'}"
     )
+    if experiment2_zero_missing:
+        import feature_builder_15m_buy as fb_buy  # noqa: WPF001
+        import feature_builder_15m_sell as fb_sell  # noqa: WPF001
+
+        module = fb_buy if mode == "buy" else fb_sell
+        missing_fields = [
+            "number_of_trades",
+            "taker_buy_base_asset_volume",
+            "taker_buy_quote_asset_volume",
+        ]
+        _zero_missing_live_fields(bundle, module, missing_fields)
+        zero_notes = _zero_missing_live_fields_report(bundle, module, missing_fields)
+        print(f"Experiment2 enabled: zeroed missing live fields ({zero_notes})")
+
     inference_outputs = run_inference(
         mode,
         model,
@@ -968,6 +985,7 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
         bundle_override=buy_bundle,
         dtype=dtype,
         quiet=True,
+        experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
     )
 
     # Phase 1: sell inference for all checkpoints (no grid yet)
@@ -986,6 +1004,7 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
             sell_hazard_weight=args.sell_hazard_weight,
             checkpoint_override=ckpt,
             quiet=True,
+            experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         )
         sell_outputs.append((ckpt, sell_preds))
 
@@ -1539,12 +1558,48 @@ def _build_inference_bundle(
     return bundle
 
 
+def _zero_missing_live_fields(bundle: Bundle, module, fields: Iterable[str]) -> None:
+    """
+    Zero selected feature columns (and metadata) to mimic legacy Coinbase gaps.
+    Applies only to the base dynamic stream; setup features are left intact.
+    """
+    base_cols = list(module.NEW_KLINE_NUMERIC_COLUMNS) + ["entry_indicator"]
+    field_set = set(fields)
+    for name in field_set:
+        if name in bundle.metadata.columns:
+            bundle.metadata[name] = 0.0
+        try:
+            idx = base_cols.index(name)
+        except ValueError:
+            continue
+        bundle.X[..., idx] = 0.0
+
+
+def _zero_missing_live_fields_report(bundle: Bundle, module, fields: Iterable[str]) -> str:
+    base_cols = list(module.NEW_KLINE_NUMERIC_COLUMNS) + ["entry_indicator"]
+    notes: List[str] = []
+    for name in fields:
+        frac_zero = None
+        if name in base_cols:
+            try:
+                idx = base_cols.index(name)
+                frac_zero = float(np.mean(np.isclose(bundle.X[..., idx], 0.0)))
+            except Exception:
+                frac_zero = None
+        if frac_zero is not None:
+            notes.append(f"{name}=zero_frac{frac_zero:.3f}")
+        elif name in bundle.metadata.columns:
+            notes.append(f"{name}=metadata_zeroed")
+    return "; ".join(notes)
+
+
 def build_unseen_inference_bundles(
     limit: int = 350,
     product: str = "SOL-USD",
     granularity: int = 900,
     *,
     trim_latest: bool = False,
+    experiment2_zero_missing: bool = False,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
     support_window = 5000
     history_needed = support_window + limit
@@ -1612,6 +1667,15 @@ def build_unseen_inference_bundles(
     buy_bundle = _build_inference_bundle(fb_buy, buy_candles, granularity, "buy", eval_window=eval_window)
     sell_bundle = _build_inference_bundle(fb_sell, sell_candles, granularity, "sell", eval_window=eval_window)
 
+    if experiment2_zero_missing:
+        missing_fields = [
+            "number_of_trades",
+            "taker_buy_base_asset_volume",
+            "taker_buy_quote_asset_volume",
+        ]
+        _zero_missing_live_fields(buy_bundle, fb_buy, missing_fields)
+        _zero_missing_live_fields(sell_bundle, fb_sell, missing_fields)
+
     print(
         f"  • Generated inference sequences: buy {buy_bundle.X.shape[0]} | "
         f"sell {sell_bundle.X.shape[0]}"
@@ -1624,8 +1688,15 @@ def build_unseen_bundles(
     limit: int = 350,
     product: str = "SOL-USD",
     granularity: int = 900,
+    *,
+    experiment2_zero_missing: bool = False,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
-    return build_unseen_inference_bundles(limit=limit, product=product, granularity=granularity)
+    return build_unseen_inference_bundles(
+        limit=limit,
+        product=product,
+        granularity=granularity,
+        experiment2_zero_missing=experiment2_zero_missing,
+    )
 
 
 def load_full_dataset(path: Optional[Path]) -> Tuple[pd.DataFrame, Dict[str, Any]]:
@@ -2006,11 +2077,19 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         limit=args.unseen_limit,
         product=args.unseen_product,
         granularity=args.unseen_granularity,
+        experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         trim_latest=True,
     )
 
     print("Running buy model inference…")
-    buy_preds, _, _ = infer("buy", device, args.batch_size, bundle_override=buy_bundle, dtype=dtype)
+    buy_preds, _, _ = infer(
+        "buy",
+        device,
+        args.batch_size,
+        bundle_override=buy_bundle,
+        dtype=dtype,
+        experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
+    )
 
     print("Running sell model inference…")
     sell_preds, _, _ = infer(
@@ -2021,6 +2100,7 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         dtype=dtype,
         sell_tp_weight=args.sell_tp_weight,
         sell_hazard_weight=args.sell_hazard_weight,
+        experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
     )
 
     buy_aligned, sell_aligned = align_buy_sell(buy_preds, sell_preds)
@@ -2418,6 +2498,10 @@ def _simulate_trades(
         if buy_signal:
             stats["raw_entries"] += 1
         if entry is None and buy_signal:
+            if EXPERIMENT3_ENTRY_BLOCK and np.isfinite(sell_conf) and sell_conf >= sell_threshold:
+                stats.setdefault("entry_blocked_sell", 0)
+                stats["entry_blocked_sell"] += 1
+                continue
             if not np.isfinite(entry_price):
                 stats["entry_skipped_price"] += 1
                 continue
@@ -6298,6 +6382,11 @@ def parse_args() -> argparse.Namespace:
         help="When set to 1, also enter buys when confidence is <= 0.05 (sell logic unchanged).",
     )
     parser.add_argument(
+        "--experiment3",
+        action="store_true",
+        help="Apply live-style entry guard: block new buys if sell confidence is already above the sell threshold.",
+    )
+    parser.add_argument(
         "--sell-tp-weight",
         type=float,
         default=0.7,
@@ -6429,6 +6518,11 @@ def parse_args() -> argparse.Namespace:
         help="Candle granularity in seconds for unseen modes (default: 900 = 15 minutes).",
     )
     parser.add_argument(
+        "--experiment2",
+        action="store_true",
+        help="Zero out Coinbase-missing fields (number_of_trades, taker_buy_* ) after building live bundles.",
+    )
+    parser.add_argument(
         "--grid-workers",
         type=int,
         default=0,
@@ -6518,11 +6612,15 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    global EXPERIMENT3_ENTRY_BLOCK
+    EXPERIMENT3_ENTRY_BLOCK = bool(getattr(args, "experiment3", False))
     experiment_requested = getattr(args, "experiment", 0) == 1
     experiment_buy_below = EXPERIMENT_BUY_LOW_CONF_CUTOFF if experiment_requested else None
     _set_experiment_buy_low_cutoff(experiment_buy_below)
     device = ensure_device(args.device)
     print(c(f"Device → {device}", CYAN))
+    if EXPERIMENT3_ENTRY_BLOCK:
+        print(c("Experiment3 enabled: buy entries blocked when sell confidence already meets the exit threshold.", MAGENTA))
     if experiment_buy_below is not None:
         print(
             c(
@@ -6563,6 +6661,7 @@ def main() -> None:
             limit=args.unseen_limit,
             product=args.unseen_product,
             granularity=args.unseen_granularity,
+            experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
             trim_latest=True,
         )
         stage.end(
@@ -6584,6 +6683,7 @@ def main() -> None:
                 detail=f"{done:,}/{total:,} rows",
             ),
             dtype=precision_dtype,
+            experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         )
         stage.end(
             f"{len(buy_preds.metadata):,} rows • hidden {buy_model_info['hidden_dim']}×{buy_model_info['num_layers']}L"
@@ -6609,6 +6709,7 @@ def main() -> None:
             dtype=precision_dtype,
             sell_tp_weight=args.sell_tp_weight,
             sell_hazard_weight=args.sell_hazard_weight,
+            experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         )
         stage.end(
             f"{len(sell_preds.metadata):,} rows • hidden {sell_model_info['hidden_dim']}×{sell_model_info['num_layers']}L"
@@ -6713,6 +6814,7 @@ def main() -> None:
                 detail=f"{done:,}/{total:,} rows",
             ),
             dtype=precision_dtype,
+            experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         )
         stage.end(
             f"{len(buy_preds.metadata):,} rows • hidden {buy_model_info['hidden_dim']}×{buy_model_info['num_layers']}L"
@@ -6738,6 +6840,7 @@ def main() -> None:
             dtype=precision_dtype,
             sell_tp_weight=args.sell_tp_weight,
             sell_hazard_weight=args.sell_hazard_weight,
+            experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         )
         stage.end(
             f"{len(sell_preds.metadata):,} rows • hidden {sell_model_info['hidden_dim']}×{sell_model_info['num_layers']}L"
