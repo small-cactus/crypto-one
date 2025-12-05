@@ -278,8 +278,17 @@ if _PREDICTIVE_DATASET.exists():
         product_id="SOL-USD",
         allow_training=False,
     )
+    _TRADING_PREDICTIVE_GENERATOR = PredictiveFeatureGenerator(
+        min_days=3,
+        min_samples=5,
+        cache_size=8,
+        dataset_path=str(_PREDICTIVE_DATASET),
+        product_id="SOL-USD",
+        allow_training=True,
+    )
 else:
     _LIVE_PREDICTIVE_GENERATOR = PredictiveFeatureGenerator(min_days=3, min_samples=8, cache_size=8)
+    _TRADING_PREDICTIVE_GENERATOR = PredictiveFeatureGenerator(min_days=3, min_samples=5, cache_size=8)
 
 
 class ProgressStage:
@@ -973,9 +982,9 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
     total_steps = 3 + len(checkpoints) * 2
     stage = ProgressStage(1, total_steps, "Rank SELL checkpoints")
     stage.start("building BUY features")
-    buy_bundle, _, _ = build_mode_bundle(raw_df, fb_buy, "buy")
+    buy_bundle, _, _ = build_mode_bundle(raw_df, fb_buy, "buy", match_trading=bool(getattr(args, "experiment4", False)))
     stage.update(completed=1, total=stage.total, detail="building SELL features")
-    sell_bundle, _, _ = build_mode_bundle(raw_df, fb_sell, "sell")
+    sell_bundle, _, _ = build_mode_bundle(raw_df, fb_sell, "sell", match_trading=bool(getattr(args, "experiment4", False)))
 
     stage.update(completed=2, total=stage.total, detail="buy inference")
     buy_preds, _, _ = infer(
@@ -1482,6 +1491,9 @@ def _build_inference_bundle(
     granularity: int,
     mode: str,
     eval_window: Optional[int] = None,
+    *,
+    buy_candles: Optional[pd.DataFrame] = None,
+    align_live_markers: bool = False,
 ) -> Bundle:
     hist = module.NEW_HISTORY_CANDLES
     if len(candles) < hist:
@@ -1504,7 +1516,28 @@ def _build_inference_bundle(
         window = candles.iloc[idx - hist + 1 : idx + 1]
         features = window[numeric_cols].to_numpy(np.float32)
         entry_indicator = np.zeros((hist, 1), dtype=np.float32)
-        entry_indicator[-1, 0] = 1.0
+
+        marker_idx: Optional[int] = None
+        marker_ts: Optional[pd.Timestamp] = None
+        linked_buy_row_id: Optional[int] = None
+
+        if align_live_markers and mode == "sell" and buy_candles is not None and len(buy_candles) >= idx + 1:
+            buy_window = buy_candles.iloc[idx - hist + 1 : idx + 1]
+            buy_ts = pd.to_datetime(buy_window["timestamp"].iloc[-1], utc=True, errors="coerce")
+            if pd.notna(buy_ts):
+                ts_int = buy_ts.value
+                ts_vals = timestamps.iloc[idx - hist + 1 : idx + 1].view("int64")
+                matches = np.nonzero(ts_vals == ts_int)[0]
+                if matches.size:
+                    marker_idx = int(matches[-1])
+                    marker_ts = buy_ts
+                    linked_buy_row_id = _timestamp_to_base_row_id(buy_ts, granularity)
+
+        if marker_idx is None:
+            marker_idx = hist - 1
+            marker_ts = timestamps.iloc[idx]
+
+        entry_indicator[marker_idx, 0] = 1.0
         seq = np.concatenate([features, entry_indicator], axis=1)
         seq_list.append(seq)
 
@@ -1528,6 +1561,12 @@ def _build_inference_bundle(
         # Training-consistent: entry price is the current bar's close (after trimming in-progress bar).
         meta["entry_price"] = float(window.get("close_raw", window["close"]).iloc[-1])
         meta["entry_price_source"] = "close"
+
+        if marker_ts is not None:
+            meta["entry_marker_ts"] = marker_ts
+            meta["entry_marker_idx"] = marker_idx
+        if align_live_markers and mode == "sell" and linked_buy_row_id is not None:
+            meta["linked_buy_row_id"] = linked_buy_row_id
 
         if hasattr(module, "compute_setup_vectors"):
             try:
@@ -1600,6 +1639,7 @@ def build_unseen_inference_bundles(
     *,
     trim_latest: bool = False,
     experiment2_zero_missing: bool = False,
+    match_trading: bool = False,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
     support_window = 5000
     history_needed = support_window + limit
@@ -1633,15 +1673,17 @@ def build_unseen_inference_bundles(
     import feature_builder_15m_buy as fb_buy  # noqa: WPF001
     import feature_builder_15m_sell as fb_sell  # noqa: WPF001
 
+    predictive_gen = _TRADING_PREDICTIVE_GENERATOR if match_trading else _LIVE_PREDICTIVE_GENERATOR
+
     buy_candles = fb_buy.prepare_new_kline_dataframe(
         raw.copy(),
-        predictive_generator=_LIVE_PREDICTIVE_GENERATOR,
+        predictive_generator=predictive_gen,
     )
     buy_candles = fb_buy.normalize_new_kline_features(buy_candles)
 
     sell_candles = fb_sell.prepare_new_kline_dataframe(
         raw.copy(),
-        predictive_generator=_LIVE_PREDICTIVE_GENERATOR,
+        predictive_generator=predictive_gen,
     )
     sell_candles = fb_sell.normalize_new_kline_features(sell_candles)
 
@@ -1663,9 +1705,22 @@ def build_unseen_inference_bundles(
     buy_candles = buy_candles.reset_index(drop=True)
     sell_candles = sell_candles.reset_index(drop=True)
 
-    eval_window = fb_buy.NEW_HISTORY_CANDLES
-    buy_bundle = _build_inference_bundle(fb_buy, buy_candles, granularity, "buy", eval_window=eval_window)
-    sell_bundle = _build_inference_bundle(fb_sell, sell_candles, granularity, "sell", eval_window=eval_window)
+    eval_window = limit if match_trading else fb_buy.NEW_HISTORY_CANDLES
+    buy_bundle = _build_inference_bundle(
+        fb_buy,
+        buy_candles,
+        granularity,
+        "buy",
+        eval_window=eval_window,
+    )
+    sell_bundle = _build_inference_bundle(
+        fb_sell,
+        sell_candles,
+        granularity,
+        "sell",
+        eval_window=eval_window,
+        buy_candles=buy_candles,
+    )
 
     if experiment2_zero_missing:
         missing_fields = [
@@ -1690,12 +1745,14 @@ def build_unseen_bundles(
     granularity: int = 900,
     *,
     experiment2_zero_missing: bool = False,
+    match_trading: bool = False,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
     return build_unseen_inference_bundles(
         limit=limit,
         product=product,
         granularity=granularity,
         experiment2_zero_missing=experiment2_zero_missing,
+        match_trading=match_trading,
     )
 
 
@@ -1780,13 +1837,17 @@ def build_mode_bundle(
     module,
     mode: str,
     progress: Optional[Callable[[float, str], None]] = None,
+    *,
+    match_trading: bool = False,
+    align_live_markers: bool = False,
 ) -> Tuple[Bundle, pd.DataFrame, Dict[str, Any]]:
     def _progress(ratio: float, detail: str) -> None:
         if progress is not None:
             progress(max(0.0, min(1.0, ratio)), detail)
 
     _progress(0.05, "preparing candles")
-    candles = module.prepare_new_kline_dataframe(raw_df)
+    predictive_gen = _TRADING_PREDICTIVE_GENERATOR if match_trading else None
+    candles = module.prepare_new_kline_dataframe(raw_df, predictive_generator=predictive_gen)
     _progress(0.25, "normalizing features")
     candles = module.normalize_new_kline_features(candles)
     _progress(0.45, "extracting sequences")
@@ -1805,7 +1866,22 @@ def build_mode_bundle(
         )
 
     M = M.reset_index(drop=True)
-    M["base_row_id"] = np.arange(len(M), dtype=np.int64)
+    ts_series = pd.to_datetime(M["timestamp"], utc=True, errors="coerce")
+    diffs = ts_series.diff().dt.total_seconds().dropna().to_numpy()
+    granularity = int(np.median(diffs)) if diffs.size else 900
+    if granularity <= 0:
+        granularity = 900
+    base_row_id = (ts_series.view("int64") // (granularity * 1_000_000_000)).astype(np.int64)
+    M["base_row_id"] = base_row_id
+    if align_live_markers:
+        entry_idx = len(module.NEW_KLINE_NUMERIC_COLUMNS)
+        entry_pos = X.shape[1] - 1 if X.shape[1] > 0 else 0
+        X[:, :, 0, entry_idx] = 0.0
+        X[:, entry_pos, 0, entry_idx] = 1.0
+        M["entry_marker_ts"] = ts_series
+        M["entry_marker_idx"] = entry_pos
+        if mode == "sell":
+            M["linked_buy_row_id"] = base_row_id
     M["is_augmented"] = 0
     if "timestamp" in M.columns:
         M["timestamp"] = pd.to_datetime(M["timestamp"], utc=True, errors="coerce")
@@ -2079,6 +2155,7 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         granularity=args.unseen_granularity,
         experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         trim_latest=True,
+        match_trading=bool(getattr(args, "experiment4", False)),
     )
 
     print("Running buy model inference…")
@@ -6387,6 +6464,11 @@ def parse_args() -> argparse.Namespace:
         help="Apply live-style entry guard: block new buys if sell confidence is already above the sell threshold.",
     )
     parser.add_argument(
+        "--experiment4",
+        action="store_true",
+        help="Match trading.py inference: trading-style predictive features and sell entry markers aligned to buy timestamps.",
+    )
+    parser.add_argument(
         "--sell-tp-weight",
         type=float,
         default=0.7,
@@ -6617,6 +6699,7 @@ def main() -> None:
     experiment_requested = getattr(args, "experiment", 0) == 1
     experiment_buy_below = EXPERIMENT_BUY_LOW_CONF_CUTOFF if experiment_requested else None
     _set_experiment_buy_low_cutoff(experiment_buy_below)
+    experiment4 = bool(getattr(args, "experiment4", False))
     device = ensure_device(args.device)
     print(c(f"Device → {device}", CYAN))
     if EXPERIMENT3_ENTRY_BLOCK:
@@ -6628,6 +6711,8 @@ def main() -> None:
                 MAGENTA,
             )
         )
+    if experiment4:
+        print(c("Experiment4 enabled: trading.py-style predictive features and sell entry alignment.", MAGENTA))
 
     candles_override: Optional[pd.DataFrame] = None
     adaptive_report: Optional[Dict[str, Any]] = None
@@ -6663,6 +6748,7 @@ def main() -> None:
             granularity=args.unseen_granularity,
             experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
             trim_latest=True,
+            match_trading=bool(getattr(args, "experiment4", False)),
         )
         stage.end(
             f"buy {buy_bundle_override.X.shape[0]:,} | sell {sell_bundle_override.X.shape[0]:,} sequences"
@@ -6784,6 +6870,7 @@ def main() -> None:
             fb_buy,
             "buy",
             progress=lambda ratio, detail: stage.update(ratio=ratio, detail=detail),
+            match_trading=experiment4,
         )
         candles_override = buy_candles
         stage.end(f"{buy_meta['sequences']:,} seq • {buy_meta['feature_dim']} feats")
@@ -6796,6 +6883,7 @@ def main() -> None:
             fb_sell,
             "sell",
             progress=lambda ratio, detail: stage.update(ratio=ratio, detail=detail),
+            match_trading=experiment4,
         )
         stage.end(f"{sell_meta['sequences']:,} seq • {sell_meta['feature_dim']} feats")
 
@@ -7129,6 +7217,119 @@ def main() -> None:
         summary["threshold_closed_hits"] = summary["trades"]
         summary["threshold_suppressed_hits"] = suppressed
     print_summary(summary, buy_thresh, sell_thresh)
+
+    if experiment4 and not args.unseen and not args.unseen_inference:
+        print(header("Experiment4 Variant Impact"))
+        variant_specs = [
+            ("baseline", True, False, "Trading predictive, sell alignment off (default)"),
+            ("align_only", True, True, "Trading predictive + sell alignment"),
+            ("no_trading_pred", False, False, "Disable trading predictive; sell alignment off"),
+            ("align_only_no_trading", False, True, "Disable trading predictive; sell alignment on"),
+        ]
+        variant_results: List[Dict[str, Any]] = []
+
+        for key, match_trading_flag, align_flag, desc in variant_specs:
+            try:
+                buy_bundle_v, _, _ = build_mode_bundle(
+                    raw_df,
+                    fb_buy,
+                    "buy",
+                    match_trading=match_trading_flag,
+                    align_live_markers=align_flag,
+                )
+                sell_bundle_v, _, _ = build_mode_bundle(
+                    raw_df,
+                    fb_sell,
+                    "sell",
+                    match_trading=match_trading_flag,
+                    align_live_markers=align_flag,
+                )
+                buy_preds_v, _, _ = infer(
+                    "buy",
+                    device,
+                    args.batch_size,
+                    bundle_override=buy_bundle_v,
+                    quiet=True,
+                    dtype=precision_dtype,
+                    experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
+                )
+                sell_preds_v, _, _ = infer(
+                    "sell",
+                    device,
+                    args.batch_size,
+                    bundle_override=sell_bundle_v,
+                    quiet=True,
+                    dtype=precision_dtype,
+                    sell_tp_weight=args.sell_tp_weight,
+                    sell_hazard_weight=args.sell_hazard_weight,
+                    experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
+                )
+                buy_aligned_v, sell_aligned_v = align_buy_sell(buy_preds_v, sell_preds_v)
+                pred_df_v = _prepare_prediction_frame(buy_aligned_v, sell_aligned_v)
+                best_v, grid_v = grid_search(
+                    buy_aligned_v,
+                    sell_aligned_v,
+                    pred_df_v,
+                    max_workers=workers,
+                )
+                if not best_v:
+                    variant_results.append({"key": key, "desc": desc, "error": "grid empty"})
+                    continue
+                buy_thr_v = float(best_v["buy_threshold"])
+                sell_thr_v = float(best_v["sell_threshold"])
+                trades_v, _ = _simulate_trades(pred_df_v, buy_thr_v, sell_thr_v)
+                summary_v = summarize_trades(
+                    trades_v,
+                    buy_aligned=buy_aligned_v,
+                    buy_threshold=buy_thr_v,
+                    sell_aligned=sell_aligned_v,
+                    sell_threshold=sell_thr_v,
+                )
+                variant_results.append(
+                    {
+                        "key": key,
+                        "desc": desc,
+                        "total_profit": float(summary_v.get("total_profit", float("nan"))),
+                        "trades": int(summary_v.get("trades", len(trades_v))),
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001
+                variant_results.append({"key": key, "desc": desc, "error": str(exc)})
+
+        baseline_profit = next(
+            (v.get("total_profit") for v in variant_results if v.get("key") == "baseline" and "total_profit" in v),
+            None,
+        )
+        for v in variant_results:
+            if baseline_profit is None or "total_profit" not in v:
+                v["delta_vs_baseline"] = float("nan")
+            else:
+                v["delta_vs_baseline"] = float(v["total_profit"] - baseline_profit)
+
+        def _sort_key(rec: Dict[str, Any]) -> float:
+            delta = rec.get("delta_vs_baseline")
+            if delta is None or not np.isfinite(delta):
+                return float("inf")
+            return delta
+
+        ranked = sorted(variant_results, key=_sort_key)
+        for rec in ranked:
+            if "error" in rec:
+                print(f"  • {rec['desc']}: error={rec['error']}")
+                continue
+            delta = rec.get("delta_vs_baseline", float("nan"))
+            delta_str = f"{delta:+.3f}%" if np.isfinite(delta) else "n/a"
+            print(
+                f"  • {rec['desc']}: total_profit={rec.get('total_profit', float('nan')):.3f}% "
+                f"| trades={rec.get('trades', 0)} | Δ vs baseline {delta_str}"
+            )
+        worst = next((rec for rec in ranked if "total_profit" in rec), None)
+        if worst and baseline_profit is not None and np.isfinite(baseline_profit):
+            drop = baseline_profit - worst.get("total_profit", float("nan"))
+            if np.isfinite(drop):
+                print(
+                    f"  → Largest reduction: {worst.get('desc')} (drop {drop:.3f}% vs baseline {baseline_profit:.3f}%)"
+                )
 
     # Profit-factor-optimal thresholds (from grid)
     pf_df: Optional[pd.DataFrame] = None

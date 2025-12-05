@@ -198,6 +198,9 @@ COINBASE_POST_CLOSE_DELAY = 60  # seconds after candle boundary before data appe
 COINBASE_POST_CLOSE_GRACE = 5   # additional seconds before polling
 
 COINBASE_REPLACEMENT_ROWS = 350  # number of most recent candles sourced from Coinbase
+BACKBONE_RETRY_DELAY = 5.0  # seconds before retrying backbone downloads
+BACKBONE_RETRY_BACKOFF = 1.5  # multiplier for successive backbone retry sleeps
+BACKBONE_RETRY_MAX_DELAY = 120.0  # cap on backbone retry sleep window
 DEFAULT_THRESHOLD_VARIANT_COUNT = 100
 DEFAULT_THRESHOLD_VARIANT_DELTA = 0.05
 
@@ -1039,106 +1042,124 @@ def download_recent_candles(
             )
         return df_off
 
-    # Primary: Bitfinex 5k backbone (+ buffer)
-    try:
-        if logger:
-            logger.debug(
-                "Downloading %s candles (+buffer) from Bitfinex (%s) for structural context.",
-                fb_buy.STRUCT_SUPPORT_WINDOW,
-                product,
-            )
-        bitfinex_start = time.perf_counter()
-        raw = _fetch_bitfinex_slice(
-            product=product,
-            limit=max(fb_buy.STRUCT_SUPPORT_WINDOW + 1, target + 1),
-            granularity=granularity,
-        )
-        if logger:
+    attempt = 0
+    retry_delay = BACKBONE_RETRY_DELAY
+    while True:
+        attempt += 1
+        try:
+            # Primary: Bitfinex 5k backbone (+ buffer)
+            try:
+                if logger:
+                    logger.debug(
+                        "Downloading %s candles (+buffer) from Bitfinex (%s) for structural context.",
+                        fb_buy.STRUCT_SUPPORT_WINDOW,
+                        product,
+                    )
+                bitfinex_start = time.perf_counter()
+                raw = _fetch_bitfinex_slice(
+                    product=product,
+                    limit=max(fb_buy.STRUCT_SUPPORT_WINDOW + 1, target + 1),
+                    granularity=granularity,
+                )
+                if logger:
+                    _log_timing(
+                        "Bitfinex backbone download",
+                        time.perf_counter() - bitfinex_start,
+                        rows=len(raw),
+                        warn_threshold=8.0,
+                        logger=logger,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                if logger:
+                    logger.warning("Bitfinex backbone fetch failed: %s — falling back to Binance.US history.", exc)
+                raw = _fetch_binanceus_history(
+                    product=product,
+                    target=max(fb_buy.STRUCT_SUPPORT_WINDOW + 1, target + 1),
+                    granularity=granularity,
+                )
+
+            if len(raw) < fb_buy.STRUCT_SUPPORT_WINDOW:
+                raise RuntimeError(
+                    f"Backbone source returned only {len(raw)} candles (need {fb_buy.STRUCT_SUPPORT_WINDOW}). Aborting."
+                )
+
+            # Replace the most recent segment with Binance.US candles to capture trade-count/taker-buy fields.
+            cb_slice_start = time.perf_counter()
+            try:
+                cb_recent = _fetch_binanceus_slice(
+                    product=product,
+                    limit=COINBASE_REPLACEMENT_ROWS,
+                    granularity=granularity,
+                    timeout=BINANCEUS_TIMEOUT,
+                )
+                source_label = "Binance.US"
+            except Exception as exc:  # noqa: BLE001
+                if logger:
+                    logger.warning("Binance.US replacement slice failed: %s — falling back to Coinbase.", exc)
+                cb_recent = _fetch_coinbase_slice(
+                    product=product,
+                    limit=COINBASE_REPLACEMENT_ROWS,
+                    granularity=granularity,
+                    timeout=COINBASE_TIMEOUT,
+                )
+                source_label = "Coinbase"
             _log_timing(
-                "Bitfinex backbone download",
-                time.perf_counter() - bitfinex_start,
-                rows=len(raw),
-                warn_threshold=8.0,
+                f"{source_label} replacement slice (last {COINBASE_REPLACEMENT_ROWS})",
+                time.perf_counter() - cb_slice_start,
+                rows=len(cb_recent) if cb_recent is not None else None,
+                warn_threshold=5.0,
                 logger=logger,
             )
-    except Exception as exc:  # noqa: BLE001
-        if logger:
-            logger.warning("Bitfinex backbone fetch failed: %s — falling back to Binance.US history.", exc)
-        raw = _fetch_binanceus_history(
-            product=product,
-            target=max(fb_buy.STRUCT_SUPPORT_WINDOW + 1, target + 1),
-            granularity=granularity,
-        )
+            # Drop the Bitfinex portion that overlaps the replacement window and append Coinbase.
+            effective_repl = min(COINBASE_REPLACEMENT_ROWS, len(raw), len(cb_recent))
+            cutoff_ts = raw["open_time"].iloc[-effective_repl]
+            bitfinex_kept = len(raw) - effective_repl
+            raw = raw[raw["open_time"] < cutoff_ts].copy()
+            raw = pd.concat([raw, cb_recent.tail(effective_repl)], ignore_index=True)
+            raw.sort_values("open_time", inplace=True)
+            # If there is any accidental overlap on timestamps, keep Coinbase (last).
+            raw.drop_duplicates(subset=["open_time"], keep="last", inplace=True)
+            raw.reset_index(drop=True, inplace=True)
+            if logger:
+                logger.info(
+                    "Applied Coinbase replacement slice: bitfinex_kept=%s coinbase_rows=%s total=%s",
+                    bitfinex_kept,
+                    effective_repl,
+                    len(raw),
+                )
 
-    if len(raw) < fb_buy.STRUCT_SUPPORT_WINDOW:
-        raise RuntimeError(
-            f"Backbone source returned only {len(raw)} candles (need {fb_buy.STRUCT_SUPPORT_WINDOW}). Aborting."
-        )
-
-    # Replace the most recent segment with Binance.US candles to capture trade-count/taker-buy fields.
-    cb_slice_start = time.perf_counter()
-    try:
-        cb_recent = _fetch_binanceus_slice(
-            product=product,
-            limit=COINBASE_REPLACEMENT_ROWS,
-            granularity=granularity,
-            timeout=BINANCEUS_TIMEOUT,
-        )
-        source_label = "Binance.US"
-    except Exception as exc:  # noqa: BLE001
-        if logger:
-            logger.warning("Binance.US replacement slice failed: %s — falling back to Coinbase.", exc)
-        cb_recent = _fetch_coinbase_slice(
-            product=product,
-            limit=COINBASE_REPLACEMENT_ROWS,
-            granularity=granularity,
-            timeout=COINBASE_TIMEOUT,
-        )
-        source_label = "Coinbase"
-    _log_timing(
-        f"{source_label} replacement slice (last {COINBASE_REPLACEMENT_ROWS})",
-        time.perf_counter() - cb_slice_start,
-        rows=len(cb_recent) if cb_recent is not None else None,
-        warn_threshold=5.0,
-        logger=logger,
-    )
-    # Drop the Bitfinex portion that overlaps the replacement window and append Coinbase.
-    effective_repl = min(COINBASE_REPLACEMENT_ROWS, len(raw), len(cb_recent))
-    cutoff_ts = raw["open_time"].iloc[-effective_repl]
-    bitfinex_kept = len(raw) - effective_repl
-    raw = raw[raw["open_time"] < cutoff_ts].copy()
-    raw = pd.concat([raw, cb_recent.tail(effective_repl)], ignore_index=True)
-    raw.sort_values("open_time", inplace=True)
-    # If there is any accidental overlap on timestamps, keep Coinbase (last).
-    raw.drop_duplicates(subset=["open_time"], keep="last", inplace=True)
-    raw.reset_index(drop=True, inplace=True)
-    if logger:
-        logger.info(
-            "Applied Coinbase replacement slice: bitfinex_kept=%s coinbase_rows=%s total=%s",
-            bitfinex_kept,
-            effective_repl,
-            len(raw),
-        )
-
-    # Validate spacing on final context window
-    if len(raw) < fb_buy.STRUCT_SUPPORT_WINDOW:
-        raise RuntimeError("Final candle frame shorter than 5,000 after validation; aborting.")
-    epochs = raw["open_time"].astype("int64") // 10**9
-    # Optional warning if the newest 60 bars are not perfectly spaced; do not abort.
-    diffs = np.diff(epochs.to_numpy())
-    if len(diffs) >= 60:
-        tail = diffs[-60:]
-        if not np.all(tail == granularity) and logger:
-            logger.warning("Newest 60 bars show spacing irregularities; proceeding anyway.")
-    if logger:
-        _log_timing(
-            "download_recent_candles (total)",
-            time.perf_counter() - overall_start,
-            rows=len(raw),
-            warn_threshold=10.0,
-            logger=logger,
-        )
-    return raw
+            # Validate spacing on final context window
+            if len(raw) < fb_buy.STRUCT_SUPPORT_WINDOW:
+                raise RuntimeError("Final candle frame shorter than 5,000 after validation; aborting.")
+            epochs = raw["open_time"].astype("int64") // 10**9
+            # Optional warning if the newest 60 bars are not perfectly spaced; do not abort.
+            diffs = np.diff(epochs.to_numpy())
+            if len(diffs) >= 60:
+                tail = diffs[-60:]
+                if not np.all(tail == granularity) and logger:
+                    logger.warning("Newest 60 bars show spacing irregularities; proceeding anyway.")
+            if logger:
+                _log_timing(
+                    "download_recent_candles (total)",
+                    time.perf_counter() - overall_start,
+                    rows=len(raw),
+                    warn_threshold=10.0,
+                    logger=logger,
+                )
+                if attempt > 1:
+                    logger.info("Backbone history fetch succeeded on attempt %s.", attempt)
+            return raw
+        except Exception as exc:  # noqa: BLE001
+            wait_seconds = min(retry_delay, BACKBONE_RETRY_MAX_DELAY)
+            if logger:
+                logger.warning(
+                    "Backbone download attempt %s failed: %s. Retrying in %.1fs.",
+                    attempt,
+                    exc,
+                    wait_seconds,
+                )
+            time.sleep(wait_seconds)
+            retry_delay = min(retry_delay * BACKBONE_RETRY_BACKOFF, BACKBONE_RETRY_MAX_DELAY)
 
 
 # --------------------------------------------------------------------------------------
@@ -4320,6 +4341,8 @@ class LiveTradingSession:
         # Allow early hints (e.g., explicit threshold pairs) to force skip_testflight before
         # the later CLI flag parsing is applied.
         self.skip_testflight: bool = False
+        # Disable sell-entry alignment to buys by default (empirically worse performance).
+        self.align_sell_markers = False
         self.device = ensure_device(args.device)
         LOGGER.info("Using device %s", self.device)
         # Default SELL blend: hazard-only (tp=0, hazard=1).
@@ -6088,10 +6111,7 @@ class LiveTradingSession:
             buy_preds = run_inference("buy", self.buy_model, buy_entry[0], buy_entry[1], self.device, batch_size=1)
             buy_conf = float(torch.sigmoid(torch.from_numpy(buy_preds["logits"])).cpu().numpy().squeeze())
 
-            entry_ts_for_sell = active_entry_ts
-            if entry_ts_for_sell is None and buy_conf >= self.buy_threshold:
-                entry_ts_for_sell = pd.to_datetime(buy_entry[2]["timestamp"], utc=True)
-
+            entry_ts_for_sell: Optional[pd.Timestamp] = None
             sell_entry = self._build_mode_sequence(fb_sell, candles_sell, idx, entry_timestamp=entry_ts_for_sell)
             if sell_entry is None:
                 _log_timing(
@@ -6449,6 +6469,7 @@ class LiveTradingSession:
         idx: int,
         entry_timestamp: Optional[pd.Timestamp] = None,
     ) -> Optional[Tuple[np.ndarray, np.ndarray, pd.Series]]:
+        align_sell = bool(getattr(self, "align_sell_markers", False))
         hist = module.NEW_HISTORY_CANDLES
         if idx < hist - 1:
             return None
@@ -6480,7 +6501,7 @@ class LiveTradingSession:
         features = window[module.NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
         entry_indicator = np.zeros((hist, 1), dtype=np.float32)
         entry_idx: Optional[int] = None
-        if entry_timestamp is not None:
+        if entry_timestamp is not None and (module is fb_buy or align_sell):
             entry_ts = pd.to_datetime(entry_timestamp, utc=True, errors="coerce")
             entry_val = entry_ts.value
             matches = np.nonzero(finite_mask & (ts_values == entry_val))[0]
@@ -6491,14 +6512,10 @@ class LiveTradingSession:
                 expected_prev = finite_ts[-1] - step_ns if len(finite_ts) else None
                 if expected_prev is not None and abs(entry_val - expected_prev) <= max(step_ns // 4, 1):
                     entry_idx = len(ts_values) - 2 if len(ts_values) >= 2 else None
-            # Training-consistent fallback: place on the last timestep of the window.
-            if entry_idx is None:
-                entry_idx = hist - 1
-            entry_indicator[entry_idx, 0] = 1.0
-        else:
-            # Before a buy label exists, default sell marker to the most recent fully closed candle (last timestep).
+        # Training-consistent fallback: place on the last timestep of the window.
+        if entry_idx is None:
             entry_idx = hist - 1
-            entry_indicator[entry_idx, 0] = 1.0
+        entry_indicator[entry_idx, 0] = 1.0
 
         seq = np.concatenate([features, entry_indicator], axis=1)
         X = seq[np.newaxis, :, np.newaxis, :]
@@ -6535,7 +6552,7 @@ class LiveTradingSession:
             meta_dict["entry_marker_ts"] = ts_series.iloc[entry_idx]
             meta_dict["entry_marker_idx"] = entry_idx
             # Align sells to buys similarly to training metadata.
-            if module is fb_sell:
+            if module is fb_sell and align_sell:
                 meta_dict["linked_buy_row_id"] = self._timestamp_to_base_row_id(ts_series.iloc[entry_idx])
 
         if hasattr(module, "compute_setup_vectors"):
