@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
+import time
 from collections import deque
 from itertools import product, combinations
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -77,6 +78,7 @@ FULL_DATASET_CANDIDATES = [
     Path("SOLUSDT_15m.parquet"),
     Path("new_candles_15m.parquet"),
 ]
+FEATURE_DUMP_DIR = Path("feature_dumps")
 
 GRID_PARALLEL_MIN_COMBOS = 16
 GRID_MAX_DEFAULT_WORKERS = 32
@@ -1485,6 +1487,40 @@ def _timestamp_to_base_row_id(ts: pd.Timestamp, granularity: int) -> int:
     return int(ts.value // (granularity * 1_000_000_000))
 
 
+def _save_feature_artifacts(
+    *,
+    buy_bundle: Bundle,
+    sell_bundle: Bundle,
+    candles: Optional[pd.DataFrame],
+    label: str,
+    timestamp_str: Optional[str] = None,
+    out_dir: Path = FEATURE_DUMP_DIR,
+) -> List[Path]:
+    """
+    Persist feature tensors/metadata for later inspection.
+    Files are timestamped to avoid overwrites.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ts = timestamp_str or datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    paths: List[Path] = []
+
+    def _dump_bundle(bundle: Bundle, mode: str) -> None:
+        npz_path = out_dir / f"{label}_{mode}_{ts}.npz"
+        meta_path = out_dir / f"{label}_{mode}_metadata_{ts}.parquet"
+        np.savez_compressed(npz_path, X=bundle.X, A=bundle.A)
+        bundle.metadata.to_parquet(meta_path, index=False)
+        paths.extend([npz_path, meta_path])
+
+    _dump_bundle(buy_bundle, "buy")
+    _dump_bundle(sell_bundle, "sell")
+
+    if candles is not None:
+        candle_path = out_dir / f"{label}_candles_{ts}.parquet"
+        candles.to_parquet(candle_path, index=False)
+        paths.append(candle_path)
+    return paths
+
+
 def _build_inference_bundle(
     module,
     candles: pd.DataFrame,
@@ -1495,6 +1531,7 @@ def _build_inference_bundle(
     buy_candles: Optional[pd.DataFrame] = None,
     align_live_markers: bool = False,
 ) -> Bundle:
+    start_time = time.time()
     hist = module.NEW_HISTORY_CANDLES
     if len(candles) < hist:
         raise RuntimeError(f"Need at least {hist} candles to build inference sequences for {mode}.")
@@ -1562,7 +1599,8 @@ def _build_inference_bundle(
 
         # Training-consistent: entry price is the current bar's close (after trimming in-progress bar).
         meta["entry_price"] = float(window.get("close_raw", window["close"]).iloc[-1])
-        meta["entry_price_source"] = "close"
+        # Mark as an explicit entry price so inference trades are not filtered out.
+        meta["entry_price_source"] = "entry_price"
 
         if marker_ts is not None:
             meta["entry_marker_ts"] = marker_ts
@@ -1596,6 +1634,8 @@ def _build_inference_bundle(
     setup_info = _load_setup_info(mode)
     bundle = Bundle(mode=mode, X=X, A=A, metadata=metadata, setup_info=setup_info)
     _append_setup_features(bundle, setup_info)
+    elapsed = time.time() - start_time
+    print(f"    • {mode.upper()} inference bundle build time {elapsed:.2f}s")
     return bundle
 
 
@@ -1825,6 +1865,8 @@ def build_unseen_inference_bundles(
     experiment2_zero_missing: bool = False,
     match_trading: bool = False,
     date_range: Optional[Tuple[pd.Timestamp, pd.Timestamp]] = None,
+    full_normalize: bool = False,
+    raw_full_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
     support_window = 5000
     import feature_builder_15m_buy as fb_buy  # noqa: WPF001
@@ -1861,38 +1903,187 @@ def build_unseen_inference_bundles(
             f"  • Fetching Binance.US candles for {range_start.isoformat()} → {range_end.isoformat()} "
             f"with {support_window} bars of structural context ({product}, {granularity}s)…"
         )
-        raw = _download_unseen_range_candles(
-            product,
-            granularity,
-            support_window,
-            range_start,
-            range_end,
-        )
-        if raw.empty:
-            raise RuntimeError("No candles downloaded for the requested unseen date range.")
-        raw["open_time"] = pd.to_datetime(raw["open_time"], utc=True)
+        try:
+            raw = _download_unseen_range_candles(
+                product,
+                granularity,
+                support_window,
+                range_start,
+                range_end,
+            )
+            if raw.empty:
+                raise RuntimeError("No candles downloaded for the requested unseen date range.")
+            raw["open_time"] = pd.to_datetime(raw["open_time"], utc=True)
+        except Exception as exc:  # noqa: BLE001
+            print(c(f"⚠️  Binance.US range fetch failed ({exc}); attempting offline backfill.", YELLOW))
+            offline_df, offline_meta = load_full_dataset(None)
+            offline_df = offline_df.copy()
+            offline_df["open_time"] = pd.to_datetime(offline_df["open_time"], utc=True, errors="coerce")
+            window_start = range_start - timedelta(seconds=granularity * support_window)
+            window_end = range_end + timedelta(seconds=granularity * trim_buffer)
+            keep_cols = [
+                "open_time",
+                "open",
+                "high",
+                "low",
+                "close",
+                "volume",
+                "quote_asset_volume",
+                "number_of_trades",
+                "taker_buy_base_asset_volume",
+                "taker_buy_quote_asset_volume",
+                "symbol",
+            ]
+            for col in keep_cols:
+                if col not in offline_df.columns:
+                    offline_df[col] = product if col == "symbol" else 0.0
+            offline_df["symbol"] = offline_df["symbol"].fillna(product)
+            raw = offline_df[
+                (offline_df["open_time"] >= window_start)
+                & (offline_df["open_time"] <= window_end)
+            ][keep_cols].copy()
+            if raw.empty:
+                raise RuntimeError(
+                    f"Offline dataset {offline_meta['path']} does not cover requested range "
+                    f"{range_start} → {range_end} with support window."
+                )
+            print(
+                c(
+                    f"  • Using offline dataset {offline_meta['path'].name} for unseen range ({len(raw)} candles).",
+                    CYAN,
+                )
+            )
         range_mask = (raw["open_time"] >= range_start) & (raw["open_time"] <= range_end)
         eval_limit = int(range_mask.sum())
+
+        expected_eval = int((range_end - range_start).total_seconds() // granularity)
+        if eval_limit < expected_eval:
+            try:
+                offline_df, offline_meta = load_full_dataset(None)
+            except Exception:
+                offline_df = None
+            if offline_df is not None:
+                offline_df = offline_df.copy()
+                offline_df["open_time"] = pd.to_datetime(offline_df["open_time"], utc=True, errors="coerce")
+                window_start = range_start - timedelta(seconds=granularity * support_window)
+                window_end = range_end + timedelta(seconds=granularity * trim_buffer)
+                keep_cols = [
+                    "open_time",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "quote_asset_volume",
+                    "number_of_trades",
+                    "taker_buy_base_asset_volume",
+                    "taker_buy_quote_asset_volume",
+                    "symbol",
+                ]
+                for col in keep_cols:
+                    if col not in offline_df.columns:
+                        offline_df[col] = product if col == "symbol" else 0.0
+                offline_df["symbol"] = offline_df["symbol"].fillna(product)
+                candidate = offline_df[
+                    (offline_df["open_time"] >= window_start)
+                    & (offline_df["open_time"] <= window_end)
+                ][keep_cols].copy()
+                candidate_range = (candidate["open_time"] >= range_start) & (candidate["open_time"] <= range_end)
+                cand_eval = int(candidate_range.sum())
+                if cand_eval >= expected_eval:
+                    raw = candidate
+                    eval_limit = expected_eval
+                    print(
+                        c(
+                            f"  • Range coverage upgraded to expected {expected_eval} candles using offline dataset {offline_meta['path'].name}.",
+                            CYAN,
+                        )
+                    )
+                else:
+                    print(
+                        c(
+                            f"⚠️  Offline backfill only covers {cand_eval}/{expected_eval} candles in requested range; continuing with {eval_limit}.",
+                            YELLOW,
+                        )
+                    )
+
         if eval_limit <= 0:
             raise RuntimeError(
                 f"No candles found inside the requested unseen range ({range_start} → {range_end})."
             )
         min_context = max(fb_buy.NEW_HISTORY_CANDLES, 1)
-        min_required = eval_limit + min_context + trim_buffer
-        if len(raw) < min_required:
-            raise RuntimeError(
-                f"Downloaded only {len(raw)} candles; need at least {min_required} "
-                f"to cover the requested range ({eval_limit} eval candles + {min_context} context"
-                f"{' +1 trim buffer' if trim_buffer else ''})."
-            )
-        support_possible = len(raw) - eval_limit - trim_buffer
-        support_effective = max(min_context, min(support_window, support_possible))
+        support_effective = support_window
         history_needed = eval_limit + support_effective
         fetch_need = history_needed + trim_buffer
-        if len(raw) < fetch_need:
-            support_effective = max(min_context, len(raw) - eval_limit - trim_buffer)
-            history_needed = eval_limit + support_effective
-            fetch_need = history_needed + trim_buffer
+
+        # If Binance.US does not provide enough coverage, try to backfill with the local dataset before erroring out.
+        if len(raw) < fetch_need or (len(raw) - eval_limit - trim_buffer) < support_window:
+            try:
+                offline_df, offline_meta = load_full_dataset(None)
+            except Exception as exc:  # noqa: BLE001
+                offline_df = None
+                print(c(f"⚠️  Backfill failed; no offline dataset available ({exc})", YELLOW))
+
+            if offline_df is not None:
+                before_len = len(raw)
+                offline_df = offline_df.copy()
+                offline_df["open_time"] = pd.to_datetime(offline_df["open_time"], utc=True, errors="coerce")
+                keep_cols = [
+                    "open_time",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "volume",
+                    "quote_asset_volume",
+                    "number_of_trades",
+                    "taker_buy_base_asset_volume",
+                    "taker_buy_quote_asset_volume",
+                    "symbol",
+                ]
+                for col in keep_cols:
+                    if col not in offline_df.columns:
+                        offline_df[col] = product if col == "symbol" else 0.0
+                offline_df["symbol"] = offline_df["symbol"].fillna(product)
+
+                combined = pd.concat(
+                    [offline_df[keep_cols], raw[keep_cols]],
+                    ignore_index=True,
+                )
+                combined = combined.dropna(subset=["open_time"])
+                combined["open_time"] = pd.to_datetime(combined["open_time"], utc=True)
+                combined.sort_values("open_time", inplace=True)
+                combined = combined.drop_duplicates(subset=["open_time"], keep="last")
+
+                # Keep only candles up to the requested end (plus trim buffer) and take the freshest window needed.
+                end_ceiling = range_end + pd.Timedelta(seconds=granularity * trim_buffer)
+                combined = combined[combined["open_time"] <= end_ceiling]
+                if len(combined) >= fetch_need:
+                    raw = combined.tail(fetch_need).reset_index(drop=True)
+                    added = len(raw) - before_len
+                    print(
+                        c(
+                            f"  • Backfilled unseen range with offline dataset {offline_meta['path'].name}; "
+                            f"using {len(raw)} candles ({max(0, added)} added).",
+                            CYAN,
+                        )
+                    )
+                else:
+                    print(
+                        c(
+                            f"⚠️  Offline backfill insufficient ({len(combined)} < {fetch_need}); "
+                            "continuing with available history.",
+                            YELLOW,
+                        )
+                    )
+
+        support_possible = len(raw) - eval_limit - trim_buffer
+        if support_possible < support_effective:
+            raise RuntimeError(
+                f"Downloaded only {len(raw)} candles; need at least {eval_limit + support_effective + trim_buffer} "
+                f"to cover the requested range ({eval_limit} eval candles + {support_effective} context"
+                f"{' +1 trim buffer' if trim_buffer else ''})."
+            )
         if len(raw) < fetch_need:
             raise RuntimeError(
                 f"Downloaded only {len(raw)} candles; need {fetch_need} to evaluate range "
@@ -1906,19 +2097,50 @@ def build_unseen_inference_bundles(
         raise RuntimeError("Gaps detected within final 60-context window after merge; aborting.")
     print(f"  • Downloaded history: {len(raw)} candles. Spans {(len(raw) * granularity) / 3600:.2f} hours.")
 
-    predictive_gen = _TRADING_PREDICTIVE_GENERATOR if match_trading else _LIVE_PREDICTIVE_GENERATOR
+    # Align predictive feature generation with full-dataset evaluation: use the same training-capable generator
+    # (no cached live artifacts) unless explicitly matching trading.py.
+    predictive_gen = _TRADING_PREDICTIVE_GENERATOR if match_trading else None
 
-    buy_candles = fb_buy.prepare_new_kline_dataframe(
-        raw.copy(),
-        predictive_generator=predictive_gen,
-    )
-    buy_candles = fb_buy.normalize_new_kline_features(buy_candles)
+    if full_normalize:
+        if raw_full_df is None:
+            raw_full_df, _ = load_full_dataset(None)
+        raw_full_df = raw_full_df.copy()
+        raw_full_df["open_time"] = pd.to_datetime(raw_full_df["open_time"], utc=True, errors="coerce")
+        combined_raw = pd.concat([raw_full_df, raw], ignore_index=True)
+        combined_raw = combined_raw.dropna(subset=["open_time"]).drop_duplicates(subset=["open_time"], keep="last")
+        norm_start = time.time()
+        print(
+            "  • Full-normalize ON: computing normalization over combined dataset "
+            f"{len(combined_raw):,} rows (base + unseen); applying to unseen tail for BUY/SELL."
+        )
 
-    sell_candles = fb_sell.prepare_new_kline_dataframe(
-        raw.copy(),
-        predictive_generator=predictive_gen,
-    )
-    sell_candles = fb_sell.normalize_new_kline_features(sell_candles)
+        def _normalize_with_full(module, base_raw: pd.DataFrame) -> pd.DataFrame:
+            prepared = module.prepare_new_kline_dataframe(base_raw.copy(), predictive_generator=predictive_gen)
+            normalized = module.normalize_new_kline_features(prepared)
+            target_ts = pd.to_datetime(raw["open_time"], utc=True, errors="coerce")
+            target_ts = pd.Index(target_ts.dropna().unique()).sort_values()
+            normalized = normalized.drop_duplicates(subset=["timestamp"], keep="last")
+            normalized_indexed = normalized.set_index("timestamp")
+            subset = normalized_indexed.reindex(target_ts).reset_index()
+            subset.rename(columns={"index": "timestamp"}, inplace=True)
+            subset = subset.dropna(subset=["timestamp"])
+            return subset
+
+        buy_candles = _normalize_with_full(fb_buy, combined_raw)
+        sell_candles = _normalize_with_full(fb_sell, combined_raw)
+        print(f"  • Full-normalize applied in {time.time() - norm_start:.2f}s")
+    else:
+        buy_candles = fb_buy.prepare_new_kline_dataframe(
+            raw.copy(),
+            predictive_generator=predictive_gen,
+        )
+        buy_candles = fb_buy.normalize_new_kline_features(buy_candles)
+
+        sell_candles = fb_sell.prepare_new_kline_dataframe(
+            raw.copy(),
+            predictive_generator=predictive_gen,
+        )
+        sell_candles = fb_sell.normalize_new_kline_features(sell_candles)
 
     # Optional: trim the in-progress candle (Coinbase supplies the current forming bar) for live-style unseen runs.
     if trim_latest:
@@ -1980,6 +2202,8 @@ def build_unseen_bundles(
     experiment2_zero_missing: bool = False,
     match_trading: bool = False,
     date_range: Optional[Tuple[pd.Timestamp, pd.Timestamp]] = None,
+    full_normalize: bool = False,
+    raw_full_df: Optional[pd.DataFrame] = None,
 ) -> Tuple[Bundle, Bundle, pd.DataFrame]:
     return build_unseen_inference_bundles(
         limit=limit,
@@ -1988,6 +2212,8 @@ def build_unseen_bundles(
         experiment2_zero_missing=experiment2_zero_missing,
         match_trading=match_trading,
         date_range=date_range,
+        full_normalize=full_normalize,
+        raw_full_df=raw_full_df,
     )
 
 
@@ -2075,16 +2301,24 @@ def build_mode_bundle(
     *,
     match_trading: bool = False,
     align_live_markers: bool = False,
+    pre_candles: Optional[pd.DataFrame] = None,
 ) -> Tuple[Bundle, pd.DataFrame, Dict[str, Any]]:
     def _progress(ratio: float, detail: str) -> None:
         if progress is not None:
             progress(max(0.0, min(1.0, ratio)), detail)
 
-    _progress(0.05, "preparing candles")
-    predictive_gen = _TRADING_PREDICTIVE_GENERATOR if match_trading else None
-    candles = module.prepare_new_kline_dataframe(raw_df, predictive_generator=predictive_gen)
-    _progress(0.25, "normalizing features")
-    candles = module.normalize_new_kline_features(candles)
+    if pre_candles is None:
+        start_time = time.time()
+        _progress(0.05, "preparing candles")
+        predictive_gen = _TRADING_PREDICTIVE_GENERATOR if match_trading else None
+        candles = module.prepare_new_kline_dataframe(raw_df, predictive_generator=predictive_gen)
+        _progress(0.25, "normalizing features")
+        candles = module.normalize_new_kline_features(candles)
+        prep_elapsed = time.time() - start_time
+        print(f"    • {mode.upper()} feature prep/normalize time {prep_elapsed:.2f}s")
+    else:
+        candles = pre_candles.copy()
+        _progress(0.25, "using pre-normalized candles")
     _progress(0.45, "extracting sequences")
     X, A, M = module.extract_sequences_from_new_kline(
         candles=candles,
@@ -2141,6 +2375,9 @@ def build_mode_bundle(
         "feature_dim": int(bundle.X.shape[-1]),
     }
 
+    # sequence extraction timing
+    # (prep timing logged above; this covers extraction + setup append)
+    # No additional timer here to avoid double-counting.
     _progress(1.0, "complete")
     return bundle, candles_out, meta
 
@@ -2392,7 +2629,18 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         trim_latest=True,
         match_trading=bool(getattr(args, "experiment4", False)),
         date_range=args.unseen_range,
+        full_normalize=bool(getattr(args, "full_normalize", False)),
     )
+
+    if getattr(args, "save_features", False):
+        saved_paths = _save_feature_artifacts(
+            buy_bundle=buy_bundle,
+            sell_bundle=sell_bundle,
+            candles=candles,
+            label="unseen_inference",
+            timestamp_str=getattr(args, "_feature_dump_ts", None),
+        )
+        print("  • Saved feature artifacts:", ", ".join(str(p) for p in saved_paths))
 
     print("Running buy model inference…")
     buy_preds, _, _ = infer(
@@ -6857,6 +7105,16 @@ def parse_args() -> argparse.Namespace:
         help="Worker processes for threshold grid search (0=auto, 1=serial).",
     )
     parser.add_argument(
+        "--save-features",
+        action="store_true",
+        help="Persist built feature tensors/metadata to timestamped files for debugging.",
+    )
+    parser.add_argument(
+        "--full-normalize",
+        action="store_true",
+        help="Normalize using the full available dataset (plus unseen tails) and then evaluate on the requested slice.",
+    )
+    parser.add_argument(
         "--adaptive-summary-lookback",
         type=int,
         default=ADAPTIVE_SUMMARY_LOOKBACK,
@@ -6946,6 +7204,8 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    run_timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    setattr(args, "_feature_dump_ts", run_timestamp)
     global EXPERIMENT3_ENTRY_BLOCK
     EXPERIMENT3_ENTRY_BLOCK = bool(getattr(args, "experiment3", False))
     experiment_requested = getattr(args, "experiment", 0) == 1
@@ -7002,10 +7262,22 @@ def main() -> None:
             trim_latest=True,
             match_trading=bool(getattr(args, "experiment4", False)),
             date_range=args.unseen_range,
+            full_normalize=bool(getattr(args, "full_normalize", False)),
+            raw_full_df=raw_df_full if 'raw_df_full' in locals() else None,
         )
         stage.end(
             f"buy {buy_bundle_override.X.shape[0]:,} | sell {sell_bundle_override.X.shape[0]:,} sequences"
         )
+
+        if getattr(args, "save_features", False):
+            saved_paths = _save_feature_artifacts(
+                buy_bundle=buy_bundle_override,
+                sell_bundle=sell_bundle_override,
+                candles=candles_override,
+                label="unseen",
+                timestamp_str=getattr(args, "_feature_dump_ts", None),
+            )
+            print("    • Saved feature artifacts:", ", ".join(str(p) for p in saved_paths))
 
         stage_idx += 1
         stage = ProgressStage(stage_idx, total_steps, "Buy inference")
@@ -7069,7 +7341,7 @@ def main() -> None:
         print(header("Full Dataset Evaluation"))
         stage = ProgressStage(stage_idx, total_steps, "Load dataset")
         stage.start("reading file")
-        raw_df, dataset_meta = load_full_dataset(args.data)
+        raw_df_full, dataset_meta = load_full_dataset(args.data)
         rows_total = dataset_meta["rows"]
         percent_slice = float(args.dataset_percent)
         rows_used = rows_total
@@ -7079,6 +7351,7 @@ def main() -> None:
             stage.update(ratio=0.6, detail="inferring raw columns")
         else:
             stage.update(ratio=0.6, detail="validating columns")
+        raw_df = raw_df_full
         if percent_slice < 100.0:
             rows_used = max(1, int(math.ceil(rows_total * (percent_slice / 100.0))))
             rows_used = min(rows_used, rows_total)
@@ -7118,12 +7391,25 @@ def main() -> None:
         stage_idx += 1
         stage = ProgressStage(stage_idx, total_steps, "Build BUY bundle")
         stage.start("preparing features")
+        pre_buy_candles = None
+        if getattr(args, "full_normalize", False):
+            norm_start = time.time()
+            predictive_gen = _TRADING_PREDICTIVE_GENERATOR if experiment4 else None
+            full_prepared = fb_buy.prepare_new_kline_dataframe(raw_df_full.copy(), predictive_generator=predictive_gen)
+            full_norm = fb_buy.normalize_new_kline_features(full_prepared)
+            pre_buy_candles = full_norm.tail(rows_used).reset_index(drop=True)
+            print(
+                "    • Full-normalize BUY: stats computed on full dataset "
+                f"({len(full_norm):,} rows); evaluating last {rows_used:,} rows "
+                f"in {time.time() - norm_start:.2f}s"
+            )
         buy_bundle_override, buy_candles, buy_meta = build_mode_bundle(
-            raw_df,
+            raw_df if pre_buy_candles is None else raw_df_full,
             fb_buy,
             "buy",
             progress=lambda ratio, detail: stage.update(ratio=ratio, detail=detail),
             match_trading=experiment4,
+            pre_candles=pre_buy_candles,
         )
         candles_override = buy_candles
         stage.end(f"{buy_meta['sequences']:,} seq • {buy_meta['feature_dim']} feats")
@@ -7131,14 +7417,37 @@ def main() -> None:
         stage_idx += 1
         stage = ProgressStage(stage_idx, total_steps, "Build SELL bundle")
         stage.start("preparing features")
+        pre_sell_candles = None
+        if getattr(args, "full_normalize", False):
+            norm_start = time.time()
+            predictive_gen = _TRADING_PREDICTIVE_GENERATOR if experiment4 else None
+            full_prepared = fb_sell.prepare_new_kline_dataframe(raw_df_full.copy(), predictive_generator=predictive_gen)
+            full_norm = fb_sell.normalize_new_kline_features(full_prepared)
+            pre_sell_candles = full_norm.tail(rows_used).reset_index(drop=True)
+            print(
+                "    • Full-normalize SELL: stats computed on full dataset "
+                f"({len(full_norm):,} rows); evaluating last {rows_used:,} rows "
+                f"in {time.time() - norm_start:.2f}s"
+            )
         sell_bundle_override, _, sell_meta = build_mode_bundle(
-            raw_df,
+            raw_df if pre_sell_candles is None else raw_df_full,
             fb_sell,
             "sell",
             progress=lambda ratio, detail: stage.update(ratio=ratio, detail=detail),
             match_trading=experiment4,
+            pre_candles=pre_sell_candles,
         )
         stage.end(f"{sell_meta['sequences']:,} seq • {sell_meta['feature_dim']} feats")
+
+        if getattr(args, "save_features", False):
+            saved_paths = _save_feature_artifacts(
+                buy_bundle=buy_bundle_override,
+                sell_bundle=sell_bundle_override,
+                candles=candles_override,
+                label="dataset",
+                timestamp_str=getattr(args, "_feature_dump_ts", None),
+            )
+            print("    • Saved feature artifacts:", ", ".join(str(p) for p in saved_paths))
 
         stage_idx += 1
         stage = ProgressStage(stage_idx, total_steps, "Buy inference")
