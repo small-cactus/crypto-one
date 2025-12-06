@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from bisect import bisect_left, bisect_right
@@ -188,8 +189,18 @@ def _attach_predictive_features(
 ) -> pd.DataFrame:
     if not enable_predictive:
         return _ensure_predictive_columns(df)
+
+    # Fast path: if predictive cols already exist (e.g., cached dataset), just
+    # clean/ensure dtype without regenerating or joining, which also avoids
+    # pandas duplicate-column errors.
+    if all(col in df.columns for col in PREDICTIVE_COLUMNS):
+        return _ensure_predictive_columns(df)
+
+    # Avoid overlapping columns by dropping any stale predictive fields before
+    # generation/merge.
+    base = df.drop(columns=[c for c in PREDICTIVE_COLUMNS if c in df.columns], errors="ignore")
     generator = predictive_generator or PredictiveFeatureGenerator()
-    enriched, _ = generator.generate(df)
+    enriched, _ = generator.generate(base)
     return _ensure_predictive_columns(enriched)
 
 
@@ -208,6 +219,30 @@ def prepare_new_kline_dataframe(
     predictive_generator: Optional[PredictiveFeatureGenerator] = None,
 ) -> pd.DataFrame:
     d = df.copy()
+
+    # Fast path: already-prepared dataset (timestamp + engineered/predictive cols present)
+    fast_cols = {
+        "timestamp",
+        "recent_low_distance_pct",
+        "recent_low_age",
+        "support_dist_pct",
+        "resistance_dist_pct",
+        "linfit_close_60",
+        "dir_vol_ratio_60",
+        *PREDICTIVE_COLUMNS,
+    }
+    if fast_cols.issubset(set(d.columns)):
+        d["timestamp"] = pd.to_datetime(d["timestamp"], utc=True, errors="coerce")
+        d = d.sort_values("timestamp").reset_index(drop=True)
+        d["timestamp_sec"] = (d["timestamp"].view("int64") // 1_000_000_000).astype(np.int64)
+        if "mint" not in d.columns:
+            d["mint"] = d.get("symbol", "GLOBAL_SOL")
+        for col in BASE_KLINE_NUMERIC_COLUMNS:
+            if f"{col}_raw" not in d.columns and col in d.columns:
+                numeric = _ensure_numeric(d[col]).astype(np.float32)
+                d[f"{col}_raw"] = numeric.to_numpy(copy=True)
+        return _ensure_predictive_columns(d)
+
     if "open_time" not in d.columns:
         raise RuntimeError("new dataset must include 'open_time'")
 
@@ -240,9 +275,13 @@ def prepare_new_kline_dataframe(
     except Exception as exc:  # noqa: BLE001
         log(f"⚠️  Failed to backfill raw Coinbase prices: {exc}")
 
-    add_recent_low_features(d)
-    add_support_resistance_features(d)
-    add_trend_and_volatility_features(d)
+    # Skip costly recomputation if columns already present (e.g., precomputed dataset)
+    if not {"recent_low_distance_pct", "recent_low_age"}.issubset(d.columns):
+        add_recent_low_features(d)
+    if not {"support_dist_pct", "resistance_dist_pct"}.issubset(d.columns):
+        add_support_resistance_features(d)
+    if not {"linfit_close_60", "dir_vol_ratio_60"}.issubset(d.columns):
+        add_trend_and_volatility_features(d)
     for extra in (
         "recent_low_distance_pct",
         "recent_low_age",
@@ -716,50 +755,34 @@ def apply_data_augmentation(
 
 
 # ---------------------------------------------------------------------------
-# Sequence extraction
+# Parallel helpers
 # ---------------------------------------------------------------------------
 
-def extract_sequences_from_new_kline(
-    candles: pd.DataFrame,
-    hist_candles: int,
-    horizon_candles: int,
+def _extract_buy_chunk(
+    start: int,
+    end: int,
+    hist: int,
+    horizon: int,
     min_window_range_bps: float,
-    hold_minutes: int,
-    bps: int,
-) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
-    hist = max(hist_candles, NEW_HISTORY_CANDLES)
-    horizon = max(horizon_candles, NEW_FUTURE_CANDLES)
-    min_total = hist + horizon
+    base_features: np.ndarray,
+    close_raw: np.ndarray,
+    volume_raw: np.ndarray,
+    hazard: np.ndarray,
+    horizon_minutes_list: List[int],
+    profit_threshold: float,
+    setup_bin_arr: np.ndarray,
+    setup_cont_arr: np.ndarray,
+    mints: np.ndarray,
+    timestamps: np.ndarray,
+) -> Tuple[List[np.ndarray], List[np.ndarray], List[Dict[str, object]]]:
+    loc_X: List[np.ndarray] = []
+    loc_A: List[np.ndarray] = []
+    loc_meta: List[Dict[str, object]] = []
 
-    if len(candles) < min_total:
-        return (
-            np.zeros((0, hist, 1, len(NEW_KLINE_NUMERIC_COLUMNS) + 1), dtype=np.float32),
-            np.zeros((0, hist, 1), dtype=np.float32),
-            pd.DataFrame(),
-        )
-
-    base_features = candles[NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
-    close_raw = candles["close_raw"].astype(np.float32).values
-    volume_raw = candles.get("quote_asset_volume_raw", candles["quote_asset_volume"]).astype(np.float32).values
-
-    setup_bin_df, setup_cont_df = compute_setup_vectors(candles)
-    hazard = event_time_labels(close_raw, hist, horizon, hold_minutes, bps)
-
-    step_minutes = 15
-    horizon_minutes_list = [step_minutes * k for k in range(1, horizon + 1)]
-
-    total_sequences = len(candles) - min_total + 1
-    X_list: List[np.ndarray] = []
-    A_list: List[np.ndarray] = []
-    meta_records: List[Dict[str, object]] = []
-
-    profit_threshold = ACTIVE_CONFIG.PROFITABLE_THRESHOLD
-
-    for seq_start in range(total_sequences):
+    for seq_start in range(start, end):
         seq_end = seq_start + hist
         future_end = seq_end + horizon
 
-        # Enforce structural support/resistance lookback availability.
         if seq_end < STRUCT_SUPPORT_WINDOW:
             continue
 
@@ -785,23 +808,20 @@ def extract_sequences_from_new_kline(
         attn = np.full(hist, ATTN_BASE_WEIGHT, dtype=np.float32)
         attn[-RECENT_ATTENTION_CANDLES:] = ATTN_RECENT_WEIGHT
 
-        future_returns: List[float] = []
-        returns_dict: Dict[str, float] = {}
+        future_returns_np = np.empty(horizon, dtype=np.float32)
         for idx, future_price in enumerate(future_prices, start=1):
             if not np.isfinite(future_price) or future_price <= 0 or current_price <= 0:
                 ret = 0.0
             else:
                 denom = max(abs(current_price), ROI_FLOOR_ABS_PRICE)
                 ret = (future_price - current_price) / denom * 100.0
-            ret = float(np.clip(ret, ACTIVE_CONFIG.ROI_CLIP_MIN, ACTIVE_CONFIG.ROI_CLIP_MAX))
-            minutes_ahead = horizon_minutes_list[idx - 1]
-            returns_dict[f"return_{minutes_ahead}m"] = ret
-            future_returns.append(ret)
+            future_returns_np[idx - 1] = float(np.clip(ret, ACTIVE_CONFIG.ROI_CLIP_MIN, ACTIVE_CONFIG.ROI_CLIP_MAX))
 
-        future_returns_np = np.array(future_returns, dtype=np.float32)
-        short_slice = future_returns_np[:12] if future_returns_np.size else np.zeros(0, dtype=np.float32)
-        med_slice = future_returns_np[:24] if future_returns_np.size else np.zeros(0, dtype=np.float32)
-        hour_slice = future_returns_np[:4] if future_returns_np.size else np.zeros(0, dtype=np.float32)
+        returns_dict = {f"return_{horizon_minutes_list[i]}m": float(future_returns_np[i]) for i in range(horizon)}
+
+        short_slice = future_returns_np[:12]
+        med_slice = future_returns_np[:24]
+        hour_slice = future_returns_np[:4]
 
         short_max = float(short_slice.max()) if short_slice.size else 0.0
         short_arg = int(short_slice.argmax()) + 1 if short_slice.size else 0
@@ -856,15 +876,13 @@ def extract_sequences_from_new_kline(
 
         quant_risk = compute_quantiles_and_barrier(future_returns_np, horizon_minutes_list, profit_threshold)
 
-        # Use the current bar's setup row (seq_end-1) so training inputs
-        # match live inference, which cannot look one bar ahead.
         setup_idx = max(seq_end - 1, 0)
-        setup_bin_target = setup_bin_df.iloc[setup_idx].to_numpy(dtype=np.float32)
-        setup_cont_target = setup_cont_df.iloc[setup_idx].to_numpy(dtype=np.float32)
+        setup_bin_target = setup_bin_arr[setup_idx]
+        setup_cont_target = setup_cont_arr[setup_idx]
 
         meta: Dict[str, object] = {
-            "mint": candles["mint"].iloc[seq_end - 1],
-            "timestamp": candles["timestamp"].iloc[seq_end - 1],
+            "mint": mints[seq_end - 1],
+            "timestamp": timestamps[seq_end - 1],
             "liquidity": float(volume_raw[seq_end - 1]),
             "hazard_event_index_30m": hazard_idx,
             "hazard_event_index_window": hazard_idx,
@@ -901,9 +919,103 @@ def extract_sequences_from_new_kline(
         for col_name, value in zip(SETUP_CONT_BASE_COLS, setup_cont_target):
             meta[f"setup_cont_{col_name}"] = float(value)
 
-        X_list.append(seq_tensor)
-        A_list.append(attn)
-        meta_records.append(meta)
+        loc_X.append(seq_tensor)
+        loc_A.append(attn)
+        loc_meta.append(meta)
+
+    return loc_X, loc_A, loc_meta
+
+
+# ---------------------------------------------------------------------------
+# Sequence extraction
+# ---------------------------------------------------------------------------
+
+def extract_sequences_from_new_kline(
+    candles: pd.DataFrame,
+    hist_candles: int,
+    horizon_candles: int,
+    min_window_range_bps: float,
+    hold_minutes: int,
+    bps: int,
+) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
+    hist = max(hist_candles, NEW_HISTORY_CANDLES)
+    horizon = max(horizon_candles, NEW_FUTURE_CANDLES)
+    min_total = hist + horizon
+
+    if len(candles) < min_total:
+        return (
+            np.zeros((0, hist, 1, len(NEW_KLINE_NUMERIC_COLUMNS) + 1), dtype=np.float32),
+            np.zeros((0, hist, 1), dtype=np.float32),
+            pd.DataFrame(),
+        )
+
+    base_features = candles[NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
+    close_raw = candles["close_raw"].astype(np.float32).values
+    volume_raw = candles.get("quote_asset_volume_raw", candles["quote_asset_volume"]).astype(np.float32).values
+
+    setup_bin_df, setup_cont_df = compute_setup_vectors(candles)
+    setup_bin_arr = setup_bin_df.to_numpy(dtype=np.float32)
+    setup_cont_arr = setup_cont_df.to_numpy(dtype=np.float32)
+    hazard = event_time_labels(close_raw, hist, horizon, hold_minutes, bps)
+
+    step_minutes = 15
+    horizon_minutes_list = [step_minutes * k for k in range(1, horizon + 1)]
+
+    total_sequences = len(candles) - min_total + 1
+    X_list: List[np.ndarray] = []
+    A_list: List[np.ndarray] = []
+    meta_records: List[Dict[str, object]] = []
+
+    profit_threshold = ACTIVE_CONFIG.PROFITABLE_THRESHOLD
+
+    import multiprocessing as mp
+
+    env_workers = int(os.getenv("FB_EXTRACT_WORKERS", "0") or 0)
+    num_workers = max(1, min(mp.cpu_count(), env_workers)) if env_workers > 0 else max(1, mp.cpu_count())
+    env_chunk = int(os.getenv("FB_EXTRACT_CHUNK", "0") or 0)
+    chunk_size = env_chunk if env_chunk > 0 else max(200, total_sequences // (num_workers * 4))
+    ranges: List[Tuple[int, int]] = []
+    start_idx = 0
+    while start_idx < total_sequences:
+        end_idx = min(total_sequences, start_idx + chunk_size)
+        ranges.append((start_idx, end_idx))
+        start_idx = end_idx
+
+    mints = candles["mint"].to_numpy()
+    timestamps = candles["timestamp"].to_numpy()
+
+    if num_workers > 1 and len(ranges) > 1:
+        with mp.get_context("fork").Pool(processes=num_workers) as pool:
+            args_iter = (
+                (start, end, hist, horizon, min_window_range_bps, base_features, close_raw, volume_raw, hazard,
+                 horizon_minutes_list, profit_threshold, setup_bin_arr, setup_cont_arr, mints, timestamps)
+                for start, end in ranges
+            )
+            for loc_X, loc_A, loc_meta in pool.starmap(_extract_buy_chunk, args_iter):
+                X_list.extend(loc_X)
+                A_list.extend(loc_A)
+                meta_records.extend(loc_meta)
+    else:
+        loc_X, loc_A, loc_meta = _extract_buy_chunk(
+            0,
+            total_sequences,
+            hist,
+            horizon,
+            min_window_range_bps,
+            base_features,
+            close_raw,
+            volume_raw,
+            hazard,
+            horizon_minutes_list,
+            profit_threshold,
+            setup_bin_arr,
+            setup_cont_arr,
+            mints,
+            timestamps,
+        )
+        X_list.extend(loc_X)
+        A_list.extend(loc_A)
+        meta_records.extend(loc_meta)
 
     if not X_list:
         return (

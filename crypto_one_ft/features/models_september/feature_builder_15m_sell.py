@@ -201,8 +201,13 @@ def _attach_predictive_features(
 ) -> pd.DataFrame:
     if not enable_predictive:
         return _ensure_predictive_columns(df)
+
+    if all(col in df.columns for col in PREDICTIVE_COLUMNS):
+        return _ensure_predictive_columns(df)
+
+    base = df.drop(columns=[c for c in PREDICTIVE_COLUMNS if c in df.columns], errors="ignore")
     generator = predictive_generator or PredictiveFeatureGenerator()
-    enriched, _ = generator.generate(df)
+    enriched, _ = generator.generate(base)
     return _ensure_predictive_columns(enriched)
 
 
@@ -513,6 +518,29 @@ def prepare_new_kline_dataframe(
     predictive_generator: Optional[PredictiveFeatureGenerator] = None,
 ) -> pd.DataFrame:
     d = df.copy()
+
+    fast_cols = {
+        "timestamp",
+        "recent_low_distance_pct",
+        "recent_low_age",
+        "support_dist_pct",
+        "resistance_dist_pct",
+        "linfit_close_60",
+        "dir_vol_ratio_60",
+        *PREDICTIVE_COLUMNS,
+    }
+    if fast_cols.issubset(set(d.columns)):
+        d["timestamp"] = pd.to_datetime(d["timestamp"], utc=True, errors="coerce")
+        d = d.sort_values("timestamp").reset_index(drop=True)
+        d["timestamp_sec"] = (d["timestamp"].view("int64") // 1_000_000_000).astype(np.int64)
+        if "mint" not in d.columns:
+            d["mint"] = d.get("symbol", "GLOBAL_SOL")
+        for col in BASE_KLINE_NUMERIC_COLUMNS:
+            if f\"{col}_raw\" not in d.columns and col in d.columns:
+                numeric = _ensure_numeric(d[col]).astype(np.float32)
+                d[f\"{col}_raw\"] = numeric.to_numpy(copy=True)
+        return _ensure_predictive_columns(d)
+
     if "open_time" not in d.columns:
         raise RuntimeError("new dataset must include 'open_time'")
 
@@ -544,9 +572,12 @@ def prepare_new_kline_dataframe(
     except Exception as exc:  # noqa: BLE001
         log(f"⚠️  Failed to backfill raw Coinbase prices: {exc}")
 
-    add_recent_low_features(d)
-    add_support_resistance_features(d)
-    add_trend_and_volatility_features(d)
+    if not {"recent_low_distance_pct", "recent_low_age"}.issubset(d.columns):
+        add_recent_low_features(d)
+    if not {"support_dist_pct", "resistance_dist_pct"}.issubset(d.columns):
+        add_support_resistance_features(d)
+    if not {"linfit_close_60", "dir_vol_ratio_60"}.issubset(d.columns):
+        add_trend_and_volatility_features(d)
     for extra in (
         "recent_low_distance_pct",
         "recent_low_age",
