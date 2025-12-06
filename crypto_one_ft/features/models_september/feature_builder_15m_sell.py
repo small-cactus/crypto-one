@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import sys
 import time
 from bisect import bisect_left, bisect_right
@@ -536,9 +537,9 @@ def prepare_new_kline_dataframe(
         if "mint" not in d.columns:
             d["mint"] = d.get("symbol", "GLOBAL_SOL")
         for col in BASE_KLINE_NUMERIC_COLUMNS:
-            if f\"{col}_raw\" not in d.columns and col in d.columns:
+            if f"{col}_raw" not in d.columns and col in d.columns:
                 numeric = _ensure_numeric(d[col]).astype(np.float32)
-                d[f\"{col}_raw\"] = numeric.to_numpy(copy=True)
+                d[f"{col}_raw"] = numeric.to_numpy(copy=True)
         return _ensure_predictive_columns(d)
 
     if "open_time" not in d.columns:
