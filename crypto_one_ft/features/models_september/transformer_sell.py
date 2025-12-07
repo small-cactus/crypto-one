@@ -1,43 +1,37 @@
 #!/usr/bin/env python3
 """
-Hierarchical Evidence-Accumulator Transformer for crypto EXIT "soon" probability on 15m bars.
+Hierarchical Transformer for crypto EXIT timing on 15m bars.
 
-Aligned to the NEW GOAL:
+Key design points in this variant:
 
-- Input window: rolling 60 bars (M=60). Windows overlap by 59/60 steps.
-- Single main output: exit_soon_prob (0..1), where "soon" is implicitly captured via:
-    * discrete-time hazard over a horizon (H steps),
-    * predicted severity over that horizon,
-    * a learned monotone time-discount.
-  Together they produce a single probability-like score that can jump sharply when the newest bar
-  adds decisive evidence, while remaining stable when windows are nearly identical.
+- Input: [B, M, S, F]
+  * B = batch
+  * M = minutes / bars (for 15m sell: M=60)
+  * S = feature-group tokens per bar
+      - If raw input has S=1 "fat" token, we split its dynamic features into
+        S groups (e.g. price / volume / structure) inside the model.
+  * F = total feature width at input (dynamic + setup, with setup last)
 
-Key architecture changes vs prior:
-- Two-scale encoding:
-    * Fine stream over minutes (captures 5–10 step micro-shapes) using LOCAL self-attention + depthwise conv.
-    * Coarse stream over patches (captures 20–55 step macro-shapes) using GLOBAL self-attention over patch tokens.
-- Explicit "innovation gate":
-    * compares newest-minute embedding vs an attentive pool over the previous minutes,
-    * gates an additive update into the decision state so 1 new bar can cause a large, calibrated change.
-- Decision state is a [CLS] token fused via cross-attention to coarse then fine streams.
-- Retains the RL-only head (exit_confidence_rl_head) with detached features, so RL loss does not backprop into backbone.
+- Static setup features (52 dims) are *not* tiled across time. We:
+  * Extract them once from x[:, 0, 0, -setup_dim:].
+  * Encode via SetupEncoder(setup_dim -> hidden_dim).
+  * Use this latent for FiLM modulation in each transformer layer.
+  * Optionally pass it into ROIOptimizedHead.
 
-Input shape:
-- x: [B, M, S, F_total]
-  * M = bars (default 60)
-  * S = feature-group tokens per bar (if S==1, we split dynamic features into groups internally)
-  * F_total = dynamic + setup (setup is last setup_dim dims)
+- Dynamic per-bar features are split into feature groups when S==1:
+  * dynamic_dim = F - setup_dim
+  * feature_group_splits partition [0, dynamic_dim) into contiguous groups.
+  * Each group is projected to hidden_dim independently.
+  * Resulting tensor: [B, M, S_groups, hidden_dim].
 
-Static setup features:
-- Extracted ONCE from x[:, 0, 0, -setup_dim:], encoded to setup_latent and used for FiLM modulation.
+- S is interpreted as "feature groups" rather than time:
+  * Within-minute attention correlates feature-group tokens at each bar.
+  * Across-minute attention correlates bars across history for each group.
+  * Recency prior only acts over minutes (M), not over S.
 
-Outputs:
-- predictions["exit_soon_prob"] : [B]
-- predictions["exit_soon_logit"]: [B] (safe logit of the prob)
-- debug outputs for hazard/severity/time distribution (optional but useful)
-- RL outputs:
-    * predictions["exit_confidence_rl_logit"], predictions["exit_confidence_rl"]
-    * plus the existing ROIOptimizedHead outputs (kept for compatibility)
+- Positional encoding:
+  * HierarchicalPositionalEncoding builds minute + group embeddings.
+  * We use it as a pure positional term and add it to the grouped encodings.
 """
 
 from __future__ import annotations
@@ -92,13 +86,158 @@ def _resolve_precision(
 
 
 # ---------------------------------------------------------------------------
+# Token grouping encoder (works on hidden_dim features)
+# ---------------------------------------------------------------------------
+
+class HierarchicalTokenGroupingEncoder(nn.Module):
+    """
+    Hierarchical token grouping over [B, M, S, H].
+
+    Intended semantics in this design:
+    - M = bars (minutes).
+    - S = feature-group tokens within each bar.
+    - Input features are already in hidden_dim space (post projection).
+    """
+    def __init__(self, input_dim: int, hidden_dim: int = 128, num_groups: int = 128):
+        super().__init__()
+        self.input_dim = input_dim
+        self.hidden_dim = hidden_dim
+        self.num_groups = num_groups
+        self.eps = 1e-8
+
+        # Stage 1: encode each sub-token independently
+        self.second_encoder_pre = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim // 4),
+            nn.GELU(),
+            nn.Dropout(0.05),
+            nn.Linear(hidden_dim // 4, hidden_dim // 2),
+        )
+        self.second_encoder_norm = nn.LayerNorm(hidden_dim // 2, eps=self.eps)
+
+        # Content-based scorer (on pre-norm activations)
+        self.second_score = nn.Sequential(
+            nn.Linear(hidden_dim // 2, hidden_dim // 4),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 4, 1),
+        )
+
+        # Projection up to hidden_dim for fusion
+        self.second_up = nn.Linear(hidden_dim // 2, hidden_dim)
+
+        # Gated fusion of minute + sub-token reps
+        self.fuse_proj = nn.Linear(hidden_dim * 2, hidden_dim)
+        self.fuse_gate = nn.Sequential(
+            nn.Linear(hidden_dim * 2, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.Sigmoid(),
+        )
+        self.fuse_norm = nn.LayerNorm(hidden_dim, eps=self.eps)
+
+        # Minute-level aggregator
+        self.minute_aggregator = nn.Sequential(
+            nn.Linear(hidden_dim // 2, hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, hidden_dim),
+            nn.LayerNorm(hidden_dim, eps=self.eps),
+        )
+
+        # Group assignment and embeddings
+        self.group_assignment = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, num_groups),
+            nn.Softmax(dim=-1),
+        )
+        self.group_embeddings = nn.Embedding(num_groups, hidden_dim)
+
+        # Attentive pooling over minutes for sequence summary
+        self.minute_pool = nn.Linear(hidden_dim, 1)
+
+        # Optional contrastive projection
+        self.contrastive_proj = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.GELU(),
+            nn.Linear(hidden_dim // 2, 64),
+        )
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        token_ids: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """
+        Args:
+            x: [B, M, S, H]   (H == input_dim)
+        Returns:
+            enhanced: [B, M, S, hidden_dim]
+            group_probs: [B, num_groups]
+            contrastive_features: [B, 64]
+        """
+        B, M, S, n_features = x.shape
+        x = torch.nan_to_num(x, nan=0.0, posinf=1e6, neginf=-1e6)
+
+        # Encode sub-tokens
+        x_flat = x.reshape(B * M * S, n_features)
+        second_encodings_pre = self.second_encoder_pre(x_flat)  # [B*M*S, H//2]
+        second_encodings = self.second_encoder_norm(second_encodings_pre)
+
+        second_encodings_pre = second_encodings_pre.reshape(B, M, S, -1)
+        second_encodings = second_encodings.reshape(B, M, S, -1)
+
+        # Aggregate within each minute across S (feature groups)
+        # NOTE: no recency bias along S; groups are unordered.
+        scores = self.second_score(second_encodings_pre).squeeze(-1)  # [B, M, S]
+        second_weights = torch.softmax(scores, dim=-1)  # [B, M, S]
+
+        minute_summaries = torch.sum(
+            second_encodings * second_weights.unsqueeze(-1),
+            dim=2,
+        )  # [B, M, H//2]
+
+        # Minute-level encoding
+        minute_reps = self.minute_aggregator(minute_summaries)  # [B, M, H]
+
+        # Sequence-level group assignment
+        w = torch.softmax(self.minute_pool(minute_reps).squeeze(-1), dim=-1)  # [B, M]
+        seq_summary = (w.unsqueeze(-1) * minute_reps).sum(dim=1)  # [B, H]
+
+        group_probs = self.group_assignment(seq_summary)          # [B, G]
+        group_mix = group_probs @ self.group_embeddings.weight    # [B, H]
+
+        minute_enhanced = minute_reps + group_mix.unsqueeze(1)    # [B, M, H]
+
+        # Gated fusion per sub-token
+        s = self.second_up(second_encodings)                      # [B, M, S, H]
+        m = minute_enhanced.unsqueeze(2).expand(-1, -1, S, -1)    # [B, M, S, H]
+
+        fusion = torch.cat([s, m], dim=-1)                        # [B, M, S, 2H]
+        gate = self.fuse_gate(fusion)                             # [B, M, S, H]
+        mix = gate * s + (1.0 - gate) * m                         # [B, M, S, H]
+
+        enhanced = self.fuse_norm(self.fuse_proj(torch.cat([mix, m], dim=-1)))  # [B, M, S, H]
+
+        # Contrastive features (optional usage)
+        contrastive_features = self.contrastive_proj(seq_summary)  # [B, 64]
+
+        if token_ids is not None:
+            # Hook to add token-specific contrastive weighting if desired
+            pass
+
+        return enhanced, group_probs, contrastive_features
+
+
+# ---------------------------------------------------------------------------
 # Setup encoder (static per-sequence context)
 # ---------------------------------------------------------------------------
 
 class SetupEncoder(nn.Module):
     """
     Encodes the per-sequence static setup vector into hidden_dim.
-    Used for FiLM modulation across layers and optional conditioning to heads.
+
+    This latent is used:
+    - For FiLM modulation across transformer layers.
+    - As optional conditioning input to prediction heads.
     """
     def __init__(self, setup_dim: int, hidden_dim: int):
         super().__init__()
@@ -114,451 +253,264 @@ class SetupEncoder(nn.Module):
 
 
 # ---------------------------------------------------------------------------
-# Feature-group mixing + pooling (within each minute)
+# Hierarchical attention over [M, S]
 # ---------------------------------------------------------------------------
 
-class FeatureGroupMixer(nn.Module):
+class HierarchicalPatternAwareAttention(nn.Module):
     """
-    Mixes feature-group tokens within each minute (S tokens) using self-attention.
-    Groups are treated as unordered (no positional encoding along S).
-    """
-    def __init__(self, hidden_dim: int, num_heads: int = 4, dropout: float = 0.05, eps: float = 1e-8):
-        super().__init__()
-        self.mha = nn.MultiheadAttention(hidden_dim, num_heads, dropout=dropout, batch_first=True)
-        self.norm1 = nn.LayerNorm(hidden_dim, eps=eps)
-        self.norm2 = nn.LayerNorm(hidden_dim, eps=eps)
-        self.ff = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim * 2),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim * 2, hidden_dim),
-        )
-        self.drop = nn.Dropout(dropout)
+    True hierarchical attention for [periods, sub_steps, features] structure:
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    - Within-period attention: correlates sub-steps (here: feature-group tokens)
+      within each period.
+    - Across-period attention: correlates patterns across the historical window,
+      for each feature group.
+    - Recency prior acts over minutes (M), not within-group index S.
+    """
+    def __init__(self, hidden_dim: int, num_heads: int = 8, eps: float = 1e-8):
+        super().__init__()
+        assert hidden_dim % num_heads == 0
+        self.hidden_dim = hidden_dim
+        self.num_heads = num_heads
+        self.head_dim = hidden_dim // num_heads
+        self.eps = eps
+
+        # Within-minute attention over S
+        self.within_q = nn.Linear(hidden_dim, hidden_dim)
+        self.within_k = nn.Linear(hidden_dim, hidden_dim)
+        self.within_v = nn.Linear(hidden_dim, hidden_dim)
+
+        # Across-minute attention over M
+        self.across_q = nn.Linear(hidden_dim, hidden_dim)
+        self.across_k = nn.Linear(hidden_dim, hidden_dim)
+        self.across_v = nn.Linear(hidden_dim, hidden_dim)
+
+        # Output projection combining both attention types
+        self.out_proj = nn.Linear(hidden_dim * 2, hidden_dim)
+
+        self.scale = math.sqrt(self.head_dim) + eps
+        self.alpha = nn.Parameter(torch.zeros(num_heads))
+
+        # (Optionally usable) scalar weights if you ever want to blend within/across explicitly.
+        self.within_weight = nn.Parameter(torch.tensor(0.5))
+        self.across_weight = nn.Parameter(torch.tensor(0.5))
+
+    def forward(
+        self,
+        x: torch.Tensor,
+        prior_weights: Optional[torch.Tensor] = None,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
             x: [B, M, S, H]
+            prior_weights: optional recency prior over minutes
+                - Shape [B, M] or [B, M, 1].
         Returns:
-            x: [B, M, S, H] mixed within each minute
+            output: [B, M, S, H]
+            compact_attn: representative within-minute attention
+                [B, num_heads, S, S] from the last minute.
         """
         B, M, S, H = x.shape
         x = torch.nan_to_num(x, nan=0.0, posinf=1e6, neginf=-1e6)
 
-        y = self.norm1(x).reshape(B * M, S, H)
-        attn_out, _ = self.mha(y, y, y, need_weights=False)
-        attn_out = attn_out.reshape(B, M, S, H)
-        x = x + self.drop(attn_out)
+        if prior_weights is not None:
+            if prior_weights.dim() == 3:  # [B, M, 1] or [B, M, S]
+                prior_weights = prior_weights.mean(dim=-1)
+            # Clamp to avoid log(0)
+            prior_weights = torch.nan_to_num(prior_weights, nan=0.1).clamp_(1e-6, 1.0)
 
-        f = self.ff(self.norm2(x))
-        x = x + self.drop(f)
-        return x
+        # ========== WITHIN-MINUTE ATTENTION (over S) ==========
+        within_outputs: List[torch.Tensor] = []
+
+        # One minute at a time to keep shape handling simple
+        for m in range(M):
+            minute_data = x[:, m, :, :]  # [B, S, H]
+
+            q = self.within_q(minute_data).reshape(B, S, self.num_heads, self.head_dim).transpose(1, 2)
+            k = self.within_k(minute_data).reshape(B, S, self.num_heads, self.head_dim).transpose(1, 2)
+            v = self.within_v(minute_data).reshape(B, S, self.num_heads, self.head_dim).transpose(1, 2)
+
+            # Features within a minute are unordered: allow full attention over S
+            scores = (q @ k.transpose(-2, -1)) / self.scale  # [B, heads, S, S]
+
+            attn = F.softmax(scores, dim=-1)
+            attn = torch.nan_to_num(attn, nan=1.0 / S)
+
+            out = (attn @ v).transpose(1, 2).reshape(B, S, H)  # [B, S, H]
+
+            if m == M - 1:
+                self._last_within_attn = attn.detach()  # [B, heads, S, S]
+
+            within_outputs.append(out)
+
+        within_attended = torch.stack(within_outputs, dim=1)  # [B, M, S, H]
+
+        # ========== ACROSS-MINUTE ATTENTION (over M) ==========
+        across_outputs: List[torch.Tensor] = []
+
+        for s in range(S):
+            seq = x[:, :, s, :]  # [B, M, H]
+
+            q = self.across_q(seq).reshape(B, M, self.num_heads, self.head_dim).transpose(1, 2)
+            k = self.across_k(seq).reshape(B, M, self.num_heads, self.head_dim).transpose(1, 2)
+            v = self.across_v(seq).reshape(B, M, self.num_heads, self.head_dim).transpose(1, 2)
+
+            scores = (q @ k.transpose(-2, -1)) / self.scale  # [B, heads, M, M]
+
+            # Causal mask over minutes
+            causal_mask = torch.triu(
+                torch.ones(M, M, device=x.device, dtype=torch.bool),
+                diagonal=1,
+            )
+            scores = scores.masked_fill(causal_mask, float("-inf"))
+
+            # Apply recency prior only over minutes (keys)
+            if prior_weights is not None:
+                logp = torch.log(prior_weights)  # [B, M]
+                bias = self.alpha.view(1, -1, 1, 1) * logp.view(B, 1, 1, M)
+                scores = scores + bias
+
+            attn = F.softmax(scores, dim=-1)
+            attn = torch.nan_to_num(attn, nan=1.0 / M)
+
+            out = (attn @ v).transpose(1, 2).reshape(B, M, H)  # [B, M, H]
+            across_outputs.append(out)
+
+        across_attended = torch.stack(across_outputs, dim=2)  # [B, M, S, H]
+
+        # ========== COMBINE WITHIN & ACROSS ==========
+        combined = torch.cat([within_attended, across_attended], dim=-1)  # [B, M, S, 2H]
+        output = self.out_proj(combined)  # [B, M, S, H]
+
+        if hasattr(self, "_last_within_attn") and self._last_within_attn is not None:
+            compact_attn = self._last_within_attn
+        else:
+            compact_attn = torch.zeros(B, self.num_heads, S, S, device=x.device)
+
+        return output, compact_attn
 
 
-class AttnPoolOverTokens(nn.Module):
-    """
-    Attentive pooling over the token axis (e.g., over S feature-groups, or over T time tokens).
-    """
-    def __init__(self, hidden_dim: int, eps: float = 1e-8):
+# ---------------------------------------------------------------------------
+# Transformer block with FiLM from setup latent
+# ---------------------------------------------------------------------------
+
+class HierarchicalTransformerLayer(nn.Module):
+    def __init__(self, hidden_dim: int, num_heads: int, use_checkpointing: bool = True):
         super().__init__()
-        self.hidden_dim = hidden_dim
-        self.query = nn.Parameter(torch.randn(hidden_dim) * 0.02)
-        self.eps = eps
+        self.use_checkpointing = use_checkpointing
+        self.attn = HierarchicalPatternAwareAttention(hidden_dim, num_heads)
 
-    def forward(self, x: torch.Tensor, dim: int) -> torch.Tensor:
-        """
-        Args:
-            x: [..., N, H]
-            dim: axis to pool over (must be the token axis right before last dim)
-        Returns:
-            pooled: x with axis 'dim' removed, shape [..., H]
-        """
-        x = torch.nan_to_num(x, nan=0.0, posinf=1e6, neginf=-1e6)
-
-        # Move dim to second-last position for convenience
-        if dim != x.dim() - 2:
-            x = x.movedim(dim, x.dim() - 2)
-
-        # x: [..., N, H]
-        scores = (x * self.query.view(*([1] * (x.dim() - 1)), -1)).sum(dim=-1)  # [..., N]
-        scores = scores / (math.sqrt(self.hidden_dim) + self.eps)
-        w = torch.softmax(scores, dim=-1)
-        pooled = (w.unsqueeze(-1) * x).sum(dim=-2)  # [..., H]
-        return pooled
-
-
-# ---------------------------------------------------------------------------
-# Positional encodings (minutes + patches)
-# ---------------------------------------------------------------------------
-
-class LearnedPositionalEncoding(nn.Module):
-    def __init__(self, max_len: int, hidden_dim: int):
-        super().__init__()
-        self.emb = nn.Embedding(max_len, hidden_dim)
-
-    def forward(self, length: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        pos = torch.arange(length, device=device)
-        return self.emb(pos).to(dtype=dtype)  # [T, H]
-
-
-# ---------------------------------------------------------------------------
-# Transformer blocks (local / global self-attn)
-# ---------------------------------------------------------------------------
-
-class _FiLM(nn.Module):
-    """
-    Produces (gamma, beta) from setup latent. Applied as:
-        x -> x * (1 + s_g * tanh(gamma)) + s_b * tanh(beta)
-    so identity is easy and stable.
-    """
-    def __init__(self, hidden_dim: int, scale_gamma: float = 0.2, scale_beta: float = 0.2):
-        super().__init__()
-        self.hidden_dim = hidden_dim
-        self.scale_gamma = float(scale_gamma)
-        self.scale_beta = float(scale_beta)
-        self.net = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
+        self.ff = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim),
             nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim * 2),
+            nn.Dropout(0.05),
+            nn.Linear(hidden_dim, hidden_dim),
         )
 
-    def forward(self, setup_latent: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        film = self.net(setup_latent)  # [B, 2H]
-        gamma, beta = torch.chunk(film, 2, dim=-1)
-        return gamma, beta
+        self.norm1 = nn.LayerNorm(hidden_dim, eps=1e-8)
+        self.norm2 = nn.LayerNorm(hidden_dim, eps=1e-8)
+        self.dropout = nn.Dropout(0.05)
 
-    def apply(self, x: torch.Tensor, gamma: Optional[torch.Tensor], beta: Optional[torch.Tensor]) -> torch.Tensor:
+    @staticmethod
+    def _apply_film(x: torch.Tensor, gamma: Optional[torch.Tensor], beta: Optional[torch.Tensor]) -> torch.Tensor:
         if gamma is None or beta is None:
             return x
-        g = 1.0 + self.scale_gamma * torch.tanh(gamma)
-        b = self.scale_beta * torch.tanh(beta)
-        # Broadcast across time axis (and any additional leading axes)
-        while g.dim() < x.dim():
-            g = g.unsqueeze(1)
-            b = b.unsqueeze(1)
-        return x * g + b
+        return gamma.unsqueeze(1).unsqueeze(2) * x + beta.unsqueeze(1).unsqueeze(2)
 
-
-def _build_local_attn_mask(T: int, window: int, device: torch.device) -> torch.Tensor:
-    """
-    Boolean mask for nn.MultiheadAttention(attn_mask=...):
-    True = disallowed attention.
-    Allows attention within +/- window around each position.
-    """
-    idx = torch.arange(T, device=device)
-    dist = (idx[:, None] - idx[None, :]).abs()
-    return dist > window  # [T, T] bool
-
-
-class LocalSelfAttentionBlock(nn.Module):
-    """
-    Pre-LN block: local self-attn + depthwise conv residual + FFN.
-    """
-    def __init__(
-        self,
-        hidden_dim: int,
-        num_heads: int,
-        local_window: int = 8,
-        dropout: float = 0.05,
-        use_checkpointing: bool = True,
-        eps: float = 1e-8,
-    ):
-        super().__init__()
-        self.hidden_dim = hidden_dim
-        self.local_window = int(local_window)
-        self.use_checkpointing = bool(use_checkpointing)
-
-        self.mha = nn.MultiheadAttention(hidden_dim, num_heads, dropout=dropout, batch_first=True)
-        self.norm1 = nn.LayerNorm(hidden_dim, eps=eps)
-
-        self.conv_norm = nn.LayerNorm(hidden_dim, eps=eps)
-        self.dw_conv = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=5, padding=2, groups=hidden_dim)
-        self.pw_conv = nn.Conv1d(hidden_dim, hidden_dim, kernel_size=1)
-
-        self.norm2 = nn.LayerNorm(hidden_dim, eps=eps)
-        self.ff = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim * 4),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim * 4, hidden_dim),
-        )
-
-        self.drop = nn.Dropout(dropout)
-
-    def _forward_impl(
+    def _attention_block(
         self,
         x: torch.Tensor,
-        attn_mask: torch.Tensor,
+        prior_weights: Optional[torch.Tensor],
         gamma: Optional[torch.Tensor],
         beta: Optional[torch.Tensor],
-        film: Optional[_FiLM],
-    ) -> torch.Tensor:
-        # Local self-attention
-        y = self.norm1(x)
-        if film is not None:
-            y = film.apply(y, gamma, beta)
-        attn_out, _ = self.mha(y, y, y, attn_mask=attn_mask, need_weights=False)
-        x = x + self.drop(attn_out)
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        y, attn_weights = self.attn(self.norm1(self._apply_film(x, gamma, beta)), prior_weights)
+        return x + self.dropout(y), attn_weights
 
-        # Depthwise conv residual (shape bias)
-        z = self.conv_norm(x)
-        if film is not None:
-            z = film.apply(z, gamma, beta)
-        z = z.transpose(1, 2)  # [B, H, T]
-        z = self.pw_conv(self.dw_conv(z)).transpose(1, 2)  # [B, T, H]
-        x = x + self.drop(z)
-
-        # FFN
-        f = self.norm2(x)
-        if film is not None:
-            f = film.apply(f, gamma, beta)
-        x = x + self.drop(self.ff(f))
-        return x
-
-    def forward(
-        self,
-        x: torch.Tensor,                 # [B, T, H]
-        attn_mask: torch.Tensor,         # [T, T] bool
-        gamma: Optional[torch.Tensor] = None,
-        beta: Optional[torch.Tensor] = None,
-        film: Optional[_FiLM] = None,
-    ) -> torch.Tensor:
-        if self.use_checkpointing and x.requires_grad:
-            return checkpoint.checkpoint(
-                self._forward_impl,
-                x,
-                attn_mask,
-                gamma if gamma is not None else torch.zeros(1, device=x.device, dtype=x.dtype),
-                beta if beta is not None else torch.zeros(1, device=x.device, dtype=x.dtype),
-                film if film is not None else _NoOpFiLM(),
-                use_reentrant=False,
-            )
-        return self._forward_impl(x, attn_mask, gamma, beta, film)
-
-
-class GlobalSelfAttentionBlock(nn.Module):
-    """
-    Pre-LN block: global self-attn + FFN.
-    """
-    def __init__(
-        self,
-        hidden_dim: int,
-        num_heads: int,
-        dropout: float = 0.05,
-        use_checkpointing: bool = True,
-        eps: float = 1e-8,
-    ):
-        super().__init__()
-        self.use_checkpointing = bool(use_checkpointing)
-        self.mha = nn.MultiheadAttention(hidden_dim, num_heads, dropout=dropout, batch_first=True)
-        self.norm1 = nn.LayerNorm(hidden_dim, eps=eps)
-        self.norm2 = nn.LayerNorm(hidden_dim, eps=eps)
-        self.ff = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim * 4),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim * 4, hidden_dim),
-        )
-        self.drop = nn.Dropout(dropout)
-
-    def _forward_impl(
+    def _feedforward_block(
         self,
         x: torch.Tensor,
         gamma: Optional[torch.Tensor],
         beta: Optional[torch.Tensor],
-        film: Optional[_FiLM],
     ) -> torch.Tensor:
-        y = self.norm1(x)
-        if film is not None:
-            y = film.apply(y, gamma, beta)
-        attn_out, _ = self.mha(y, y, y, need_weights=False)
-        x = x + self.drop(attn_out)
-
-        f = self.norm2(x)
-        if film is not None:
-            f = film.apply(f, gamma, beta)
-        x = x + self.drop(self.ff(f))
-        return x
+        f = self.ff(self.norm2(self._apply_film(x, gamma, beta)))
+        return x + self.dropout(f)
 
     def forward(
         self,
-        x: torch.Tensor,  # [B, T, H]
+        x: torch.Tensor,
+        prior_weights: Optional[torch.Tensor] = None,
         gamma: Optional[torch.Tensor] = None,
         beta: Optional[torch.Tensor] = None,
-        film: Optional[_FiLM] = None,
-    ) -> torch.Tensor:
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.use_checkpointing and x.requires_grad:
-            return checkpoint.checkpoint(
-                self._forward_impl,
+            x_attn, attn_weights = checkpoint.checkpoint(
+                self._attention_block,
                 x,
-                gamma if gamma is not None else torch.zeros(1, device=x.device, dtype=x.dtype),
-                beta if beta is not None else torch.zeros(1, device=x.device, dtype=x.dtype),
-                film if film is not None else _NoOpFiLM(),
+                prior_weights,
+                gamma,
+                beta,
                 use_reentrant=False,
             )
-        return self._forward_impl(x, gamma, beta, film)
+            x_out = checkpoint.checkpoint(
+                self._feedforward_block,
+                x_attn,
+                gamma,
+                beta,
+                use_reentrant=False,
+            )
+        else:
+            x_attn, attn_weights = self._attention_block(x, prior_weights, gamma, beta)
+            x_out = self._feedforward_block(x_attn, gamma, beta)
 
-
-class CLSCrossAttentionBlock(nn.Module):
-    """
-    Cross-attention block: [CLS] attends to a token sequence (coarse or fine), then FFN.
-    """
-    def __init__(
-        self,
-        hidden_dim: int,
-        num_heads: int,
-        dropout: float = 0.05,
-        eps: float = 1e-8,
-    ):
-        super().__init__()
-        self.mha = nn.MultiheadAttention(hidden_dim, num_heads, dropout=dropout, batch_first=True)
-        self.norm_q = nn.LayerNorm(hidden_dim, eps=eps)
-        self.norm_kv = nn.LayerNorm(hidden_dim, eps=eps)
-        self.norm2 = nn.LayerNorm(hidden_dim, eps=eps)
-        self.ff = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim * 4),
-            nn.GELU(),
-            nn.Dropout(dropout),
-            nn.Linear(hidden_dim * 4, hidden_dim),
-        )
-        self.drop = nn.Dropout(dropout)
-
-    def forward(
-        self,
-        cls: torch.Tensor,    # [B, 1, H]
-        tokens: torch.Tensor, # [B, T, H]
-    ) -> torch.Tensor:
-        q = self.norm_q(cls)
-        kv = self.norm_kv(tokens)
-        attn_out, _ = self.mha(q, kv, kv, need_weights=False)  # [B, 1, H]
-        cls = cls + self.drop(attn_out)
-
-        f = self.norm2(cls)
-        cls = cls + self.drop(self.ff(f))
-        return cls
-
-
-class _NoOpFiLM(_FiLM):
-    """Used only to satisfy checkpoint signature when FiLM is absent."""
-    def __init__(self):
-        super().__init__(hidden_dim=1)
-
-    def forward(self, setup_latent: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        raise RuntimeError("NoOpFiLM.forward() should never be called.")
-
-    def apply(self, x: torch.Tensor, gamma: Optional[torch.Tensor], beta: Optional[torch.Tensor]) -> torch.Tensor:
-        return x
+        return x_out, attn_weights
 
 
 # ---------------------------------------------------------------------------
-# Main hazard+severity->single "soon" score head
+# Prediction heads
 # ---------------------------------------------------------------------------
 
-class HazardSeveritySoonHead(nn.Module):
-    """
-    Produces a discrete-time hazard curve and severity curve over horizon H,
-    then collapses them to a single exit_soon_prob in [0,1].
-
-    - hazard[t] in (0,1): P(event at t | not yet happened)
-    - severity[t] in (0,1): model's severity weighting at t
-    - weights w[t] > 0, monotone decreasing: learned time discount
-    - event-time probability:
-        P(T=t) = hazard[t] * Π_{k<t} (1-hazard[k])
-    - score:
-        score = Σ_t w_norm[t] * P(T=t) * severity[t]
-    """
-    def __init__(self, hidden_dim: int, horizon: int = 30, eps: float = 1e-8):
+class PredictionHead(nn.Module):
+    def __init__(self, hidden_dim: int, horizon_minutes: int):
         super().__init__()
-        self.H = int(horizon)
-        self.eps = eps
-
-        self.hazard_head = nn.Sequential(
-            nn.LayerNorm(hidden_dim, eps=eps),
+        self.agg = nn.Sequential(
             nn.Linear(hidden_dim, hidden_dim // 2),
             nn.GELU(),
             nn.Dropout(0.05),
-            nn.Linear(hidden_dim // 2, self.H),
+            nn.LayerNorm(hidden_dim // 2, eps=1e-8),
         )
-        self.severity_head = nn.Sequential(
-            nn.LayerNorm(hidden_dim, eps=eps),
-            nn.Linear(hidden_dim, hidden_dim // 2),
+        if horizon_minutes <= 5:
+            rh, eh = hidden_dim // 3, hidden_dim // 4
+        elif horizon_minutes <= 15:
+            rh, eh = hidden_dim // 2, hidden_dim // 3
+        else:
+            rh, eh = hidden_dim // 2, hidden_dim // 2
+
+        self.rank_head = nn.Sequential(
+            nn.Linear(hidden_dim // 2, rh),
             nn.GELU(),
             nn.Dropout(0.05),
-            nn.Linear(hidden_dim // 2, self.H),
+            nn.Linear(rh, rh // 2),
+            nn.GELU(),
+            nn.Dropout(0.05),
+            nn.Linear(rh // 2, 1),
+        )
+        self.return_head = nn.Sequential(
+            nn.Linear(hidden_dim // 2, eh),
+            nn.GELU(),
+            nn.Dropout(0.05),
+            nn.Linear(eh, 1),
         )
 
-        # Learn monotone decreasing discount via exp(-cumsum(softplus(raw))).
-        # Initialize raw below 0 => small increments => gentle discount.
-        self.raw_discount = nn.Parameter(torch.full((self.H,), -4.0))
+    def forward(self, h_seq: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        # h_seq: [B, T, H]
+        last = torch.nan_to_num(h_seq[:, -1, :], nan=0.0)
+        z = self.agg(last)
+        return self.rank_head(z).squeeze(-1), self.return_head(z).squeeze(-1)
 
-        # Temperature for calibration; keep at 1.0 by default so prior inits hold.
-        # (Training can still learn a different temp if useful.)
-        self.temperature = nn.Parameter(torch.tensor(1.0))
-
-    def forward(self, decision: torch.Tensor) -> Dict[str, torch.Tensor]:
-        """
-        Args:
-            decision: [B, HIDDEN] decision state (typically CLS after fusion+innovation)
-        Returns dict with:
-            exit_soon_prob: [B]
-            hazard_logits: [B, H]
-            hazard: [B, H]
-            severity_logits: [B, H]
-            severity: [B, H]
-            p_time: [B, H] -- P(T=t) discretized over horizon
-            censor_prob: [B] -- P(no event in horizon)
-            w: [H] -- normalized discount weights
-        """
-        B = decision.shape[0]
-        dtype = decision.dtype
-        device = decision.device
-
-        # Hazard / severity logits
-        hazard_logits = self.hazard_head(decision) / (self.temperature.clamp_min(0.05))
-        severity_logits = self.severity_head(decision)
-
-        hazard = torch.sigmoid(hazard_logits).clamp(1e-6, 1.0 - 1e-6)     # [B, H]
-        severity = torch.sigmoid(severity_logits).clamp(0.0, 1.0)         # [B, H]
-
-        # Monotone decreasing discount weights, normalized
-        d = F.softplus(self.raw_discount).to(dtype=dtype, device=device)  # [H] positive
-        discount = torch.exp(-torch.cumsum(d, dim=0)).clamp_min(self.eps) # [H] decreasing
-        # Scale weights so they sum to H (not 1), keeping score in a 0..1-ish range
-        w = self.H * discount / (discount.sum() + self.eps)               # [H]
-
-        # Discrete survival and event time probs
-        one_minus = (1.0 - hazard).clamp(self.eps, 1.0)   # [B, H]
-        survival = torch.cumprod(
-            torch.cat([torch.ones(B, 1, device=device, dtype=dtype), one_minus[:, :-1]], dim=-1),
-            dim=-1,
-        )  # [B, H] with survival[t] = Π_{k<t} (1-hazard[k])
-        p_time = hazard * survival  # [B, H]
-        censor_prob = torch.cumprod(one_minus, dim=-1)[:, -1]  # [B]
-
-        # Collapse to a single probability-like score in [0,1]
-        score = (p_time * severity * w.view(1, -1)).sum(dim=-1).clamp(0.0, 1.0)   # [B]
-
-        return {
-            "exit_soon_prob": score,
-            "hazard_logits": hazard_logits,
-            "hazard": hazard,
-            "severity_logits": severity_logits,
-            "severity": severity,
-            "p_time": p_time,
-            "censor_prob": censor_prob,
-            "w": w,
-        }
-
-
-# ---------------------------------------------------------------------------
-# RL / ROI head (retained as requested)
-# ---------------------------------------------------------------------------
 
 class ROIOptimizedHead(nn.Module):
     """
-    Direct ROI prediction head (kept for compatibility).
-    Retains a dedicated RL-only exit confidence head with detached backbone features.
+    Direct ROI prediction head that learns to identify optimal exit points across a horizon.
     """
     def __init__(
         self,
@@ -570,7 +522,7 @@ class ROIOptimizedHead(nn.Module):
         super().__init__()
         self.horizon = int(horizon_minutes)
         self.num_exit_steps = max(1, int(num_exit_steps))
-        self.exit_classes = self.num_exit_steps + 1  # 0 = no exit, 1..N = step index
+        self.exit_classes = self.num_exit_steps + 1  # 0 = no profitable exit, 1..N = step index
         self.setup_latent_dim = int(setup_latent_dim)
 
         self.pre_head_norm = nn.LayerNorm(hidden_dim)
@@ -580,14 +532,6 @@ class ROIOptimizedHead(nn.Module):
             nn.GELU(),
             nn.Dropout(0.05),
             nn.Linear(hidden_dim, self.exit_classes),
-        )
-
-        # Dedicated RL-only exit confidence head (keeps backbone gradients off via detach)
-        self.exit_confidence_rl_head = nn.Sequential(
-            nn.LayerNorm(hidden_dim),
-            nn.Linear(hidden_dim, hidden_dim // 2),
-            nn.GELU(),
-            nn.Linear(hidden_dim // 2, 1),
         )
 
         self.exit_positive_head = nn.Sequential(
@@ -649,11 +593,6 @@ class ROIOptimizedHead(nn.Module):
         exit_probs = F.softmax(exit_logits, dim=-1)
         positive_logits = self.exit_positive_head(u)
 
-        # RL-only head uses detached features so RL loss does not change the backbone
-        u_detached = u.detach()
-        exit_confidence_rl_logit = self.exit_confidence_rl_head(u_detached).squeeze(-1)
-        exit_confidence_rl = torch.sigmoid(exit_confidence_rl_logit)
-
         raw_roi = self.expected_roi_head(u).squeeze(-1)
         expected_roi = self.roi_scale * raw_roi + self.roi_bias
 
@@ -667,13 +606,150 @@ class ROIOptimizedHead(nn.Module):
             "exit_step_logits": exit_logits,
             "exit_step_probs": exit_probs,
             "exit_step_positive_logits": positive_logits,
-            "exit_confidence_rl_logit": exit_confidence_rl_logit,
-            "exit_confidence_rl": exit_confidence_rl,
             "exit_confidence": exit_confidence_logit,
             "expected_roi": expected_roi,
             "risk_probability": risk_prob,
             "prediction_confidence": prediction_confidence,
         }
+
+
+class SetupPredictionHead(nn.Module):
+    def __init__(self, hidden_dim: int, bin_dim: int, cont_dim: int):
+        super().__init__()
+        self.bin_dim = int(bin_dim)
+        self.cont_dim = int(cont_dim)
+        self.latent = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+        )
+        self.bin_head = nn.Linear(hidden_dim, self.bin_dim) if self.bin_dim > 0 else None
+        self.cont_head = nn.Linear(hidden_dim, self.cont_dim) if self.cont_dim > 0 else None
+
+    def forward(self, h_seq: torch.Tensor) -> Dict[str, torch.Tensor]:
+        last = torch.nan_to_num(h_seq[:, -1, :], nan=0.0)
+        latent = self.latent(last)
+        out: Dict[str, torch.Tensor] = {"latent": latent}
+        if self.bin_head is not None:
+            logits = self.bin_head(latent)
+            out["logits"] = logits
+            out["probs"] = torch.sigmoid(logits)
+        if self.cont_head is not None:
+            out["cont"] = self.cont_head(latent)
+        return out
+
+
+class QuantileRiskHead(nn.Module):
+    def __init__(self, hidden_dim: int, num_quantiles: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.LayerNorm(hidden_dim),
+            nn.Linear(hidden_dim, hidden_dim),
+            nn.GELU(),
+            nn.Linear(hidden_dim, num_quantiles),
+        )
+
+    def forward(self, h_seq: torch.Tensor) -> torch.Tensor:
+        last = torch.nan_to_num(h_seq[:, -1, :], nan=0.0)
+        return self.net(last)
+
+
+class EventTimeHead(nn.Module):
+    """
+    Event-time head.
+
+    Logits order: [censor, t=1, ..., t=H].
+    """
+    def __init__(self, hidden_dim: int, horizon_minutes: int = 30):
+        super().__init__()
+        self.H = int(horizon_minutes)
+        self.net = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.GELU(),
+            nn.Dropout(0.05),
+            nn.Linear(hidden_dim // 2, self.H + 1),
+        )
+
+    def forward(
+        self,
+        h_seq: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        last = torch.nan_to_num(h_seq[:, -1, :], nan=0.0)
+        logits = self.net(last)              # [B, H+1]
+        probs = F.softmax(logits, dim=-1)
+        censor = probs[:, 0]
+        p1m = probs[:, 1]
+        p5m = probs[:, 1:6].sum(dim=-1)
+        return logits, probs, p1m, p5m, censor
+
+
+# ---------------------------------------------------------------------------
+# Positional encoding (minute + feature-group)
+# ---------------------------------------------------------------------------
+
+class HierarchicalPositionalEncoding(nn.Module):
+    """
+    Hierarchical positional encoding for [B, M, S, H].
+
+    - Minute embeddings over M.
+    - "Second" embeddings reused as feature-group embeddings over S.
+    - Adds a learned recency decay over both axes.
+    """
+    def __init__(self, d_model: int, max_minutes: int = 60, seconds_per_minute: int = 3):
+        super().__init__()
+        self.d_model = d_model
+        self.max_minutes = max_minutes
+        self.seconds_per_minute = seconds_per_minute
+
+        self.minute_embeddings = nn.Embedding(max_minutes, d_model // 2)
+        self.second_embeddings = nn.Embedding(seconds_per_minute, d_model // 2)
+
+        self.combine_proj = nn.Linear(d_model, d_model)
+
+        self.minute_decay = nn.Parameter(torch.tensor(0.01))
+        self.second_decay = nn.Parameter(torch.tensor(0.001))
+
+        self.scale = nn.Parameter(torch.tensor(0.1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            x: [B, M, S, H] (only shape is used; x itself is ignored except shape)
+        Returns:
+            positional_encoding: [B, M, S, H]
+        """
+        B, M, S, H = x.shape
+        device = x.device
+        dtype = x.dtype
+
+        minute_positions = torch.arange(M, device=device).unsqueeze(1).expand(-1, S)  # [M, S]
+        second_positions = torch.arange(S, device=device).unsqueeze(0).expand(M, -1)  # [M, S]
+
+        minute_emb = self.minute_embeddings(minute_positions)  # [M, S, H//2]
+        second_emb = self.second_embeddings(
+            torch.clamp(second_positions, max=self.seconds_per_minute - 1)
+        )  # [M, S, H//2]
+
+        combined_emb = torch.cat([minute_emb, second_emb], dim=-1)  # [M, S, H]
+
+        minute_weights = torch.exp(
+            -self.minute_decay * (M - 1 - torch.arange(M, device=device, dtype=dtype))
+        )
+        second_weights = torch.exp(
+            -self.second_decay * (S - 1 - torch.arange(S, device=device, dtype=dtype))
+        )
+
+        recency_bias = (
+            minute_weights.unsqueeze(1).unsqueeze(-1)
+            + second_weights.unsqueeze(0).unsqueeze(-1)
+        )  # [M, S, 1]
+
+        weighted_emb = combined_emb * recency_bias
+        final_pos_emb = self.combine_proj(weighted_emb)  # [M, S, H]
+
+        final_pos_emb = final_pos_emb.unsqueeze(0).expand(B, -1, -1, -1)  # [B, M, S, H]
+
+        return self.scale * final_pos_emb
 
 
 # ---------------------------------------------------------------------------
@@ -682,36 +758,30 @@ class ROIOptimizedHead(nn.Module):
 
 class HierarchicalBuySignalTransformer(nn.Module):
     """
-    Evidence-Accumulator Transformer producing exit_soon_prob from a rolling 60-bar window.
+    Hierarchical Transformer with feature-group tokens and static setup context.
 
-    - Keeps the original input conventions and setup factoring.
-    - Replaces hierarchical MxS attention trunk with:
-        (1) within-minute group mixing,
-        (2) fine local-time encoder,
-        (3) coarse patch encoder,
-        (4) CLS cross-fusion,
-        (5) explicit innovation gate,
-        (6) hazard+severity->single score head.
-    - Retains the RL head via ROIOptimizedHead.
+    Intended 15m SELL usage:
+    - Input dim: 24 dynamic + 52 setup = 76.
+    - History: 60 bars (M=60).
+    - S (sub_steps) will be 1 on-disk and expanded to S=3 feature-group tokens in forward().
     """
     def __init__(
         self,
         input_dim: int = 76,
         hidden_dim: int = 64,
-        fine_layers: int = 4,
-        coarse_layers: int = 3,
+        num_layers: int = 4,
         num_heads: int = 4,
-        group_mixer_heads: int = 4,
-        local_window: int = 8,
-        patch_size: int = 5,
-        hazard_horizon: int = 30,
+        num_groups: int = 64,
+        target_horizons: Optional[List[int]] = None,
+        hazard_horizon: int = 60,
         roi_horizon: int = 10,
-        num_groups: int = 64,  # (unused in new trunk, kept for signature compatibility)
         use_double_precision: bool = False,
         use_checkpointing: bool = True,
         max_minutes: int = 60,
-        setup_bin_dim: int = 11,   # kept for compatibility; not used for prediction
-        setup_cont_dim: int = 41,  # kept for compatibility; not used for prediction
+        seconds_per_minute: int = 60,       # embed size; forward() may expand S
+        setup_bin_dim: int = 11,
+        setup_cont_dim: int = 41,
+        quantile_levels: Optional[List[float]] = None,
         precision: Optional[Union[str, torch.dtype]] = None,
         setup_dim: Optional[int] = None,
         dynamic_dim: Optional[int] = None,
@@ -721,16 +791,15 @@ class HierarchicalBuySignalTransformer(nn.Module):
 
         self.input_dim = int(input_dim)
         self.hidden_dim = int(hidden_dim)
-        self.fine_layers = int(fine_layers)
-        self.coarse_layers = int(coarse_layers)
-        self.num_heads = int(num_heads)
-        self.group_mixer_heads = int(group_mixer_heads)
-        self.local_window = int(local_window)
-        self.patch_size = int(patch_size)
+        self.target_horizons = target_horizons or [1, 5, 15, 25]
         self.hazard_horizon = int(hazard_horizon)
         self.roi_horizon = int(roi_horizon)
-        self.use_checkpointing = bool(use_checkpointing)
+        self.use_checkpointing = use_checkpointing
         self.max_minutes = int(max_minutes)
+        self.seconds_per_minute = int(seconds_per_minute)
+        self.setup_bin_dim = int(setup_bin_dim)
+        self.setup_cont_dim = int(setup_cont_dim)
+        self.quantile_levels = quantile_levels or [0.05, 0.25, 0.5, 0.75]
 
         self.precision_tag, self.model_dtype = _resolve_precision(
             precision,
@@ -740,6 +809,7 @@ class HierarchicalBuySignalTransformer(nn.Module):
 
         # Setup vs dynamic splits
         if setup_dim is None:
+            # Default: last 52 columns are setup if input_dim > 52
             self.setup_dim = 52 if self.input_dim > 52 else 0
         else:
             self.setup_dim = int(setup_dim)
@@ -749,7 +819,7 @@ class HierarchicalBuySignalTransformer(nn.Module):
         else:
             self.dynamic_dim = int(dynamic_dim)
 
-        # Feature-group splits (only used when S==1 on input)
+        # Feature-group splits
         if feature_group_dims is not None:
             splits: List[Tuple[int, int]] = []
             start = 0
@@ -759,7 +829,7 @@ class HierarchicalBuySignalTransformer(nn.Module):
                 start = end
             self.feature_group_splits = splits
         else:
-            # Contiguous thirds (remainder in last group)
+            # Contiguous thirds of dynamic_dim (remainder in last group)
             base = self.dynamic_dim // 3
             rem = self.dynamic_dim - base * 3
             a = base
@@ -770,145 +840,110 @@ class HierarchicalBuySignalTransformer(nn.Module):
                 (b, b + base + rem),
             ]
 
-        # Per-group projections to hidden_dim (used when S==1)
+        # Per-group projections to hidden_dim
         self.group_projs = nn.ModuleList(
             [nn.Linear(end - start, hidden_dim) for start, end in self.feature_group_splits]
         )
 
-        # Setup encoder (static) + FiLM producers
+        # Setup encoder + FiLM
         self.setup_encoder = SetupEncoder(self.setup_dim, hidden_dim) if self.setup_dim > 0 else None
-
-        self.film = _FiLM(hidden_dim)
-        self.film_fine = nn.ModuleList([_FiLM(hidden_dim) for _ in range(self.fine_layers)])
-        self.film_coarse = nn.ModuleList([_FiLM(hidden_dim) for _ in range(self.coarse_layers)])
-
-        # Feature-group mixer + pooling to minute tokens
-        self.group_mixer = FeatureGroupMixer(hidden_dim, num_heads=self.group_mixer_heads, dropout=0.05)
-        self.group_pool = AttnPoolOverTokens(hidden_dim)
-        self.prev_pool = AttnPoolOverTokens(hidden_dim)
-
-        # Positional encodings
-        self.minute_pos = LearnedPositionalEncoding(max_len=self.max_minutes, hidden_dim=hidden_dim)
-        self.patch_pos = LearnedPositionalEncoding(max_len=max(1, (self.max_minutes + self.patch_size - 1) // self.patch_size),
-                                                  hidden_dim=hidden_dim)
-
-        # Fine (local) encoder
-        self.fine_blocks = nn.ModuleList(
+        self.film_mlps = nn.ModuleList(
             [
-                LocalSelfAttentionBlock(
-                    hidden_dim=hidden_dim,
-                    num_heads=self.num_heads,
-                    local_window=self.local_window,
-                    dropout=0.05,
-                    use_checkpointing=self.use_checkpointing,
+                nn.Sequential(
+                    nn.LayerNorm(hidden_dim),
+                    nn.Linear(hidden_dim, hidden_dim),
+                    nn.GELU(),
+                    nn.Linear(hidden_dim, hidden_dim * 2),
                 )
-                for _ in range(self.fine_layers)
+                for _ in range(num_layers)
             ]
         )
 
-        # Coarse (patch) encoder
-        self.coarse_blocks = nn.ModuleList(
+        # Positional encoding and token grouping encoder
+        self.pos_encoding = HierarchicalPositionalEncoding(
+            hidden_dim,
+            max_minutes,
+            seconds_per_minute,
+        )
+        self.encoder = HierarchicalTokenGroupingEncoder(hidden_dim, hidden_dim, num_groups)
+
+        # Transformer layers
+        self.layers = nn.ModuleList(
             [
-                GlobalSelfAttentionBlock(
-                    hidden_dim=hidden_dim,
-                    num_heads=self.num_heads,
-                    dropout=0.05,
-                    use_checkpointing=self.use_checkpointing,
+                HierarchicalTransformerLayer(
+                    hidden_dim,
+                    num_heads,
+                    use_checkpointing=use_checkpointing,
                 )
-                for _ in range(self.coarse_layers)
+                for _ in range(num_layers)
             ]
         )
 
-        # Fusion + innovation
-        self.cls_token = nn.Parameter(torch.randn(1, 1, hidden_dim) * 0.02)
-        self.fuse_coarse = CLSCrossAttentionBlock(hidden_dim, num_heads=self.num_heads)
-        self.fuse_fine = CLSCrossAttentionBlock(hidden_dim, num_heads=self.num_heads)
-
-        self.delta_norm = nn.LayerNorm(hidden_dim, eps=1e-8)
-        self.innovation_gate = nn.Sequential(
-            nn.Linear(hidden_dim * 3, hidden_dim),
-            nn.GELU(),
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.Sigmoid(),
+        # Prediction heads
+        self.prediction_heads = nn.ModuleDict(
+            {f"horizon_{h}": PredictionHead(hidden_dim, h) for h in self.target_horizons}
         )
-        self.innovation_proj = nn.Sequential(
-            nn.Linear(hidden_dim, hidden_dim),
-            nn.GELU(),
-            nn.Dropout(0.05),
-            nn.Linear(hidden_dim, hidden_dim),
-        )
+        self.event_head = EventTimeHead(hidden_dim, self.hazard_horizon)
 
-        # Main "soon" head
-        self.soon_head = HazardSeveritySoonHead(hidden_dim, horizon=self.hazard_horizon)
-
-        # RL/ROI head (retained)
+        num_exit_steps = len(self.target_horizons) if self.target_horizons else int(self.roi_horizon)
         setup_latent_dim_for_roi = hidden_dim if self.setup_encoder is not None else 0
         self.roi_head = ROIOptimizedHead(
-            hidden_dim=hidden_dim,
-            horizon_minutes=self.roi_horizon,
-            num_exit_steps=max(1, self.roi_horizon),
+            hidden_dim,
+            self.roi_horizon,
+            num_exit_steps,
             setup_latent_dim=setup_latent_dim_for_roi,
         )
 
-        # Shared projection for S>1 tokenised dynamic inputs (lazy init)
-        self._shared_proj: Optional[nn.Linear] = None
+        total_setup_targets = self.setup_bin_dim + self.setup_cont_dim
+        self.setup_head = (
+            SetupPredictionHead(hidden_dim, self.setup_bin_dim, self.setup_cont_dim)
+            if total_setup_targets > 0
+            else None
+        )
+        self.quantile_head = (
+            QuantileRiskHead(hidden_dim, len(self.quantile_levels))
+            if self.quantile_levels
+            else None
+        )
+
+        self.temperature = 0.07
 
         # Make sure modules use requested dtype
         self.to(dtype=self.model_dtype)
 
-    def _maybe_build_shared_proj(self, in_dim: int, device: torch.device) -> nn.Linear:
-        if self._shared_proj is None or self._shared_proj.in_features != int(in_dim):
-            self._shared_proj = nn.Linear(int(in_dim), self.hidden_dim).to(
-                dtype=self.model_dtype,
-                device=device,
-            )
-        return self._shared_proj
-
-    def _make_patches(self, x: torch.Tensor, patch_size: int) -> torch.Tensor:
-        """
-        Args:
-            x: [B, M, H]
-        Returns:
-            patches: [B, P, H]
-        Notes:
-            P = ceil(M / patch_size). Padding is added to the *front* so the last patch always ends at newest bar.
-        """
-        B, M, H = x.shape
-        p = int(patch_size)
-        if p <= 1:
-            return x
-
-        P = (M + p - 1) // p
-        pad_len = P * p - M
-        if pad_len > 0:
-            pad = torch.zeros((B, pad_len, H), dtype=x.dtype, device=x.device)
-            x = torch.cat([pad, x], dim=1)  # pad at the front (older side)
-
-        x = x.reshape(B, P, p, H).mean(dim=2)  # [B, P, H]
-        return x
-
-    @staticmethod
-    def _safe_logit(p: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
-        p = p.clamp(eps, 1.0 - eps)
-        return torch.log(p) - torch.log(1.0 - p)
+        # Shared projection for arbitrary S>1 dynamic inputs (optional path)
+        self._shared_proj: Optional[nn.Linear] = None
 
     def forward(
         self,
-        x: torch.Tensor,                                  # [B, M, S, F_total]
-        attention_weights: Optional[torch.Tensor] = None,  # (unused in new trunk; kept for signature compatibility)
-        token_ids: Optional[torch.Tensor] = None,          # (unused; kept)
-        cross_token_bank: Optional[torch.Tensor] = None,   # (unused; kept)
+        x: torch.Tensor,                               # [B, M, S, F_total]
+        attention_weights: Optional[torch.Tensor] = None,  # [B, M] or [B, M, 1]
+        token_ids: Optional[torch.Tensor] = None,
+        cross_token_bank: Optional[torch.Tensor] = None,
     ) -> Dict[str, torch.Tensor]:
         B, M, S, n_features = x.shape
+
+        # Adjust precision tag if external casting has occurred
+        current_dtype = next(self.parameters()).dtype
+        if current_dtype != getattr(self, "model_dtype", current_dtype):
+            self.model_dtype = current_dtype
+            try:
+                self.precision_tag = _resolve_precision(current_dtype)[0]
+            except Exception:
+                self.precision_tag = str(current_dtype)
 
         # Truncate overly long sequences if needed
         if M > self.max_minutes:
             x = x[:, : self.max_minutes, :, :]
             M = self.max_minutes
+            if attention_weights is not None and attention_weights.shape[1] > self.max_minutes:
+                attention_weights = attention_weights[:, : self.max_minutes, ...]
 
-        # Align dtype
         if x.dtype != self.model_dtype:
             x = x.to(self.model_dtype)
+        if attention_weights is not None and attention_weights.dtype != self.model_dtype:
+            attention_weights = attention_weights.to(self.model_dtype)
+
         x = torch.nan_to_num(x, nan=0.0, posinf=1e12, neginf=-1e12)
 
         # ---- Factor static setup out of token stream ----
@@ -949,122 +984,101 @@ class HierarchicalBuySignalTransformer(nn.Module):
                     dyn_part = torch.cat([dyn_part, pad_dyn], dim=-1)
                 dynamic_x = dyn_part
 
-        # ---- Tokenise into feature-group tokens per minute ----
+        # ---- Feature-group tokens: split when S == 1 ----
         if S == 1:
-            # Split dynamic features into feature groups (tokens)
             dynamic_x = dynamic_x.reshape(B, M, self.dynamic_dim)  # [B, M, dynamic_dim]
-            grouped: List[torch.Tensor] = []
+            grouped = []
             for (start, end), proj in zip(self.feature_group_splits, self.group_projs):
                 slice_feat = dynamic_x[..., start:end]  # [B, M, d_group]
-                grouped.append(proj(slice_feat))        # [B, M, H]
-            x_tokens = torch.stack(grouped, dim=2)      # [B, M, Sg, H]
+                grouped.append(proj(slice_feat))       # [B, M, H]
+            x_proj = torch.stack(grouped, dim=2)        # [B, M, S_groups, H]
+            S = x_proj.shape[2]
         else:
-            # Already tokenised along S => shared projection
+            # Assume already tokenised along S => apply shared projection
             x_flat = dynamic_x.reshape(B * M * S, dynamic_x.shape[-1])
-            proj = self._maybe_build_shared_proj(dynamic_x.shape[-1], device=x.device)
-            x_tokens = proj(x_flat).reshape(B, M, S, self.hidden_dim)  # [B,M,S,H]
+            if self._shared_proj is None:
+                self._shared_proj = nn.Linear(dynamic_x.shape[-1], self.hidden_dim).to(
+                    dtype=self.model_dtype,
+                    device=x.device,
+                )
+            x_proj = self._shared_proj(x_flat).reshape(B, M, S, self.hidden_dim)
 
-        # ---- Setup latent ----
-        setup_latent: Optional[torch.Tensor]
+        # ---- Positional encoding (pure positional term) ----
+        pos = self.pos_encoding(torch.zeros_like(x_proj))  # [B, M, S, H]
+
+        # ---- Token grouping encoder on projected tokens ----
+        enc, group_probs, contrastive_features = self.encoder(x_proj, token_ids)  # [B, M, S, H]
+
+        # Combine encoder output with position
+        h = enc + pos  # [B, M, S, H]
+
+        # ---- Setup FiLM latent ----
         if self.setup_encoder is not None and setup_vec is not None:
             setup_latent = self.setup_encoder(setup_vec)  # [B, H]
         else:
             setup_latent = None
 
-        # ---- Within-minute feature-group mixing ----
-        x_tokens = self.group_mixer(x_tokens)  # [B, M, S, H]
+        # Prepare recency prior over minutes only
+        prior_minutes: Optional[torch.Tensor] = None
+        if attention_weights is not None:
+            if attention_weights.dim() == 3:
+                prior_minutes = attention_weights.mean(dim=-1)  # [B, M]
+            else:
+                prior_minutes = attention_weights  # [B, M]
 
-        # ---- Pool groups -> minute tokens ----
-        minute_tokens = self.group_pool(x_tokens, dim=2)  # [B, M, H]
-
-        # ---- Add minute positional encoding ----
-        pos_min = self.minute_pos(M, device=minute_tokens.device, dtype=minute_tokens.dtype)  # [M, H]
-        minute_tokens = minute_tokens + pos_min.unsqueeze(0)  # [B, M, H]
-
-        # ---- Fine encoder (local attention) ----
-        local_mask = _build_local_attn_mask(M, self.local_window, device=minute_tokens.device)  # [M, M] bool
-        fine = minute_tokens
-        for i, blk in enumerate(self.fine_blocks):
+        # ---- Hierarchical transformer trunk ----
+        for idx, layer in enumerate(self.layers):
             gamma = beta = None
-            film = None
             if setup_latent is not None:
-                gamma, beta = self.film_fine[i](setup_latent)
-                film = self.film_fine[i]
-            fine = blk(fine, attn_mask=local_mask, gamma=gamma, beta=beta, film=film)  # [B, M, H]
+                film_out = self.film_mlps[idx](setup_latent)  # [B, 2H]
+                gamma, beta = torch.chunk(film_out, chunks=2, dim=-1)
+            h, _ = layer(h, prior_weights=prior_minutes, gamma=gamma, beta=beta)  # [B, M, S, H]
 
-        # ---- Coarse encoder (patch tokens) ----
-        coarse = self._make_patches(fine, self.patch_size)  # [B, P, H]
-        P = coarse.shape[1]
-        pos_patch = self.patch_pos(P, device=coarse.device, dtype=coarse.dtype)  # [P, H]
-        coarse = coarse + pos_patch.unsqueeze(0)
+        # ---- Aggregate over feature-group tokens -> per-minute sequence ----
+        h_bar = h.mean(dim=2)  # [B, M, H]
+        h_seq = h_bar          # [B, T=M, H]
 
-        for i, blk in enumerate(self.coarse_blocks):
-            gamma = beta = None
-            film = None
-            if setup_latent is not None:
-                gamma, beta = self.film_coarse[i](setup_latent)
-                film = self.film_coarse[i]
-            coarse = blk(coarse, gamma=gamma, beta=beta, film=film)  # [B, P, H]
-
-        # ---- CLS fusion: coarse then fine ----
-        cls = self.cls_token.expand(B, 1, self.hidden_dim).to(dtype=fine.dtype, device=fine.device)  # [B,1,H]
-        cls = self.fuse_coarse(cls, coarse)  # [B,1,H]
-        cls = self.fuse_fine(cls, fine)      # [B,1,H]
-
-        # ---- Innovation gate: newest minute vs pooled previous minutes ----
-        h_new = fine[:, -1, :]  # [B, H]
-        if M >= 2:
-            h_prev = self.prev_pool(fine[:, :-1, :], dim=1)  # [B, H]
-        else:
-            h_prev = torch.zeros_like(h_new)
-
-        delta = self.delta_norm(h_new - h_prev)  # [B, H]
-
-        gate_in = torch.cat([cls.squeeze(1), delta, h_new], dim=-1)  # [B, 3H]
-        g = self.innovation_gate(gate_in)                             # [B, H]
-        cls = cls + (g.unsqueeze(1) * self.innovation_proj(delta).unsqueeze(1))  # [B,1,H]
-
-        decision = cls.squeeze(1)  # [B, H]
-
-        # ---- Main soon score head ----
-        soon = self.soon_head(decision)
-
-        # ---- RL/ROI head (retained) ----
-        roi = self.roi_head(fine, setup_latent=setup_latent)
-
+        # ---- Setup prediction head (optional) ----
         preds: Dict[str, torch.Tensor] = {}
+        if self.setup_head is not None:
+            setup_out = self.setup_head(h_seq)
+            if "logits" in setup_out:
+                preds["setup_bin_logits"] = setup_out["logits"]
+                preds["setup_bin"] = setup_out["probs"]
+            if "cont" in setup_out:
+                preds["setup_cont"] = setup_out["cont"]
 
-        # Main output (aligned to new goal)
-        preds["exit_soon_prob"] = soon["exit_soon_prob"]                          # [B]
-        preds["exit_soon_logit"] = self._safe_logit(soon["exit_soon_prob"])       # [B]
+        # ---- Multi-horizon ranking/return heads ----
+        for hzn in self.target_horizons:
+            head = self.prediction_heads[f"horizon_{hzn}"]
+            rank_s, ret = head(h_seq)
+            preds[f"ranking_score_{hzn}m"] = rank_s
+            preds[f"return_{hzn}m"] = ret
+            preds[f"graded_relevance_{hzn}m"] = torch.clamp(rank_s, 0.0, 1.0)
 
-        # Debug/aux (kept because they are often essential for diagnosing calibrations)
-        preds["hazard_logits"] = soon["hazard_logits"]                            # [B, H]
-        preds["hazard"] = soon["hazard"]                                          # [B, H]
-        preds["severity_logits"] = soon["severity_logits"]                        # [B, H]
-        preds["severity"] = soon["severity"]                                      # [B, H]
-        preds["event_time_probs"] = soon["p_time"]                                # [B, H]
-        preds["censor_prob"] = soon["censor_prob"]                                # [B]
-        preds["time_discount_w"] = soon["w"].to(dtype=fine.dtype, device=fine.device)  # [H]
+        # ---- Event-time (hazard) head ----
+        haz_logits, haz_probs, p1m, p5m, censor = self.event_head(h_seq)
+        preds["hazard_logits_30m"] = haz_logits
+        preds["hazard_probs_30m"] = haz_probs
+        preds["hazard_1m"] = p1m
+        preds["hazard_5m"] = p5m
+        preds["hazard_censor"] = censor
 
-        # RL outputs (explicit + full roi dict for compatibility)
-        preds["exit_confidence_rl_logit"] = roi["exit_confidence_rl_logit"]
-        preds["exit_confidence_rl"] = roi["exit_confidence_rl"]
+        # ---- ROI-optimized head ----
+        roi_preds = self.roi_head(h_seq, setup_latent=setup_latent)
+        preds["roi_exit_confidence"] = roi_preds["exit_confidence"]
+        preds["roi_expected_return"] = roi_preds["expected_roi"]
+        preds["roi_risk_probability"] = roi_preds["risk_probability"]
+        preds["roi_prediction_confidence"] = roi_preds["prediction_confidence"]
 
-        # Keep the rest of ROI head outputs in case downstream code expects them
-        preds["roi_exit_confidence"] = roi["exit_confidence"]
-        preds["roi_expected_return"] = roi["expected_roi"]
-        preds["roi_risk_probability"] = roi["risk_probability"]
-        preds["roi_prediction_confidence"] = roi["prediction_confidence"]
-        preds["exit_step_logits"] = roi["exit_step_logits"]
-        preds["exit_step_probs"] = roi["exit_step_probs"]
-        preds["exit_step_positive_logits"] = roi["exit_step_positive_logits"]
+        if self.quantile_head is not None:
+            preds["roi_quantiles"] = self.quantile_head(h_seq)
 
         return {
             "predictions": preds,
-            "hidden_states": fine,     # [B, M, H] fine sequence representation
-            "coarse_states": coarse,   # [B, P, H] coarse patch representation
-            "decision_state": decision # [B, H] CLS after fusion+innovation
+            "group_probs": group_probs,
+            "contrastive_features": contrastive_features,
+            "hidden_states": h_seq,  # [B, M, H] sequence representation
         }
 
 
@@ -1075,56 +1089,63 @@ class HierarchicalBuySignalTransformer(nn.Module):
 def create_model(
     input_dim: int = 76,
     hidden_dim: int = 64,
-    fine_layers: int = 4,
-    coarse_layers: int = 3,
+    num_layers: int = 4,
     num_heads: int = 4,
-    group_mixer_heads: int = 4,
-    local_window: int = 8,
-    patch_size: int = 5,
-    hazard_horizon: int = 30,
+    num_groups: int = 64,
+    hazard_horizon: int = 60,
     roi_horizon: int = 10,
     use_checkpointing: bool = True,
     max_minutes: int = 60,
+    seconds_per_minute: int = 60,
+    target_horizons: Optional[List[int]] = None,
+    setup_bin_dim: int = 11,
+    setup_cont_dim: int = 41,
+    quantile_levels: Optional[List[float]] = None,
     precision: Optional[Union[str, torch.dtype]] = None,
     setup_dim: Optional[int] = None,
     dynamic_dim: Optional[int] = None,
     feature_group_dims: Optional[List[int]] = None,
 ) -> HierarchicalBuySignalTransformer:
     """
-    Create evidence-accumulator transformer model.
+    Create hierarchical transformer model.
 
-    Defaults aligned with typical 15m SELL configuration:
+    Defaults are aligned with the 15m SELL configuration:
     - input_dim=76 (24 dynamic + 52 setup),
-    - max_minutes=60 bars in the rolling window,
-    - patch_size=5 => 12 patch tokens for coarse stream,
-    - hazard_horizon=30 steps for "soon" aggregation.
+    - max_minutes=60,
+    - seconds_per_minute=3 (feature groups).
     """
     if setup_dim is None:
-        setup_dim = 52 if input_dim > 52 else 0
+        setup_dim = setup_bin_dim + setup_cont_dim
     if dynamic_dim is None:
-        dynamic_dim = max(1, input_dim - setup_dim)
+        if setup_dim < input_dim:
+            dynamic_dim = input_dim - setup_dim
+        else:
+            dynamic_dim = input_dim
 
     model = HierarchicalBuySignalTransformer(
         input_dim=input_dim,
         hidden_dim=hidden_dim,
-        fine_layers=fine_layers,
-        coarse_layers=coarse_layers,
+        num_layers=num_layers,
         num_heads=num_heads,
-        group_mixer_heads=group_mixer_heads,
-        local_window=local_window,
-        patch_size=patch_size,
+        num_groups=num_groups,
+        target_horizons=target_horizons,
         hazard_horizon=hazard_horizon,
         roi_horizon=roi_horizon,
         use_double_precision=False,
         use_checkpointing=use_checkpointing,
         max_minutes=max_minutes,
+        seconds_per_minute=seconds_per_minute,
+        setup_bin_dim=setup_bin_dim,
+        setup_cont_dim=setup_cont_dim,
+        quantile_levels=quantile_levels,
         precision=precision,
         setup_dim=setup_dim,
         dynamic_dim=dynamic_dim,
         feature_group_dims=feature_group_dims,
     )
 
-    # Initialization
+    # Initialisation
+
     def init_weights(m: nn.Module) -> None:
         if isinstance(m, nn.Linear):
             nn.init.xavier_uniform_(m.weight, gain=0.05)
@@ -1135,37 +1156,30 @@ def create_model(
         elif isinstance(m, nn.LayerNorm):
             nn.init.constant_(m.bias, 0.0)
             nn.init.constant_(m.weight, 1.0)
-        elif isinstance(m, nn.Conv1d):
-            nn.init.kaiming_normal_(m.weight, nonlinearity="relu")
-            if m.bias is not None:
-                nn.init.constant_(m.bias, 0.0)
 
-    # Avoid nn.Module.apply because _FiLM overrides apply(gamma,beta), which clashes
-    for m in model.modules():
-        init_weights(m)
+    model.apply(init_weights)
 
-    # Special init for ROI head (kept)
+    # Special init for ROI head
     def init_roi_weights(m: nn.Module) -> None:
         if isinstance(m, nn.Linear):
             nn.init.xavier_uniform_(m.weight, gain=0.01)
             if m.bias is not None:
                 nn.init.constant_(m.bias, 0.0)
 
-    if getattr(model, "roi_head", None) is not None:
+    if hasattr(model, "roi_head"):
         print("[INIT] Applying special small-weight initialization to ROI head")
-        for m in model.roi_head.modules():
-            init_roi_weights(m)
+        model.roi_head.apply(init_roi_weights)
 
         pos_rate = 0.05
         b = math.log(pos_rate / (1 - pos_rate))
         with torch.no_grad():
-            for layer in getattr(model.roi_head, "exit_timing_head", []):
+            for layer in model.roi_head.exit_timing_head:
                 if isinstance(layer, nn.Linear) and layer.bias is not None:
                     layer.bias.fill_(b)
                     print(f"[INIT] Set exit head bias to {b:.3f} (base rate {pos_rate:.3f})")
                     break
 
-            for layer in getattr(model.roi_head, "expected_roi_head", []):
+            for layer in model.roi_head.expected_roi_head:
                 if isinstance(layer, nn.Linear) and layer.bias is not None:
                     layer.bias.fill_(0.2)
                     print("[INIT] Set expected ROI head bias to 0.2 (optimistic init)")
@@ -1182,20 +1196,18 @@ def create_model(
     total_params = sum(p.numel() for p in model.parameters())
     trainable_params = sum(p.numel() for p in model.parameters() if p.requires_grad)
 
-    P = (max_minutes + patch_size - 1) // patch_size
     print("\n" + "=" * 60)
-    print("Evidence-Accumulator Transformer Model Created")
+    print("Hierarchical Transformer Model Created")
     print("=" * 60)
-    print(f"Input: {input_dim} features per bar (dynamic+setup)")
-    print(f"Window: {max_minutes} bars (rolling)")
-    print(f"Fine stream: {fine_layers} local-attn layers (±{local_window}) @ {hidden_dim}D")
-    print(f"Coarse stream: {coarse_layers} global-attn layers over {P} patch tokens (patch={patch_size})")
-    print(f"Soon horizon: {hazard_horizon} steps (hazard×severity→score)")
+    print(f"Input: {input_dim} features per timestep (dynamic+setup)")
+    print(f"Max structure: {max_minutes} periods × {seconds_per_minute} feature-group tokens")
+    print(f"Architecture: {num_layers} layers, {num_heads} heads, {hidden_dim}D hidden")
     print(f"Total parameters: {total_params:,} ({total_params/1e6:.2f}M)")
     print(f"Trainable parameters: {trainable_params:,} ({trainable_params/1e6:.2f}M)")
     precision_tag = getattr(model, "precision_tag", str(precision or "fp32"))
     print(f"Memory optimizations: {'Enabled' if use_checkpointing else 'Disabled'}")
     print(f"Numeric precision: {precision_tag}")
+    print(f"Hierarchical attention: Within-period (S groups) + Across-period ({max_minutes} steps)")
     print("=" * 60 + "\n")
 
     return model
@@ -1206,42 +1218,45 @@ def create_model(
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    print("Evidence-Accumulator Transformer Sanity Test")
-    print("===========================================")
+    print("Hierarchical Transformer Sanity Test")
+    print("=====================================")
 
     # 15m SELL-style test: 60 bars, 1 sub-step, 76 features (24 dynamic + 52 setup)
     m = create_model(
         input_dim=76,
         hidden_dim=64,
-        fine_layers=2,
-        coarse_layers=2,
+        num_layers=2,
         num_heads=2,
-        group_mixer_heads=2,
-        local_window=8,
-        patch_size=5,
-        hazard_horizon=30,
         max_minutes=60,
+        seconds_per_minute=3,  # feature groups
         precision="fp32",
     )
 
     B, M, S, n_features = 2, 60, 1, 76
     x = torch.randn(B, M, S, n_features, dtype=torch.float32)
 
+    # Recency prior: base 0.2, last 5 bars weight 1.0
+    attention_weights = torch.full((B, M, 1), 0.2, dtype=torch.float32)
+    attention_weights[:, -5:, 0] = 1.0
+
     print(f"Input shape: {x.shape}")
+    print(f"Attention weights shape: {attention_weights.shape}")
 
     with torch.no_grad():
-        out = m(x)
+        out = m(x, attention_weights=attention_weights, token_ids=torch.tensor([1, 2]))
 
-    preds = out["predictions"]
-    print("\nPrediction keys:", list(preds.keys()))
+    print("\nOutput structure:")
+    predictions = out["predictions"]
+    pred_keys = list(predictions.keys())
+    print(f"Prediction keys ({len(pred_keys)}): {pred_keys}")
 
     print("\nKey prediction shapes:")
-    for key in ["exit_soon_prob", "exit_soon_logit", "hazard", "severity", "event_time_probs", "exit_confidence_rl"]:
-        if key in preds:
-            print(f"  {key}: {preds[key].shape}")
+    for key in ["roi_exit_confidence", "roi_expected_return", "return_5m", "hazard_1m"]:
+        if key in predictions:
+            print(f"  {key}: {predictions[key].shape}")
 
-    print(f"\nFine hidden states shape: {out['hidden_states'].shape}")
-    print(f"Coarse states shape: {out['coarse_states'].shape}")
-    print(f"Decision state shape: {out['decision_state'].shape}")
+    print(f"\nHidden states shape: {out['hidden_states'].shape}")
+    print(f"Group probabilities shape: {out['group_probs'].shape}")
 
-    print("\n✅ Sanity test completed successfully!")
+    print("\n✅ Hierarchical transformer test completed successfully!")
+    print(f"   Model handles {M} bars × {S} sub-steps with {n_features} features per bar.")

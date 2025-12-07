@@ -20,7 +20,6 @@ import numpy as np
 import pandas as pd
 import torch
 import os
-import math
 
 BUY_PREFIX = "sequence_features_15m_buy"
 SELL_PREFIX = "sequence_features_15m_sell"
@@ -39,15 +38,10 @@ BUY_MODEL_DEFAULTS = {
 }
 
 SELL_MODEL_DEFAULTS = {
-    "hidden_dim": 32,
-    "fine_layers": 2,
-    "coarse_layers": 2,
-    "num_heads": 2,
-    "group_mixer_heads": 2,
-    "local_window": 8,
-    "patch_size": 5,
-    "hazard_horizon": 30,
-    "roi_horizon": 10,
+    "hidden_dim": 64,
+    "num_layers": 4,
+    "num_heads": 4,
+    "num_groups": 64,
 }
 
 
@@ -242,78 +236,47 @@ def build_model(
     arch_defaults = BUY_MODEL_DEFAULTS if mode == "buy" else SELL_MODEL_DEFAULTS
     arch_config = arch_defaults.copy()
     expected_input_dim = X.shape[-1]
-    feature_group_dims: List[int] = []
-    setup_dim = None
-    hazard_horizon = arch_config.get("hazard_horizon", 30)
-    roi_horizon = arch_config.get("roi_horizon", 10)
-    fine_layers = arch_config.get("fine_layers", None)
-    coarse_layers = arch_config.get("coarse_layers", None)
-    patch_size = arch_config.get("patch_size", 5)
-    max_minutes_override = None
-
     if ckpt_path.exists():
         state = torch.load(ckpt_path, map_location=device)
         if isinstance(state, dict) and "model_state_dict" in state:
             state = state["model_state_dict"]
         if isinstance(state, dict):
-            if mode == "buy":
-                weight = state.get("input_proj.weight")
-                if weight is not None:
-                    expected_input_dim = weight.shape[1]
-                    arch_config["hidden_dim"] = weight.shape[0]
-                layer_indices = []
-                for key in state.keys():
-                    if key.startswith("layers."):
-                        parts = key.split(".")
-                        if len(parts) > 1 and parts[1].isdigit():
-                            layer_indices.append(int(parts[1]))
-                if layer_indices:
-                    arch_config["num_layers"] = max(layer_indices) + 1
-                alpha_key = next((k for k in state.keys() if k.endswith("attn.alpha")), None)
-                if alpha_key is not None:
-                    alpha_tensor = state[alpha_key]
-                    if isinstance(alpha_tensor, torch.Tensor):
-                        arch_config["num_heads"] = int(alpha_tensor.shape[0])
-                group_weight = state.get("encoder.group_embeddings.weight")
-                if isinstance(group_weight, torch.Tensor):
-                    arch_config["num_groups"] = int(group_weight.shape[0])
-            else:
-                # SELL: infer grouped-token architecture
-                if "group_projs.0.weight" in state:
-                    gp_w = state["group_projs.0.weight"]
-                    arch_config["hidden_dim"] = int(gp_w.shape[0])
-                    feature_group_dims = []
-                    i = 0
-                    while f"group_projs.{i}.weight" in state:
-                        feature_group_dims.append(int(state[f"group_projs.{i}.weight"].shape[1]))
-                        i += 1
+            weight = state.get("input_proj.weight")
+            if weight is not None:
+                expected_input_dim = weight.shape[1]
+                arch_config["hidden_dim"] = weight.shape[0]
+            # If using grouped-token checkpoint, infer from group_projs and setup_encoder
+            if "group_projs.0.weight" in state:
+                gp_w = state["group_projs.0.weight"]
+                arch_config["hidden_dim"] = int(gp_w.shape[0])
+                feature_group_dims = []
+                i = 0
+                while f"group_projs.{i}.weight" in state:
+                    feature_group_dims.append(int(state[f"group_projs.{i}.weight"].shape[1]))
+                    i += 1
                 setup_dim_state = state.get("setup_encoder.net.0.weight")
                 if setup_dim_state is not None and setup_dim_state.ndim >= 2:
                     setup_dim = int(setup_dim_state.shape[1])
-                fine_idx = [int(k.split(".")[1]) for k in state.keys() if k.startswith("fine_blocks.") and k.split(".")[1].isdigit()]
-                coarse_idx = [int(k.split(".")[1]) for k in state.keys() if k.startswith("coarse_blocks.") and k.split(".")[1].isdigit()]
-                if fine_idx:
-                    fine_layers = max(fine_idx) + 1
-                if coarse_idx:
-                    coarse_layers = max(coarse_idx) + 1
-                hh = state.get("soon_head.hazard_head.4.weight")
-                if not isinstance(hh, torch.Tensor):
-                    hh = state.get("soon_head.hazard_head.3.weight")
-                if isinstance(hh, torch.Tensor):
-                    hazard_horizon = int(hh.shape[0])
-                rh = state.get("roi_head.exit_timing_head.3.weight")
-                if isinstance(rh, torch.Tensor):
-                    roi_horizon = max(1, int(rh.shape[0]) - 1)
-                min_pos = state.get("minute_pos.emb.weight")
-                patch_pos = state.get("patch_pos.emb.weight")
-                if isinstance(min_pos, torch.Tensor):
-                    max_minutes_override = int(min_pos.shape[0])
-                if isinstance(patch_pos, torch.Tensor) and isinstance(min_pos, torch.Tensor):
-                    P = int(patch_pos.shape[0])
-                    if P > 0 and max_minutes_override:
-                        patch_size = max(1, int(math.ceil(max_minutes_override / P)))
-                if "input_proj.weight" in state:
-                    arch_config["hidden_dim"] = state["input_proj.weight"].shape[0]
+                    expected_input_dim = setup_dim + sum(feature_group_dims)
+                group_weight = state.get("encoder.group_embeddings.weight")
+                if isinstance(group_weight, torch.Tensor):
+                    arch_config["num_groups"] = int(group_weight.shape[0])
+            layer_indices = []
+            for key in state.keys():
+                if key.startswith("layers."):
+                    parts = key.split(".")
+                    if len(parts) > 1 and parts[1].isdigit():
+                        layer_indices.append(int(parts[1]))
+            if layer_indices:
+                arch_config["num_layers"] = max(layer_indices) + 1
+            alpha_key = next((k for k in state.keys() if k.endswith("attn.alpha")), None)
+            if alpha_key is not None:
+                alpha_tensor = state[alpha_key]
+                if isinstance(alpha_tensor, torch.Tensor):
+                    arch_config["num_heads"] = int(alpha_tensor.shape[0])
+            group_weight = state.get("encoder.group_embeddings.weight")
+            if isinstance(group_weight, torch.Tensor):
+                arch_config["num_groups"] = int(group_weight.shape[0])
     else:
         _emit(f"⚠️  Checkpoint {ckpt_path} not found. Using freshly initialised model.")
 
@@ -322,68 +285,122 @@ def build_model(
         arch_config = arch_defaults.copy()
 
     actual_input_dim = bundle.X.shape[-1]
-    # Default setup/dynamic dims if not inferred from checkpoint
-    if setup_dim is None:
-        setup_dim = int(len(bundle.bin_columns) + len(bundle.cont_columns))
-    dynamic_dim = max(1, actual_input_dim - setup_dim)
-    if not feature_group_dims:
-        feature_group_dims = [1] * dynamic_dim
-    expected_input_dim = setup_dim + dynamic_dim
-
-    # Trim/pad bundle to expected_input_dim
-    if bundle.X.shape[-1] > expected_input_dim:
-        bundle.X = bundle.X[..., :expected_input_dim]
-    elif bundle.X.shape[-1] < expected_input_dim:
+    if expected_input_dim > actual_input_dim:
         pad = expected_input_dim - bundle.X.shape[-1]
         pad_arr = np.zeros((*bundle.X.shape[:3], pad), dtype=bundle.X.dtype)
         bundle.X = np.concatenate([bundle.X, pad_arr], axis=-1)
-    X = bundle.X
-
-    if mode == "sell" and max_minutes_override is not None:
-        arch_config["max_minutes"] = max_minutes_override
+        X = bundle.X
+    elif expected_input_dim < actual_input_dim and state is not None:
+        feature_gap = actual_input_dim - expected_input_dim
+        updated = False
+        for key, tensor in list(state.items()):
+            if not isinstance(tensor, torch.Tensor):
+                continue
+            if tensor.ndim >= 2 and tensor.shape[-1] == expected_input_dim:
+                pad_shape = (*tensor.shape[:-1], feature_gap)
+                pad_tensor = torch.zeros(pad_shape, dtype=tensor.dtype, device=tensor.device)
+                state[key] = torch.cat([tensor, pad_tensor], dim=-1)
+                updated = True
+        if updated:
+            expected_input_dim = actual_input_dim
+            _emit(
+                f"⚠️  Expanded checkpoint input projection from {expected_input_dim - feature_gap} to {expected_input_dim} features;"
+                " newly added features start with zero weights."
+            )
+        else:
+            bundle.X = bundle.X[..., :expected_input_dim]
+            X = bundle.X
 
     _emit(
-        f"{str(mode).upper()} model architecture → "
-        f"hidden_dim={arch_config.get('hidden_dim')} fine_layers={fine_layers} coarse_layers={coarse_layers} "
-        f"heads={arch_config.get('num_heads')} gm_heads={arch_config.get('group_mixer_heads')}"
+        f"{mode.upper()} model architecture → hidden_dim={arch_config['hidden_dim']}, "
+        f"layers={arch_config['num_layers']}, heads={arch_config['num_heads']}, "
+        f"groups={arch_config['num_groups']}"
     )
 
-    if mode == "buy":
-        kwargs = dict(
-            input_dim=expected_input_dim,
-            hidden_dim=arch_config["hidden_dim"],
-            num_layers=arch_config.get("num_layers", BUY_MODEL_DEFAULTS["num_layers"]),
-            num_heads=arch_config.get("num_heads", BUY_MODEL_DEFAULTS["num_heads"]),
-            num_groups=arch_config.get("num_groups", BUY_MODEL_DEFAULTS["num_groups"]),
-            hazard_horizon=60,
-            roi_horizon=10,
-            use_checkpointing=False,
-            max_minutes=X.shape[1],
-            seconds_per_minute=X.shape[2],
-            target_horizons=target_horizons,
-            setup_bin_dim=len(bundle.bin_columns),
-            setup_cont_dim=len(bundle.cont_columns),
-            quantile_levels=quant_levels,
+    seconds = X.shape[2]
+    # Allow checkpoint to dictate seconds_per_minute/max_minutes for sell
+    if mode == "sell" and isinstance(state, dict):
+        sec_emb = state.get("pos_encoding.second_embeddings.weight")
+        min_emb = state.get("pos_encoding.minute_embeddings.weight")
+        if isinstance(sec_emb, torch.Tensor):
+            seconds = int(sec_emb.shape[0])
+        if isinstance(min_emb, torch.Tensor):
+            arch_config["max_minutes"] = int(min_emb.shape[0])
+
+        # Infer setup/dynamic dims and feature-group dims directly from checkpoint
+        setup_dim_state = state.get("setup_encoder.net.0.weight")
+        fg_dims = []
+        i = 0
+        while f"group_projs.{i}.weight" in state:
+            fg_dims.append(int(state[f"group_projs.{i}.weight"].shape[1]))
+            i += 1
+        inferred_setup_dim = int(setup_dim_state.shape[1]) if isinstance(setup_dim_state, torch.Tensor) and setup_dim_state.ndim >= 2 else len(bundle.bin_columns) + len(bundle.cont_columns)
+        inferred_dynamic_dim = int(sum(fg_dims)) if fg_dims else max(1, X.shape[-1] - inferred_setup_dim)
+        expected_input_dim = inferred_setup_dim + inferred_dynamic_dim
+
+        # Force bundle.X to [dynamic_trim | setup_tail] to match checkpoint
+        dyn_full = bundle.X.shape[-1] - inferred_setup_dim
+        dyn_trim = bundle.X[..., : inferred_dynamic_dim] if dyn_full >= inferred_dynamic_dim else np.pad(
+            bundle.X[..., :dyn_full],
+            ((0, 0), (0, 0), (0, 0), (0, inferred_dynamic_dim - dyn_full)),
+            mode="constant",
         )
-    else:
-        kwargs = dict(
-            input_dim=expected_input_dim,
-            hidden_dim=arch_config["hidden_dim"],
-            fine_layers=fine_layers or arch_config.get("fine_layers", 2),
-            coarse_layers=coarse_layers or arch_config.get("coarse_layers", 2),
-            num_heads=arch_config.get("num_heads", 2),
-            group_mixer_heads=arch_config.get("group_mixer_heads", arch_config.get("num_heads", 2)),
-            local_window=arch_config.get("local_window", 8),
-            patch_size=patch_size,
-            hazard_horizon=hazard_horizon,
-            roi_horizon=roi_horizon,
-            use_checkpointing=False,
-            max_minutes=X.shape[1],
-            precision="fp32",
-            setup_dim=setup_dim,
-            dynamic_dim=dynamic_dim,
-            feature_group_dims=feature_group_dims,
-        )
+        setup_tail = bundle.X[..., -inferred_setup_dim:] if inferred_setup_dim > 0 else np.empty((*bundle.X.shape[:3], 0), dtype=bundle.X.dtype)
+        bundle.X = np.concatenate([dyn_trim, setup_tail], axis=-1)
+        X = bundle.X
+
+        # Reorder features: take first dynamic part up to target_dynamic_dim, then last setup_dim as setup.
+        actual_setup_dim = inferred_setup_dim
+        dynamic_full = bundle.X.shape[-1] - actual_setup_dim
+        target_dynamic_dim = inferred_dynamic_dim
+
+        dyn_slice = bundle.X[..., : dynamic_full]
+        setup_slice = bundle.X[..., -actual_setup_dim:] if actual_setup_dim > 0 else np.empty((*bundle.X.shape[:3], 0), dtype=bundle.X.dtype)
+        dyn_trim = dyn_slice[..., :target_dynamic_dim]
+        combined = np.concatenate([dyn_trim, setup_slice], axis=-1)
+
+        # Pad if needed
+        if combined.shape[-1] < expected_input_dim:
+            pad = expected_input_dim - combined.shape[-1]
+            pad_arr = np.zeros((*combined.shape[:3], pad), dtype=combined.dtype)
+            combined = np.concatenate([combined, pad_arr], axis=-1)
+        bundle.X = combined
+        X = bundle.X
+
+    kwargs = dict(
+        input_dim=expected_input_dim,
+        hidden_dim=arch_config["hidden_dim"],
+        num_layers=arch_config["num_layers"],
+        num_heads=arch_config["num_heads"],
+        num_groups=arch_config["num_groups"],
+        hazard_horizon=60,
+        roi_horizon=10,
+        use_checkpointing=False,
+        max_minutes=X.shape[1],
+        seconds_per_minute=seconds,
+        target_horizons=target_horizons,
+        setup_bin_dim=len(bundle.bin_columns),
+        setup_cont_dim=len(bundle.cont_columns),
+        quantile_levels=quant_levels,
+    )
+    if mode == "sell":
+        # Infer feature-group dims from checkpoint if present
+        fg_dims = []
+        if isinstance(state, dict):
+            i = 0
+            while f"group_projs.{i}.weight" in state:
+                fg_dims.append(int(state[f"group_projs.{i}.weight"].shape[1]))
+                i += 1
+        setup_dim = int(len(bundle.bin_columns) + len(bundle.cont_columns))
+        if isinstance(state, dict):
+            setup_dim_state = state.get("setup_encoder.net.0.weight")
+            if isinstance(setup_dim_state, torch.Tensor) and setup_dim_state.ndim >= 2:
+                setup_dim = int(setup_dim_state.shape[1])
+        dynamic_dim = expected_input_dim - setup_dim
+        kwargs["setup_dim"] = setup_dim
+        kwargs["dynamic_dim"] = dynamic_dim
+        if fg_dims:
+            kwargs["feature_group_dims"] = fg_dims
     if quiet:
         buf = StringIO()
         with redirect_stdout(buf):
@@ -420,13 +437,10 @@ def run_inference(
     progress_fn: Optional[Callable[[int, int], None]] = None,
     dtype: torch.dtype = torch.float32,
     *,
-    sell_exit_weight: float = None,
-    sell_rl_weight: float = None,
-    # Legacy args kept for CLI backward-compat; mapped to exit weight when provided
     sell_tp_weight: float = None,
     sell_hazard_weight: float = None,
 ) -> Dict[str, np.ndarray]:
-    logits_key = "roi_entry_confidence" if mode == "buy" else "exit_confidence_rl_logit"
+    logits_key = "roi_entry_confidence" if mode == "buy" else "roi_exit_confidence"
 
     outputs: Dict[str, list[np.ndarray]] = {
         "logits": [],
@@ -442,26 +456,14 @@ def run_inference(
         "tp_probs": "tp_exit_probs",
         "exit_probs": "exit_step_probs",
         "hazard_probs": "hazard_probs_30m",
-        "hazard_1m": "hazard_1m",
-        "hazard_5m": "hazard_5m",
-        "hazard_censor": "hazard_censor",
-        "exit_confidence_rl": "exit_confidence_rl",
-        "exit_soon_prob": "exit_soon_prob",
-        "exit_soon_logit": "exit_soon_logit",
     }
 
     total = len(X)
-    # Resolve weights: prefer new exit/rl weights, fallback to legacy tp/hazard sum
-    legacy_sum = 0.0
-    if sell_tp_weight is not None:
-        legacy_sum += float(sell_tp_weight)
-    if sell_hazard_weight is not None:
-        legacy_sum += float(sell_hazard_weight)
-    exit_w = float(sell_exit_weight) if sell_exit_weight is not None else (legacy_sum if legacy_sum > 0 else 1.0)
-    rl_w = float(sell_rl_weight) if sell_rl_weight is not None else 0.0
-    denom = max(exit_w + rl_w, 1e-6)
-    exit_w = exit_w / denom
-    rl_w = rl_w / denom
+    tp_w = float(os.environ.get("SELL_TP_WEIGHT", 0.7)) if sell_tp_weight is None else float(sell_tp_weight)
+    hz_w = float(os.environ.get("SELL_HAZARD_WEIGHT", 0.3)) if sell_hazard_weight is None else float(sell_hazard_weight)
+    denom = max(tp_w + hz_w, 1e-6)
+    tp_w = tp_w / denom
+    hz_w = hz_w / denom
 
     with torch.no_grad():
         for start in range(0, total, batch_size):
@@ -471,100 +473,32 @@ def run_inference(
             out = model(seq, attention_weights=att)
             preds = out["predictions"]
 
-            # ---- Compatibility for new "soon" head outputs ----
-            # Derive hazard-style keys if missing (needed by evaluation & RL pipelines)
-            if "hazard_probs_30m" not in preds:
-                et = preds.get("event_time_probs")
-                cp = preds.get("censor_prob")
-                hz = preds.get("hazard")
-                if et is not None and cp is not None:
-                    preds["hazard_probs_30m"] = torch.cat([cp.unsqueeze(1), et], dim=1)
-                elif hz is not None and cp is not None:
-                    h = hz.clamp(1e-6, 1.0 - 1e-6)
-                    one_minus = (1.0 - h).clamp(1e-6, 1.0)
-                    survival = torch.cumprod(
-                        torch.cat(
-                            [torch.ones((h.shape[0], 1), device=h.device, dtype=h.dtype), one_minus[:, :-1]],
-                            dim=1,
-                        ),
-                        dim=1,
-                    )
-                    p_time = h * survival
-                    preds["hazard_probs_30m"] = torch.cat([cp.unsqueeze(1), p_time], dim=1)
-
-            # Map small-horizon conveniences
-            if "hazard_1m" not in preds:
-                et = preds.get("event_time_probs")
-                if et is not None and et.shape[1] >= 1:
-                    preds["hazard_1m"] = et[:, 0]
-                elif "hazard_probs_30m" in preds and preds["hazard_probs_30m"].shape[1] >= 2:
-                    preds["hazard_1m"] = preds["hazard_probs_30m"][:, 1]
-            if "hazard_5m" not in preds:
-                et = preds.get("event_time_probs")
-                if et is not None and et.shape[1] >= 5:
-                    preds["hazard_5m"] = et[:, :5].sum(dim=1)
-                elif "hazard_probs_30m" in preds and preds["hazard_probs_30m"].shape[1] >= 6:
-                    preds["hazard_5m"] = preds["hazard_probs_30m"][:, 1:6].sum(dim=1)
-            if "hazard_censor" not in preds and "hazard_probs_30m" in preds:
-                preds["hazard_censor"] = preds["hazard_probs_30m"][:, 0]
-
             if mode == "sell":
-                # Two heads exist on the sell model:
-                #   - primary exit head → exit_confidence (logit of P(exit within window))
-                #   - RL head          → exit_confidence_rl_logit
-                # Historically we mistakenly fed the RL head into both paths, making the
-                # “hazard/exit” confidence identical to the RL confidence. Prefer the
-                # dedicated exit head when present, and only fall back to the RL logit
-                # when the exit head is missing (legacy checkpoints).
-                rl_logit = preds.get("exit_confidence_rl_logit")
-                rl_prob = torch.sigmoid(rl_logit).cpu().numpy() if rl_logit is not None else np.zeros((len(seq),), dtype=np.float32)
+                base_exit = preds.get(logits_key, preds.get("tp_exit_confidence"))
+                base_prob = torch.sigmoid(base_exit).cpu().numpy() if base_exit is not None else np.zeros((len(seq),), dtype=np.float32)
 
-                exit_logit = None
-                exit_prob_tensor = None
-                if "exit_confidence" in preds:
-                    exit_logit = preds["exit_confidence"]
-                elif "exit_confidence_logit" in preds:
-                    exit_logit = preds["exit_confidence_logit"]
-                elif "exit_soon_logit" in preds:
-                    exit_logit = preds["exit_soon_logit"]
-                elif "exit_soon_prob" in preds:
-                    exit_prob_tensor = preds["exit_soon_prob"]
+                tp_logit = preds.get("tp_exit_confidence", base_exit)
+                tp_prob = torch.sigmoid(tp_logit).cpu().numpy() if tp_logit is not None else base_prob
+
+                if "hazard_probs_30m" in preds:
+                    hz_prob = (1.0 - preds["hazard_probs_30m"][:, 0]).cpu().numpy()
                 elif "hazard_5m" in preds:
-                    exit_prob_tensor = preds["hazard_5m"]
-                elif "hazard_probs_30m" in preds:
-                    exit_prob_tensor = 1.0 - preds["hazard_probs_30m"][:, 0]
+                    hz_prob = preds["hazard_5m"].cpu().numpy()
+                else:
+                    hz_prob = np.zeros((len(seq),), dtype=np.float32)
 
-                if exit_prob_tensor is None:
-                    if exit_logit is not None:
-                        exit_prob_tensor = torch.sigmoid(exit_logit)
-                    elif rl_logit is not None:
-                        exit_prob_tensor = torch.sigmoid(rl_logit)
-                    else:
-                        exit_prob_tensor = torch.zeros(len(seq), device=device, dtype=dtype)
-
-                exit_prob = torch.clamp(exit_prob_tensor, 1e-6, 1 - 1e-6).cpu().numpy()
-                combined = np.clip(exit_w * exit_prob + rl_w * rl_prob, 1e-6, 1 - 1e-6)
+                combined = np.clip(tp_w * tp_prob + hz_w * hz_prob, 1e-6, 1 - 1e-6)
                 combined_logit = np.log(combined / (1.0 - combined))
 
                 outputs["logits"].append(combined_logit)
-                outputs.setdefault("exit_prob", []).append(exit_prob)
-                outputs.setdefault("rl_prob", []).append(rl_prob)
-                outputs.setdefault("hazard_prob", []).append(exit_prob)  # compatibility for downstream code
+                outputs.setdefault("tp_prob", []).append(tp_prob)
+                outputs.setdefault("hazard_prob", []).append(hz_prob)
+                outputs.setdefault("exit_prob", []).append(base_prob)
                 outputs.setdefault("combined_prob", []).append(combined)
-                if exit_logit is not None:
-                    outputs.setdefault("exit_logit", []).append(exit_logit.detach().cpu().numpy())
             else:
                 outputs["logits"].append(preds[logits_key].cpu().numpy())
-
-            expected_roi = preds.get("roi_expected_return")
-            if expected_roi is None:
-                expected_roi = torch.zeros(len(seq), device=device, dtype=dtype)
-            outputs["expected_roi"].append(expected_roi.cpu().numpy())
-
-            risk_logit = preds.get("roi_risk_probability")
-            if risk_logit is None:
-                risk_logit = torch.zeros(len(seq), device=device, dtype=dtype)
-            outputs["risk_logit"].append(risk_logit.cpu().numpy())
+            outputs["expected_roi"].append(preds["roi_expected_return"].cpu().numpy())
+            outputs["risk_logit"].append(preds["roi_risk_probability"].cpu().numpy())
 
             for out_key, pred_key in optional_keys.items():
                 if pred_key in preds:

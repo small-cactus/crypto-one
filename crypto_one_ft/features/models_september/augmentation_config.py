@@ -112,25 +112,12 @@ class ExperimentalConfig(AugmentationConfig):
     POSITIVE_AUGMENT_LEVELS = [i/1000 for i in range(5, 151, 5)]  # 0.005% to 0.150% in 0.005% steps
     NEGATIVE_AUGMENT_LEVELS = [-i/1000 for i in range(5, 151, 5)]  # -0.005% to -0.150% in 0.005% steps
 
-
-class SellAugmentationConfig(AugmentationConfig):
-    """
-    Exit-risk oriented augmentation: keep natural class balance and disable heavy oversampling.
-    """
-    TARGET_POSITIVE_RATIO = 0.80  # default prior aligned to drawdown-heavy sell labels
-    TARGET_NEGATIVE_RATIO = 0.20
-    AUGMENTATION_FACTOR = 1.0     # no duplication by default
-    ENABLE_REBALANCE = False      # train pipeline should skip class rebalancing
-    POSITIVE_AUGMENT_LEVELS = [0.005]
-    NEGATIVE_AUGMENT_LEVELS = [-0.005]
-
 # ==============================================================================
 # CURRENT ACTIVE CONFIGURATION
 # ==============================================================================
 
 # Change this line to switch configurations easily
 ACTIVE_CONFIG = AugmentationConfig  # Default config
-SELL_CONFIG = SellAugmentationConfig  # Use for SELL/exit datasets
 
 # Easy switching examples:
 # ACTIVE_CONFIG = ConservativeConfig
