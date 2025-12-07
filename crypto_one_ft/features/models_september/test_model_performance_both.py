@@ -96,6 +96,41 @@ ADAPTIVE_PERIOD_GRID_DEFAULT = (
     (1500, 300),
 )
 
+TAKE_PROFIT_PCT_GRID = [
+    0.20,
+    0.30,
+    0.40,
+    0.50,
+    0.75,
+    1.00,
+    1.25,
+    1.50,
+    1.75,
+    2.00,
+    2.25,
+    2.50,
+    2.75,
+    3.00,
+]
+
+STOP_LOSS_PCT_GRID = [
+    0.0,
+    0.25,
+    0.50,
+    0.75,
+    1.00,
+    1.50,
+    2.00,
+    3.00,
+    4.00,
+    5.00,
+    6.00,
+    7.00,
+    8.00,
+    9.00,
+    10.00,
+]
+
 # Features observed as zero in the provided reference snippet; handy for targeted zero-out testing.
 SNIPPET_ZERO_FEATURES = [
     "number_of_trades",
@@ -643,7 +678,7 @@ def compute_adaptive_classification_metrics(
     return {"buy": metrics_buy or {}, "sell": metrics_sell or {}}
 
 
-def _resolve_best_checkpoint(mode: str) -> Path:
+def _resolve_best_checkpoint(mode: str, best_choice: str = "auto") -> Path:
     """Locate the most recent training checkpoint for the requested mode."""
     search_roots = [Path(".")]
     if Path("models").is_dir():
@@ -658,7 +693,7 @@ def _resolve_best_checkpoint(mode: str) -> Path:
             stem = path.stem.lower()
             return "sell" not in stem and "1s" not in stem and "improved" not in stem
     else:
-        patterns = ["best_model_sell*.pt", "best_by_prec_sell*.pt"]
+        patterns = ["best_model_sell*.pt", "best_by_prec_sell*.pt", "best_model_sell_exit*.pt", "best_model_sell_rl*.pt"]
         def _valid(path: Path) -> bool:
             stem = path.stem.lower()
             return "sell" in stem and "1s" not in stem
@@ -671,6 +706,12 @@ def _resolve_best_checkpoint(mode: str) -> Path:
     candidates = [p for p in candidates if _valid(p)]
     if not candidates:
         return Path("best_model.pt" if mode == "buy" else "best_model_sell.pt")
+
+    if mode == "sell" and best_choice in {"exit", "rl"}:
+        prefer = "exit" if best_choice == "exit" else "rl"
+        preferred = [p for p in candidates if prefer in p.stem.lower()]
+        if preferred:
+            return max(preferred, key=lambda p: p.stat().st_mtime)
 
     return max(candidates, key=lambda p: p.stat().st_mtime)
 
@@ -706,8 +747,8 @@ def infer(
     log: Optional[Callable[[str], None]] = None,
     progress: Optional[Callable[[int, int], None]] = None,
     dtype: torch.dtype = torch.float32,
-    sell_tp_weight: Optional[float] = None,
-    sell_hazard_weight: Optional[float] = None,
+    sell_exit_weight: Optional[float] = None,
+    sell_rl_weight: Optional[float] = None,
     checkpoint_override: Optional[Path] = None,
     experiment2_zero_missing: bool = False,
 ) -> Tuple[Predictions, Dict[str, Any], torch.nn.Module]:
@@ -723,7 +764,7 @@ def infer(
 
     bundle = bundle_override or load_bundle(mode, variant="base")
     checkpoint = Path(checkpoint_override) if checkpoint_override is not None else _resolve_best_checkpoint(mode)
-    _log(f"Checkpoint: {checkpoint}")
+    _log(f"Checkpoint: {c(str(checkpoint), MAGENTA)}")
     callback = _log if (quiet or log is not None) else None
     model = build_model(
         bundle,
@@ -765,8 +806,8 @@ def infer(
         batch_size=batch_size,
         progress_fn=progress,
         dtype=dtype,
-        sell_tp_weight=sell_tp_weight if mode == "sell" else None,
-        sell_hazard_weight=sell_hazard_weight if mode == "sell" else None,
+        sell_exit_weight=sell_exit_weight if mode == "sell" else None,
+        sell_rl_weight=sell_rl_weight if mode == "sell" else None,
     )
 
     predictions = _build_predictions_from_bundle(bundle, inference_outputs)
@@ -1011,8 +1052,8 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
             args.batch_size,
             bundle_override=sell_bundle,
             dtype=dtype,
-            sell_tp_weight=args.sell_tp_weight,
-            sell_hazard_weight=args.sell_hazard_weight,
+            sell_exit_weight=args.sell_exit_weight,
+            sell_rl_weight=args.sell_rl_weight,
             checkpoint_override=ckpt,
             quiet=True,
             experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
@@ -1037,12 +1078,28 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
             pred_df,
             use_absolute_levels=bool(args.unseen),
             max_workers=grid_workers,
+            tp_weights=args.grid_sell_tp,
+            hazard_weights=args.grid_sell_hazard,
+            rl_weights=args.grid_sell_rl,
         )
         if not best:
             return ckpt, float("-inf"), {}, None, "grid failed"
         buy_thr = float(best.get("buy_threshold", 0.0))
         sell_thr = float(best.get("sell_threshold", 0.0))
-        trade_df, _ = _simulate_trades(pred_df, buy_thr, sell_thr)
+        tp_w = best.get("tp_weight", float("nan"))
+        hz_w = best.get("hazard_weight", float("nan"))
+        rl_w = best.get("rl_weight", float("nan"))
+        tp_w = None if not np.isfinite(tp_w) else float(tp_w)
+        hz_w = None if not np.isfinite(hz_w) else float(hz_w)
+        rl_w = None if not np.isfinite(rl_w) else float(rl_w)
+        trade_df, _ = _simulate_trades(
+            pred_df,
+            buy_thr,
+            sell_thr,
+            tp_weight=tp_w,
+            hazard_weight=hz_w,
+            rl_weight=rl_w,
+        )
         summary = summarize_trades(
             trade_df,
             buy_aligned=buy_aligned,
@@ -2581,20 +2638,52 @@ def _prepare_prediction_frame(
     sell_expected_roi = np.asarray(sell.expected_roi, dtype=np.float32)
     sell_confidence = np.asarray(sell.confidence, dtype=np.float32)
     tp_confidence = None
-    hazard_confidence = None
+    exit_confidence = None
     combined_confidence = None
+    rl_confidence = None
+
+    # High/low for peak ROI calculations; fallback to close if missing
+    high_buy, _ = _extract_price_series(buy_meta, ["high", "high_raw", "high_price"], ["close", "close_raw"])
+    low_buy, _ = _extract_price_series(buy_meta, ["low", "low_raw", "low_price"], ["close", "close_raw"])
+    high_sell, _ = _extract_price_series(sell_meta, ["high", "high_raw", "high_price"], ["close", "close_raw"])
+    low_sell, _ = _extract_price_series(sell_meta, ["low", "low_raw", "low_price"], ["close", "close_raw"])
+
+    # Prefer sell-side highs/lows when available, otherwise fall back to buy-side values
+    high_series = pd.Series(
+        np.where(np.isfinite(high_sell.to_numpy(dtype=np.float64, copy=False)),
+                 high_sell.to_numpy(dtype=np.float64, copy=False),
+                 high_buy.to_numpy(dtype=np.float64, copy=False)),
+        index=buy_meta.index
+    )
+    low_series = pd.Series(
+        np.where(np.isfinite(low_sell.to_numpy(dtype=np.float64, copy=False)),
+                 low_sell.to_numpy(dtype=np.float64, copy=False),
+                 low_buy.to_numpy(dtype=np.float64, copy=False)),
+        index=buy_meta.index
+    )
+
+    # Precomputed peak future ROI if available in metadata (fallback when highs/lows absent)
+    peak_future_return = None
+    if "max_future_return_pct" in sell_meta:
+        peak_future_return = pd.to_numeric(sell_meta["max_future_return_pct"], errors="coerce")
+    elif "max_future_return_pct" in buy_meta:
+        peak_future_return = pd.to_numeric(buy_meta["max_future_return_pct"], errors="coerce")
+    if peak_future_return is None:
+        peak_future_return = pd.Series(np.nan, index=buy_meta.index, dtype=np.float32)
 
     if sell.extras:
         if "tp_prob" in sell.extras:
             tp_confidence = np.asarray(sell.extras["tp_prob"], dtype=np.float32).squeeze()
         if "hazard_prob" in sell.extras:
-            hazard_confidence = np.asarray(sell.extras["hazard_prob"], dtype=np.float32).squeeze()
+            exit_confidence = np.asarray(sell.extras["hazard_prob"], dtype=np.float32).squeeze()
         elif "hazard_probs" in sell.extras:
             hz = np.asarray(sell.extras["hazard_probs"], dtype=np.float32)
             if hz.ndim == 2 and hz.shape[1] >= 1:
-                hazard_confidence = (1.0 - hz[:, 0]).astype(np.float32)
+                exit_confidence = (1.0 - hz[:, 0]).astype(np.float32)
         if "combined_prob" in sell.extras:
             combined_confidence = np.asarray(sell.extras["combined_prob"], dtype=np.float32).squeeze()
+        if "rl_prob" in sell.extras:
+            rl_confidence = np.asarray(sell.extras["rl_prob"], dtype=np.float32).squeeze()
 
     def _safe_conf(arr, fallback):
         if arr is None:
@@ -2604,8 +2693,9 @@ def _prepare_prediction_frame(
         return arr.astype(np.float32)
 
     tp_confidence = _safe_conf(tp_confidence, sell_confidence)
-    hazard_confidence = _safe_conf(hazard_confidence, np.zeros_like(sell_confidence))
+    exit_confidence = _safe_conf(exit_confidence, sell_confidence)
     combined_confidence = _safe_conf(combined_confidence, sell_confidence)
+    rl_confidence = _safe_conf(rl_confidence, np.zeros_like(sell_confidence))
 
     data = {
         "timestamp": timestamps,
@@ -2621,8 +2711,12 @@ def _prepare_prediction_frame(
         "sell_expected_roi": pd.Series(sell_expected_roi),
         "sell_confidence": pd.Series(sell_confidence),
         "sell_tp_confidence": pd.Series(tp_confidence),
-        "sell_hazard_confidence": pd.Series(hazard_confidence),
+        "sell_hazard_confidence": pd.Series(exit_confidence),  # exit-soon prob
         "sell_combined_confidence": pd.Series(combined_confidence),
+        "sell_rl_confidence": pd.Series(rl_confidence),
+        "high": pd.Series(high_series.to_numpy(dtype=np.float64, copy=False)),
+        "low": pd.Series(low_series.to_numpy(dtype=np.float64, copy=False)),
+        "peak_future_return_pct": pd.Series(peak_future_return.to_numpy(dtype=np.float64, copy=False)),
     }
 
     step += 1
@@ -2674,8 +2768,8 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
         args.batch_size,
         bundle_override=sell_bundle,
         dtype=dtype,
-        sell_tp_weight=args.sell_tp_weight,
-        sell_hazard_weight=args.sell_hazard_weight,
+        sell_exit_weight=args.sell_exit_weight,
+        sell_rl_weight=args.sell_rl_weight,
         experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
     )
 
@@ -2687,13 +2781,24 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
     combined = _prepare_prediction_frame(buy_aligned, sell_aligned)
 
     workers = _grid_worker_count(args)
-    best_record, grid = grid_search(buy_aligned, sell_aligned, combined, max_workers=workers)
+    best_record, grid = grid_search(
+        buy_aligned,
+        sell_aligned,
+        combined,
+        max_workers=workers,
+        tp_weights=args.grid_sell_tp,
+        hazard_weights=args.grid_sell_hazard,
+        rl_weights=args.grid_sell_rl,
+    )
     stacked_best, stacked_grid = grid_search(
         buy_aligned,
         sell_aligned,
         combined,
         simulate_fn=_simulate_trades_stacked,
         max_workers=workers,
+        tp_weights=args.grid_sell_tp,
+        hazard_weights=args.grid_sell_hazard,
+        rl_weights=args.grid_sell_rl,
     )
     if best_record:
         buy_threshold = float(best_record["buy_threshold"])
@@ -2831,7 +2936,21 @@ def run_unseen_inference(args: argparse.Namespace, device: torch.device, dtype: 
 
     print(c("\n⚠️  Inference mode reports model scores only; no realised ROI is computed without future candles.", YELLOW))
 
-    trade_df, open_trade = _simulate_trades(combined, buy_threshold, sell_threshold)
+    tp_w = best_record.get("tp_weight", float("nan")) if best_record else float("nan")
+    hz_w = best_record.get("hazard_weight", float("nan")) if best_record else float("nan")
+    rl_w = best_record.get("rl_weight", float("nan")) if best_record else float("nan")
+    tp_w = None if not np.isfinite(tp_w) else float(tp_w)
+    hz_w = None if not np.isfinite(hz_w) else float(hz_w)
+    rl_w = None if not np.isfinite(rl_w) else float(rl_w)
+
+    trade_df, open_trade = _simulate_trades(
+        combined,
+        buy_threshold,
+        sell_threshold,
+        tp_weight=tp_w,
+        hazard_weight=hz_w,
+        rl_weight=rl_w,
+    )
     print(header("Inference Window Trade Summary"))
     if trade_df.empty:
         print("  ⚠️  No closed trades within the current inference window.")
@@ -2982,6 +3101,7 @@ def _simulate_trades(
     sell_threshold: float,
     tp_weight: Optional[float] = None,
     hazard_weight: Optional[float] = None,
+    rl_weight: Optional[float] = None,
     extra_buy_below: Optional[float] = None,
 ) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
     if df.empty:
@@ -3004,6 +3124,17 @@ def _simulate_trades(
     price_primary = pd.to_numeric(sorted_df.get("entry_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
     price_fallback = pd.to_numeric(sorted_df.get("exit_price"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
     price_series = np.where(np.isfinite(price_primary), price_primary, price_fallback)
+    high_series = pd.to_numeric(sorted_df.get("high"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
+    low_series = pd.to_numeric(sorted_df.get("low"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
+    peak_future_series = pd.to_numeric(sorted_df.get("peak_future_return_pct"), errors="coerce").to_numpy(dtype=np.float64, copy=False)
+    debug_peak = os.environ.get("SELL_DEBUG_PEAK")
+    if debug_peak and not hasattr(_simulate_trades, "_peak_debug_once"):
+        finite = np.isfinite(peak_future_series)
+        if finite.any():
+            print(f"[debug] peak_future_return_pct finite={finite.sum()} mean={np.nanmean(peak_future_series):.3f} min={np.nanmin(peak_future_series):.3f} max={np.nanmax(peak_future_series):.3f}")
+        else:
+            print("[debug] peak_future_return_pct all NaN")
+        _simulate_trades._peak_debug_once = True
     low_cutoff = _resolve_buy_low_cutoff(extra_buy_below)
     low_cutoff = _resolve_buy_low_cutoff(extra_buy_below)
     ts_series = pd.to_datetime(sorted_df["timestamp"], utc=True, errors="coerce")
@@ -3047,6 +3178,28 @@ def _simulate_trades(
             delay_val = max((exit_ts - peak_ts).total_seconds() / 60.0, 0.0)
         return gap_val, delay_val
 
+    window_len = 400
+
+    def _peak_future_roi(entry_idx: int, entry_price_val: float) -> float:
+        if entry_idx is None or not np.isfinite(entry_price_val):
+            return float("nan")
+        # Prefer precomputed peak future return if available (already percent)
+        if entry_idx < len(peak_future_series):
+            pre = peak_future_series[entry_idx]
+            if np.isfinite(pre):
+                return float(pre)
+
+        start = int(entry_idx)
+        stop = min(len(high_series), start + window_len + 1)
+        window = high_series[start:stop]
+        finite = window[np.isfinite(window)]
+        if finite.size == 0:
+            return float("nan")
+        peak_price = float(np.nanmax(finite))
+        if not np.isfinite(peak_price) or peak_price <= 0:
+            return float("nan")
+        return (peak_price / entry_price_val - 1.0) * 100.0
+
     for idx, row in sorted_df.iterrows():
         ts = row["timestamp"]
         if not isinstance(ts, pd.Timestamp):
@@ -3065,6 +3218,7 @@ def _simulate_trades(
         sell_tp_conf = float(row.get("sell_tp_confidence", np.nan))
         sell_hz_conf = float(row.get("sell_hazard_confidence", np.nan))
         sell_comb_conf = float(row.get("sell_combined_confidence", np.nan))
+        sell_rl_conf = float(row.get("sell_rl_confidence", np.nan))
         base_row_id = row.get("base_row_id")
         exit_base_row_id = row.get("exit_base_row_id", base_row_id)
         mint = row.get("mint", "SOL-USD")
@@ -3098,19 +3252,27 @@ def _simulate_trades(
             stats["opened_entries"] += 1
             continue
 
-        # Recompute combined sell confidence if weights provided
-        if tp_weight is not None or hazard_weight is not None:
-            tw = 0.7 if tp_weight is None else float(tp_weight)
-            hw = 0.3 if hazard_weight is None else float(hazard_weight)
-            denom = max(tw + hw, 1e-6)
-            tw /= denom
-            hw /= denom
-            if np.isfinite(sell_tp_conf) and np.isfinite(sell_hz_conf):
-                sell_comb_conf = tw * sell_tp_conf + hw * sell_hz_conf
-            elif np.isfinite(sell_tp_conf):
-                sell_comb_conf = sell_tp_conf
-            elif np.isfinite(sell_hz_conf):
-                sell_comb_conf = sell_hz_conf
+        # Recompute combined sell confidence if weights provided (exit vs RL)
+        if tp_weight is not None or rl_weight is not None:
+            ew = 1.0 if tp_weight is None else float(tp_weight)
+            rw = 0.0 if rl_weight is None else float(rl_weight)
+            denom = max(ew + rw, 1e-6)
+            ew /= denom
+            rw /= denom
+            rl_conf = float(row.get("sell_rl_confidence", np.nan))
+
+            parts: List[Tuple[float, float]] = []
+            if np.isfinite(sell_hz_conf):
+                parts.append((sell_hz_conf, ew))
+            if np.isfinite(rl_conf):
+                parts.append((rl_conf, rw))
+
+            if parts:
+                w_sum = sum(w for _, w in parts)
+                if w_sum <= 0:
+                    sell_comb_conf = sell_conf
+                else:
+                    sell_comb_conf = sum(v * w for v, w in parts) / w_sum
             else:
                 sell_comb_conf = sell_conf
         else:
@@ -3118,15 +3280,20 @@ def _simulate_trades(
             if not np.isfinite(sell_comb_conf):
                 sell_comb_conf = sell_conf
 
-        if sell_comb_conf >= sell_threshold:
+        sell_allowed = entry is not None
+        if sell_allowed and sell_comb_conf >= sell_threshold:
             stats["sell_candidates"] += 1
-        if entry is not None and sell_comb_conf >= sell_threshold:
+        elif not sell_allowed and sell_comb_conf >= sell_threshold:
+            stats.setdefault("sell_blocked_no_position", 0)
+            stats["sell_blocked_no_position"] += 1
+        if sell_allowed and sell_comb_conf >= sell_threshold:
             if not np.isfinite(exit_price):
                 stats["exit_skipped_price"] += 1
                 continue
             if exit_price_source != "sell_entry_price":
                 stats["exit_skipped_price"] += 1
                 continue
+            peak_roi = _peak_future_roi(entry.get("idx"), entry["price"])
             gap_pct, delay_min = _gap_and_delay(entry.get("idx"), idx, entry["price"], exit_price, ts)
             hold_minutes = max((ts - entry["timestamp"]).total_seconds() / 60.0, 0.0)
             raw_return = ((exit_price - entry["price"]) / entry["price"]) * 100.0 if entry["price"] else 0.0
@@ -3145,6 +3312,7 @@ def _simulate_trades(
                     "buy_expected_roi": entry["buy_roi"],
                     "sell_expected_roi": float(row["sell_expected_roi"]),
                     "net_return": net_return,
+                    "peak_possible_roi": peak_roi,
                     "peak_minus_exit_roi_pct": gap_pct,
                     "sell_peak_minus_exit_roi_pct": gap_pct,
                     "equal_profit_delay_min": delay_min,
@@ -3200,6 +3368,7 @@ def _simulate_trades(
         "buy_expected_roi",
         "sell_expected_roi",
         "net_return",
+        "peak_possible_roi",
         "peak_minus_exit_roi_pct",
         "sell_peak_minus_exit_roi_pct",
         "equal_profit_delay_min",
@@ -3225,12 +3394,315 @@ def _simulate_trades(
     return trade_df, open_trade
 
 
+def _simulate_take_profit_trades(
+    df: pd.DataFrame,
+    buy_threshold: float,
+    take_profit_pct: float,
+    *,
+    extra_buy_below: Optional[float] = None,
+    stop_loss_pct: Optional[float] = None,
+) -> Tuple[pd.DataFrame, Optional[Dict[str, Any]]]:
+    """Simulate trades with no SELL model by exiting at a fixed take-profit percent.
+
+    The take-profit fires the first time the candle high (fallback: exit/close price)
+    reaches `entry_price * (1 + take_profit_pct/100)`. Any remaining open position is
+    force-closed on the final candle so ROI is fully realised for reporting.
+    """
+
+    if df.empty:
+        return pd.DataFrame(), None
+
+    tp_pct = float(take_profit_pct)
+    if not np.isfinite(tp_pct) or tp_pct <= 0.0:
+        return pd.DataFrame(), None
+
+    tp_mult = 1.0 + tp_pct / 100.0
+    sl_mult = None
+    if stop_loss_pct is not None and np.isfinite(stop_loss_pct) and stop_loss_pct > 0.0:
+        sl_mult = 1.0 - float(stop_loss_pct) / 100.0
+    records: List[Dict[str, Any]] = []
+    stats = {
+        "raw_entries": 0,
+        "entry_skipped_price": 0,
+        "opened_entries": 0,
+        "take_profit_hits": 0,
+        "stop_loss_hits": 0,
+        "forced_closes": 0,
+    }
+    open_trade: Optional[Dict[str, Any]] = None
+
+    sorted_df = df.sort_values("timestamp").reset_index(drop=True).copy()
+    timestamps = pd.to_datetime(sorted_df["timestamp"], utc=True, errors="coerce")
+    raw_entry_prices = sorted_df.get("entry_price")
+    if raw_entry_prices is None:
+        raw_entry_prices = pd.Series(np.nan, index=sorted_df.index)
+    entry_prices = pd.to_numeric(raw_entry_prices, errors="coerce").to_numpy(dtype=np.float64, copy=False)
+
+    entry_sources = sorted_df.get("entry_price_source")
+    if entry_sources is None:
+        entry_sources = pd.Series("missing", index=sorted_df.index)
+    else:
+        entry_sources = entry_sources.fillna("missing")
+
+    raw_exit_prices = sorted_df.get("exit_price")
+    if raw_exit_prices is None:
+        raw_exit_prices = pd.Series(np.nan, index=sorted_df.index)
+    exit_prices = pd.to_numeric(raw_exit_prices, errors="coerce").to_numpy(dtype=np.float64, copy=False)
+
+    exit_sources = sorted_df.get("exit_price_source")
+    if exit_sources is None:
+        exit_sources = pd.Series("missing", index=sorted_df.index)
+    else:
+        exit_sources = exit_sources.fillna("missing")
+
+    raw_high = sorted_df.get("high")
+    if raw_high is None:
+        raw_high = pd.Series(np.nan, index=sorted_df.index)
+    high_series = pd.to_numeric(raw_high, errors="coerce").to_numpy(dtype=np.float64, copy=False)
+
+    peak_future = pd.to_numeric(sorted_df.get("peak_future_return_pct", pd.Series(np.nan, index=sorted_df.index)), errors="coerce").to_numpy(dtype=np.float64, copy=False)
+    base_row_ids = sorted_df.get("base_row_id")
+    exit_base_row_ids = sorted_df.get("exit_base_row_id")
+
+    mint_series = sorted_df.get("mint")
+    if mint_series is None:
+        mint_series = pd.Series("SOL-USD", index=sorted_df.index)
+    else:
+        mint_series = mint_series.fillna("SOL-USD")
+
+    raw_buy_roi = sorted_df.get("buy_expected_roi")
+    if raw_buy_roi is None:
+        raw_buy_roi = pd.Series(np.nan, index=sorted_df.index)
+    buy_roi_series = pd.to_numeric(raw_buy_roi, errors="coerce").to_numpy(dtype=np.float64, copy=False)
+
+    raw_sell_exp_roi_series = sorted_df.get("sell_expected_roi")
+    if raw_sell_exp_roi_series is None:
+        raw_sell_exp_roi_series = pd.Series(np.nan, index=sorted_df.index)
+    sell_exp_roi_series = pd.to_numeric(raw_sell_exp_roi_series, errors="coerce")
+
+    def _make_record(
+        entry: Dict[str, Any],
+        exit_ts: pd.Timestamp,
+        exit_price_val: float,
+        hold_minutes: float,
+        *,
+        exit_price_source_val: str,
+        exit_index: int,
+        exit_base_row_id_val: Any,
+        signal_fired: bool,
+        forced_reason: Optional[str] = None,
+    ) -> None:
+        peak_roi = float("nan")
+        if entry.get("idx") is not None and 0 <= entry["idx"] < len(peak_future):
+            peak_val = peak_future[entry["idx"]]
+            if np.isfinite(peak_val):
+                peak_roi = float(peak_val)
+
+        raw_return = ((exit_price_val - entry["price"]) / entry["price"]) * 100.0 if entry["price"] else 0.0
+        net_return = raw_return - 2 * FEE_BPS_PER_SIDE
+        record = {
+            "buy_timestamp": entry["timestamp"],
+            "sell_timestamp": exit_ts,
+            "entry_price": entry["price"],
+            "exit_price": exit_price_val,
+            "buy_confidence": entry["buy_conf"],
+            "sell_confidence": float("nan"),
+            "sell_tp_confidence": float("nan"),
+            "sell_hazard_confidence": float("nan"),
+            "sell_combined_confidence": float("nan"),
+            "buy_expected_roi": entry["buy_roi"],
+            "sell_expected_roi": float(sell_exp_roi_series.iloc[exit_index]) if 0 <= exit_index < len(sell_exp_roi_series) else float("nan"),
+            "net_return": net_return,
+            "peak_possible_roi": peak_roi,
+            "peak_minus_exit_roi_pct": peak_roi - raw_return if np.isfinite(peak_roi) and np.isfinite(raw_return) else float("nan"),
+            "sell_peak_minus_exit_roi_pct": peak_roi - raw_return if np.isfinite(peak_roi) and np.isfinite(raw_return) else float("nan"),
+            "equal_profit_delay_min": float("nan"),
+            "sell_equal_profit_delay_min": float("nan"),
+            "equal_profit_delay_minutes": float("nan"),
+            "sell_stability_exit_minutes": hold_minutes,
+            "sell_fallback_exit_minutes": hold_minutes,
+            "exit_signal_fired": signal_fired,
+            "should_exit_label": True,
+            "entry_base_row_id": entry.get("base_row_id"),
+            "exit_base_row_id": exit_base_row_id_val,
+            "mint": entry.get("mint", "SOL-USD"),
+            "entry_index": entry.get("idx"),
+            "exit_index": exit_index,
+            "entry_price_source": entry.get("entry_price_source"),
+            "exit_price_source": exit_price_source_val,
+            "buy_experiment_hit": bool(entry.get("buy_experiment_hit", False)),
+            "take_profit_pct": tp_pct,
+            "take_loss_pct": float(stop_loss_pct) if stop_loss_pct is not None else float("nan"),
+        }
+        if forced_reason:
+            record["forced_exit"] = True
+            record["forced_exit_reason"] = forced_reason
+        records.append(record)
+
+    for idx, row in sorted_df.iterrows():
+        closed_this_bar = False
+        ts = timestamps.iloc[idx]
+        if not isinstance(ts, pd.Timestamp) or ts.tzinfo is None:
+            ts = pd.to_datetime(ts, utc=True, errors="coerce")
+
+        buy_score = float(row.get("buy_confidence", float("nan")))
+        buy_signal = _buy_signal_hit(buy_score, buy_threshold, extra_buy_below=extra_buy_below)
+        low_hit = bool(np.isfinite(buy_score) and extra_buy_below is not None and buy_score <= extra_buy_below)
+        entry_price_val = entry_prices[idx] if idx < len(entry_prices) else float("nan")
+        entry_price_source = entry_sources.iloc[idx] if isinstance(entry_sources, pd.Series) else "missing"
+        exit_price_val = exit_prices[idx] if idx < len(exit_prices) else float("nan")
+        exit_price_source = exit_sources.iloc[idx] if isinstance(exit_sources, pd.Series) else "missing"
+        high_val = high_series[idx] if idx < len(high_series) else float("nan")
+        exit_base_row_id_val = exit_base_row_ids.iloc[idx] if isinstance(exit_base_row_ids, pd.Series) else None
+        base_row_id_val = base_row_ids.iloc[idx] if isinstance(base_row_ids, pd.Series) else None
+        mint_val = mint_series.iloc[idx] if isinstance(mint_series, pd.Series) else "SOL-USD"
+        buy_roi_val = buy_roi_series[idx] if idx < len(buy_roi_series) else float("nan")
+
+        if open_trade is not None:
+            target_price = open_trade["price"] * tp_mult
+            stop_price = open_trade["price"] * sl_mult if sl_mult is not None else None
+
+            price_high = high_val if np.isfinite(high_val) else exit_price_val
+            price_low = float(row.get("low", float("nan")))
+            if not np.isfinite(price_low):
+                price_low = exit_price_val
+
+            tp_hit = np.isfinite(price_high) and price_high >= target_price
+            sl_hit = stop_price is not None and np.isfinite(price_low) and price_low <= stop_price
+
+            # If both TP and SL would trigger on same bar, choose stop-loss (conservative ordering).
+            exit_price_used = None
+            exit_source = None
+            hit_type = None
+            if sl_hit:
+                exit_price_used = stop_price
+                exit_source = "stop_loss_low"
+                hit_type = "stop"
+            elif tp_hit:
+                exit_price_used = target_price
+                exit_source = "take_profit_high"
+                hit_type = "tp"
+
+            if exit_price_used is not None:
+                if hit_type == "tp":
+                    stats["take_profit_hits"] += 1
+                else:
+                    stats["stop_loss_hits"] += 1
+                hold_minutes = max((ts - open_trade["timestamp"]).total_seconds() / 60.0, 0.0)
+                _make_record(
+                    open_trade,
+                    exit_ts=ts,
+                    exit_price_val=exit_price_used,
+                    hold_minutes=hold_minutes,
+                    exit_price_source_val=exit_source,
+                    exit_index=idx,
+                    exit_base_row_id_val=exit_base_row_id_val,
+                    signal_fired=True,
+                    forced_reason=None,
+                )
+                open_trade = None
+                closed_this_bar = True
+                # skip opening a new trade on the same candle
+
+        if closed_this_bar:
+            continue
+
+        if open_trade is not None:
+            continue
+
+        if buy_signal:
+            stats["raw_entries"] += 1
+        if buy_signal:
+            if not np.isfinite(entry_price_val):
+                stats["entry_skipped_price"] += 1
+                continue
+            if entry_price_source != "entry_price":
+                stats["entry_skipped_price"] += 1
+                continue
+            open_trade = {
+                "timestamp": ts,
+                "price": entry_price_val,
+                "buy_conf": buy_score,
+                "buy_roi": buy_roi_val,
+                "base_row_id": base_row_id_val,
+                "mint": mint_val,
+                "idx": idx,
+                "entry_price_source": entry_price_source,
+                "buy_experiment_hit": low_hit,
+            }
+            stats["opened_entries"] += 1
+            continue
+
+    if open_trade is not None:
+        last_ts = timestamps.iloc[-1]
+        exit_val = exit_prices[-1] if len(exit_prices) else float("nan")
+        if not np.isfinite(exit_val) and len(high_series):
+            exit_val = high_series[-1]
+        if not np.isfinite(exit_val):
+            exit_val = float(open_trade.get("price", np.nan))
+        hold_minutes = max((last_ts - open_trade["timestamp"]).total_seconds() / 60.0, 0.0)
+        stats["forced_closes"] += 1
+        _make_record(
+            open_trade,
+            exit_ts=last_ts,
+            exit_price_val=exit_val,
+            hold_minutes=hold_minutes,
+            exit_price_source_val="forced_close",  # distinct from sell model
+            exit_index=int(len(sorted_df) - 1),
+            exit_base_row_id_val=(exit_base_row_ids.iloc[-1] if isinstance(exit_base_row_ids, pd.Series) else None),
+            signal_fired=False,
+            forced_reason="window_end_take_profit",
+        )
+        open_trade = None
+
+    trade_columns = [
+        "buy_timestamp",
+        "sell_timestamp",
+        "entry_price",
+        "exit_price",
+        "buy_confidence",
+        "sell_confidence",
+        "sell_tp_confidence",
+        "sell_hazard_confidence",
+        "sell_combined_confidence",
+        "buy_expected_roi",
+        "sell_expected_roi",
+        "net_return",
+        "peak_possible_roi",
+        "peak_minus_exit_roi_pct",
+        "sell_peak_minus_exit_roi_pct",
+        "equal_profit_delay_min",
+        "sell_equal_profit_delay_min",
+        "equal_profit_delay_minutes",
+        "sell_stability_exit_minutes",
+        "sell_fallback_exit_minutes",
+        "exit_signal_fired",
+        "should_exit_label",
+        "entry_base_row_id",
+        "exit_base_row_id",
+        "mint",
+        "entry_index",
+        "exit_index",
+        "entry_price_source",
+        "exit_price_source",
+        "buy_experiment_hit",
+        "take_profit_pct",
+        "take_loss_pct",
+    ]
+    trade_df = pd.DataFrame.from_records(records, columns=trade_columns)
+    if trade_df.empty:
+        trade_df = pd.DataFrame(columns=trade_columns)
+    trade_df.attrs["debug_stats"] = stats
+    return trade_df, open_trade
+
+
 def _simulate_trades_stacked(
     df: pd.DataFrame,
     buy_threshold: float,
     sell_threshold: float,
     tp_weight: Optional[float] = None,
     hazard_weight: Optional[float] = None,
+    rl_weight: Optional[float] = None,
     extra_buy_below: Optional[float] = None,
     *,
     debug_events: Optional[List[Dict[str, Any]]] = None,
@@ -3473,9 +3945,44 @@ def _simulate_trades_stacked(
                 )
             continue
 
-        if sell_conf >= sell_threshold:
+        sell_tp_conf = float(row.get("sell_tp_confidence", np.nan))
+        sell_hz_conf = float(row.get("sell_hazard_confidence", np.nan))
+        sell_comb_conf = float(row.get("sell_combined_confidence", np.nan))
+
+        sell_conf_used = sell_conf
+        sell_comb_val = sell_comb_conf
+        if tp_weight is not None or hazard_weight is not None or rl_weight is not None:
+            tw = 0.0 if tp_weight is None else float(tp_weight)
+            hw = 0.0 if hazard_weight is None else float(hazard_weight)
+            rw = 0.0 if rl_weight is None else float(rl_weight)
+            denom = max(tw + hw + rw, 1e-6)
+            tw /= denom
+            hw /= denom
+            rw /= denom
+
+            parts: List[Tuple[float, float]] = []
+            if np.isfinite(sell_tp_conf):
+                parts.append((sell_tp_conf, tw))
+            if np.isfinite(sell_hz_conf):
+                parts.append((sell_hz_conf, hw))
+            if rw > 0:
+                if np.isfinite(sell_rl_conf):
+                    parts.append((sell_rl_conf, rw))
+                elif np.isfinite(sell_comb_conf):
+                    parts.append((sell_comb_conf, rw))
+
+            if parts:
+                w_sum = sum(w for _, w in parts)
+                if w_sum > 0:
+                    sell_conf_used = sum(v * w for v, w in parts) / w_sum
+                    sell_comb_val = sell_conf_used
+
+        if not np.isfinite(sell_comb_val):
+            sell_comb_val = sell_conf_used
+
+        if sell_conf_used >= sell_threshold:
             stats["sell_candidates"] += 1
-        if sell_conf >= sell_threshold and open_entries:
+        if sell_conf_used >= sell_threshold and open_entries:
             entry = open_entries.popleft()
             if not np.isfinite(exit_price):
                 stats["exit_skipped_price"] += 1
@@ -3485,62 +3992,86 @@ def _simulate_trades_stacked(
                 stats["exit_skipped_price"] += 1
                 open_entries.appendleft(entry)
                 continue
-            sell_tp_conf = float(row.get("sell_tp_confidence", np.nan))
-            sell_hz_conf = float(row.get("sell_hazard_confidence", np.nan))
-            sell_comb_conf = float(row.get("sell_combined_confidence", np.nan))
             finalize_exit(
                 entry,
                 exit_ts=ts,
                 exit_price=exit_price,
-                sell_conf_val=sell_conf,
+                sell_conf_val=sell_conf_used,
                 sell_tp_conf_val=sell_tp_conf,
                 sell_hz_conf_val=sell_hz_conf,
-                sell_comb_conf_val=sell_comb_conf,
+                sell_comb_conf_val=sell_comb_val,
                 sell_expected_roi_val=float(row["sell_expected_roi"]),
                 exit_price_source_val=exit_price_source,
                 exit_base_row_id_val=exit_base_row_id,
                 exit_index=idx,
                 signal_fired=True,
             )
-        elif sell_conf >= sell_threshold and not open_entries and debug_events is not None:
+        elif sell_conf_used >= sell_threshold and not open_entries and debug_events is not None:
             debug_events.append(
                 {
                     "event": "sell_without_open",
                     "timestamp": ts.isoformat(),
                     "price": exit_price,
-                    "confidence": sell_conf,
+                    "confidence": sell_conf_used,
                 }
             )
 
     open_trades: List[Dict[str, Any]] = []
     if open_entries:
+        # Force-close any remaining open entries on the final candle so RL/eval
+        # always sees a realised trade (prevents zero-trade edge cases).
         last_row = sorted_df.iloc[-1]
         last_ts = last_row["timestamp"]
+        last_exit_price = float(last_row.get("exit_price", float("nan")))
+        if not np.isfinite(last_exit_price):
+            # Fallback to last close then entry if exit price missing
+            last_exit_price = float(last_row.get("close", float("nan")))
+        if not np.isfinite(last_exit_price):
+            last_exit_price = float(last_row.get("entry_price", float("nan")))
+        if not np.isfinite(last_exit_price) and len(sorted_df) > 1:
+            # final fallback: use previous candle close/entry if still NaN
+            prev_row = sorted_df.iloc[-2]
+            last_exit_price = float(prev_row.get("close", prev_row.get("entry_price", float("nan"))))
+
+        # Force a valid exit source so finalize_exit accepts it
+        last_exit_source = "sell_entry_price"
+        sell_conf_val = float(last_row.get("sell_confidence", 0.0))
+        sell_tp_conf_val = float(last_row.get("sell_tp_confidence", np.nan))
+        sell_hz_conf_val = float(last_row.get("sell_hazard_confidence", np.nan))
+        sell_comb_conf_val = float(last_row.get("sell_combined_confidence", sell_conf_val))
+        sell_expected_roi_val = float(last_row.get("sell_expected_roi", np.nan))
+        base_row_id_val = last_row.get("exit_base_row_id", last_row.get("base_row_id", np.nan))
+
         for entry in list(open_entries):
-            hold_minutes = max((last_ts - entry["timestamp"]).total_seconds() / 60.0, 0.0)
-            open_trades.append(
-                {
-                    "buy_timestamp": entry["timestamp"],
-                    "entry_price": entry["price"],
-                    "buy_confidence": entry["buy_conf"],
-                    "buy_expected_roi": entry["buy_roi"],
-                    "entry_base_row_id": entry.get("base_row_id"),
-                    "mint": entry.get("mint", "SOL-USD"),
-                    "hold_minutes": hold_minutes,
-                    "entry_price_source": entry.get("entry_price_source"),
-                    "buy_experiment_hit": bool(entry.get("buy_experiment_hit", False)),
-                }
+            exit_price = last_exit_price
+            if not np.isfinite(exit_price):
+                exit_price = float(entry.get("price", np.nan))
+            finalize_exit(
+                entry,
+                exit_ts=last_ts,
+                exit_price=exit_price,
+                sell_conf_val=sell_conf_val,
+                sell_tp_conf_val=sell_tp_conf_val,
+                sell_hz_conf_val=sell_hz_conf_val,
+                sell_comb_conf_val=sell_comb_conf_val,
+                sell_expected_roi_val=sell_expected_roi_val,
+                exit_price_source_val=last_exit_source,
+                exit_base_row_id_val=base_row_id_val,
+                exit_index=int(sorted_df.index[-1]),
+                signal_fired=False,
+                forced_reason="window_end",
             )
             if debug_events is not None:
+                hold_minutes = max((last_ts - entry["timestamp"]).total_seconds() / 60.0, 0.0)
                 debug_events.append(
                     {
-                        "event": "open_position_carry",
+                        "event": "forced_close_window_end",
                         "entry_id": entry.get("entry_id"),
                         "timestamp": last_ts.isoformat(),
-                        "price": entry["price"],
-                        "confidence": entry["buy_conf"],
+                        "price": last_exit_price,
+                        "confidence": sell_conf_val,
                         "hold_minutes": hold_minutes,
-                        "queue_size_after": len(open_entries),
+                        "queue_size_after": len(open_entries) - 1,
                         "reason": "dataset_end",
                     }
                 )
@@ -4117,13 +4648,15 @@ def summarize_trades(
     equity_curve = np.cumprod(1 + returns / 100.0)
     cummax = np.maximum.accumulate(equity_curve) if equity_curve.size else np.array([])
     drawdown = equity_curve / cummax - 1.0 if equity_curve.size else np.array([])
-    max_drawdown = float(drawdown.min()) * 100.0 if drawdown.size else float("nan")
+    equity_max_drawdown = float(drawdown.min()) * 100.0 if drawdown.size else float("nan")
     drawdown_threshold = -0.8 if drawdown.size else float("nan")
     significant_drawdowns = 0
-    if drawdown.size and np.isfinite(max_drawdown):
-        md_fraction = max_drawdown / 100.0
+    if drawdown.size and np.isfinite(equity_max_drawdown):
+        md_fraction = equity_max_drawdown / 100.0
         drawdown_threshold = 0.95 * md_fraction
         significant_drawdowns = int(np.sum(drawdown <= drawdown_threshold))
+
+    single_trade_drawdown = float(np.nanmin(returns)) if returns.size else float("nan")
 
     avg_interval_minutes = float(np.nan)
     sell_sequence = pd.to_datetime(df["sell_timestamp"], utc=True, errors="coerce").dropna().sort_values()
@@ -4353,14 +4886,17 @@ def summarize_trades(
         return float(np.mean(arr)), float(np.median(arr))
 
     tp_conf = pd.to_numeric(df.get("sell_tp_confidence", pd.Series(dtype=float)), errors="coerce")
-    hz_conf = pd.to_numeric(df.get("sell_hazard_confidence", pd.Series(dtype=float)), errors="coerce")
+    exit_conf = pd.to_numeric(df.get("sell_hazard_confidence", pd.Series(dtype=float)), errors="coerce")  # exit-soon prob
+    rl_conf_series = pd.to_numeric(df.get("sell_rl_confidence", pd.Series(dtype=float)), errors="coerce")
     comb_conf = pd.to_numeric(df.get("sell_combined_confidence", pd.Series(dtype=float)), errors="coerce")
     tp_mean, tp_median = _mean_median(tp_conf)
-    hz_mean, hz_median = _mean_median(hz_conf)
+    exit_mean, exit_median = _mean_median(exit_conf)
+    rl_mean, rl_median = _mean_median(rl_conf_series)
     comb_mean, comb_median = _mean_median(comb_conf)
     long_idx = pd.Series(long_mask, index=df.index).fillna(False) if hold_minutes.size == len(df) else pd.Series(False, index=df.index)
     tp_long_mean, tp_long_median = _mean_median(tp_conf[long_idx]) if not tp_conf.empty and long_idx.any() else (0.0, 0.0)
-    hz_long_mean, hz_long_median = _mean_median(hz_conf[long_idx]) if not hz_conf.empty and long_idx.any() else (0.0, 0.0)
+    exit_long_mean, exit_long_median = _mean_median(exit_conf[long_idx]) if not exit_conf.empty and long_idx.any() else (0.0, 0.0)
+    rl_long_mean, rl_long_median = _mean_median(rl_conf_series[long_idx]) if not rl_conf_series.empty and long_idx.any() else (0.0, 0.0)
     comb_long_mean, comb_long_median = _mean_median(comb_conf[long_idx]) if not comb_conf.empty and long_idx.any() else (0.0, 0.0)
 
     summary = {
@@ -4376,7 +4912,9 @@ def summarize_trades(
         "total_profit": total_profit,
         "compounded_raw": compounded_raw,
         "compounded_winsor": compounded_winsor,
-        "max_drawdown": max_drawdown,
+        "max_drawdown": equity_max_drawdown,
+        "equity_max_drawdown": equity_max_drawdown,
+        "single_trade_drawdown": single_trade_drawdown,
         "buy_conf_mean": buy_conf_mean,
         "sell_conf_mean": sell_conf_mean,
         "win_conf_mean": win_conf_mean,
@@ -4481,14 +5019,18 @@ def summarize_trades(
 
         "mean_sell_tp_conf_at_exit": tp_mean,
         "median_sell_tp_conf_at_exit": tp_median,
-        "mean_sell_hazard_conf_at_exit": hz_mean,
-        "median_sell_hazard_conf_at_exit": hz_median,
+        "mean_sell_exit_conf_at_exit": exit_mean,
+        "median_sell_exit_conf_at_exit": exit_median,
+        "mean_sell_rl_conf_at_exit": rl_mean,
+        "median_sell_rl_conf_at_exit": rl_median,
         "mean_sell_combined_conf_at_exit": comb_mean,
         "median_sell_combined_conf_at_exit": comb_median,
         "mean_sell_tp_conf_at_exit_long_trades": tp_long_mean,
         "median_sell_tp_conf_at_exit_long_trades": tp_long_median,
-        "mean_sell_hazard_conf_at_exit_long_trades": hz_long_mean,
-        "median_sell_hazard_conf_at_exit_long_trades": hz_long_median,
+        "mean_sell_exit_conf_at_exit_long_trades": exit_long_mean,
+        "median_sell_exit_conf_at_exit_long_trades": exit_long_median,
+        "mean_sell_rl_conf_at_exit_long_trades": rl_long_mean,
+        "median_sell_rl_conf_at_exit_long_trades": rl_long_median,
         "mean_sell_combined_conf_at_exit_long_trades": comb_long_mean,
         "median_sell_combined_conf_at_exit_long_trades": comb_long_median,
         "experiment_stats": experiment_stats,
@@ -4550,23 +5092,22 @@ def _evaluate_grid_combo(
     sell_labels: Optional[np.ndarray],
     tp_weight: Optional[float] = None,
     hazard_weight: Optional[float] = None,
+    rl_weight: Optional[float] = None,
 ) -> Tuple[Optional[Dict[str, float]], List[str]]:
     logs: List[str] = []
-    # Compute blended sell scores for this weight pair
-    sell_base = pd.to_numeric(pred_df["sell_confidence"], errors="coerce").to_numpy(dtype=np.float32)
-    sell_tp = pd.to_numeric(pred_df.get("sell_tp_confidence"), errors="coerce").to_numpy(dtype=np.float32)
-    sell_hz = pd.to_numeric(pred_df.get("sell_hazard_confidence"), errors="coerce").to_numpy(dtype=np.float32)
-
-    if tp_weight is None and hazard_weight is None:
-        blended = sell_base
+    # Compute blended sell scores for this weight pair (exit vs RL)
+    sell_exit = pd.to_numeric(pred_df.get("sell_hazard_confidence"), errors="coerce").to_numpy(dtype=np.float32)
+    sell_rl = pd.to_numeric(pred_df.get("sell_rl_confidence"), errors="coerce").to_numpy(dtype=np.float32)
+    if tp_weight is None and rl_weight is None:
+        blended = sell_exit
     else:
-        tw = 0.7 if tp_weight is None else float(tp_weight)
-        hw = 0.3 if hazard_weight is None else float(hazard_weight)
-        denom = max(tw + hw, 1e-6)
-        tw /= denom
-        hw /= denom
-        blended = tw * sell_tp + hw * sell_hz
-        blended = np.where(np.isfinite(blended), blended, sell_base)
+        ew = 1.0 if tp_weight is None else float(tp_weight)
+        rw = 0.0 if rl_weight is None else float(rl_weight)
+        denom = max(ew + rw, 1e-6)
+        ew /= denom
+        rw /= denom
+        blended = ew * sell_exit + rw * sell_rl
+        blended = np.where(np.isfinite(blended), sell_exit, blended)
 
     sell_thresh = float(np.quantile(blended, float(sell_quantile)))
 
@@ -4577,6 +5118,7 @@ def _evaluate_grid_combo(
         sell_thresh,
         tp_weight=tp_weight,
         hazard_weight=hazard_weight,
+        rl_weight=rl_weight,
     )
     raw_count = len(trades)
     debug_stats = trades.attrs.get("debug_stats", {}) if hasattr(trades, "attrs") else {}
@@ -4676,6 +5218,9 @@ def _evaluate_grid_combo(
         "sell_quantile": float(sell_quantile),
         "buy_threshold": buy_thresh,
         "sell_threshold": sell_thresh,
+        "tp_weight": float("nan") if tp_weight is None else float(tp_weight),
+        "hazard_weight": float("nan") if hazard_weight is None else float(hazard_weight),
+        "rl_weight": float("nan") if rl_weight is None else float(rl_weight),
         "trades": float(len(trades)),
         "total_roi": total_roi,
         "mean_roi": float(np.nanmean(returns)),
@@ -4747,8 +5292,8 @@ def _grid_worker_init(
     }
 
 
-def _grid_worker_task(args: Tuple[int, float, float, Optional[float], Optional[float]]) -> Tuple[int, Optional[Dict[str, float]], List[str]]:
-    idx, buy_thresh, sell_quantile, tp_w, hz_w = args
+def _grid_worker_task(args: Tuple[int, float, float, Optional[float], Optional[float], Optional[float]]) -> Tuple[int, Optional[Dict[str, float]], List[str]]:
+    idx, buy_thresh, sell_quantile, tp_w, hz_w, rl_w = args
     state = _GRID_SEARCH_WORKER_STATE
     _set_experiment_buy_low_cutoff(state.get("experiment_buy_below"))
     row, logs = _evaluate_grid_combo(
@@ -4762,6 +5307,7 @@ def _grid_worker_task(args: Tuple[int, float, float, Optional[float], Optional[f
         sell_labels=state["sell_labels"],
         tp_weight=tp_w,
         hazard_weight=hz_w,
+        rl_weight=rl_w,
     )
     return idx, row, logs
 
@@ -4826,6 +5372,7 @@ def grid_search(
     max_workers: Optional[int] = None,
     tp_weights: Iterable[float] | None = None,
     hazard_weights: Iterable[float] | None = None,
+    rl_weights: Iterable[float] | None = None,
     stacked: bool = False,
 ) -> Tuple[Dict[str, float], pd.DataFrame]:
     if buy_quantiles is None:
@@ -4865,23 +5412,31 @@ def grid_search(
             )
         buy_thresholds = sorted({float(np.clip(val, 0.0, 1.0)) for val in (buy_thresholds + fallback_buy_levels)})
 
-    # Combine threshold pairs and TP/Hazard weights.
+    # Combine threshold pairs and TP/Hazard/RL weights.
     # If no weights provided, we do NOT add defaults; the user or caller must supply them explicitly.
-    if tp_weights is None or hazard_weights is None:
-        tp_weights = list(tp_weights) if tp_weights is not None else []
-        hazard_weights = list(hazard_weights) if hazard_weights is not None else []
-        if not tp_weights or not hazard_weights:
-            print(c("⚠️  No TP/Hazard weight grid provided; skipping weight sweep.", YELLOW))
-            tp_weights = [None]
-            hazard_weights = [None]
-    else:
-        tp_weights = list(tp_weights)
-        hazard_weights = list(hazard_weights)
+    def _ensure_list(seq: Iterable[float] | None) -> List[Optional[float]]:
+        if seq is None:
+            return []
+        return list(seq)
 
-    threshold_pairs: List[Tuple[int, float, float, float, float]] = []
+    tp_weights = _ensure_list(tp_weights)
+    hazard_weights = _ensure_list(hazard_weights)
+    rl_weights = _ensure_list(rl_weights)
+
+    if not tp_weights and not hazard_weights and not rl_weights:
+        print(c("⚠️  No TP/Hazard/RL weight grid provided; skipping weight sweep.", YELLOW))
+        tp_weights = [None]
+        hazard_weights = [None]
+        rl_weights = [None]
+    else:
+        tp_weights = tp_weights or [None]
+        hazard_weights = hazard_weights or [None]
+        rl_weights = rl_weights or [None]
+
+    threshold_pairs: List[Tuple[int, float, float, Optional[float], Optional[float], Optional[float]]] = []
     idx = 0
-    for buy_thresh, sell_q, tp_w, hz_w in product(buy_thresholds, sell_quantiles, tp_weights, hazard_weights):
-        threshold_pairs.append((idx, buy_thresh, float(sell_q), tp_w, hz_w))
+    for buy_thresh, sell_q, tp_w, hz_w, rl_w in product(buy_thresholds, sell_quantiles, tp_weights, hazard_weights, rl_weights):
+        threshold_pairs.append((idx, buy_thresh, float(sell_q), tp_w, hz_w, rl_w))
         idx += 1
 
     combo_count = len(threshold_pairs)
@@ -4956,7 +5511,7 @@ def grid_search(
                 progress_fn(processed, total)
 
     if not use_parallel or parallel_error is not None:
-        for idx, buy_thresh, sell_quantile, tp_w, hz_w in threshold_pairs:
+        for idx, buy_thresh, sell_quantile, tp_w, hz_w, rl_w in threshold_pairs:
             row, logs = _evaluate_grid_combo(
                 buy_thresh,
                 sell_quantile,
@@ -4968,6 +5523,7 @@ def grid_search(
                 sell_labels=sell_labels,
                 tp_weight=tp_w,
                 hazard_weight=hz_w,
+                rl_weight=rl_w,
             )
             if row is not None:
                 rows.append(row)
@@ -5009,6 +5565,9 @@ def grid_search(
                 allow_relax=False,
                 use_absolute_levels=use_absolute_levels,
                 max_workers=max_workers,
+                tp_weights=tp_weights,
+                hazard_weights=hazard_weights,
+                rl_weights=rl_weights,
             )
         else:
             print(c("    ↳ Relaxed quantiles also produced zero trades across all combinations.", YELLOW))
@@ -5058,6 +5617,122 @@ def grid_search(
         best_record = grid_df.iloc[0].to_dict()
     best_record = best_record or {}
     return best_record, grid_df
+
+
+def _build_buy_threshold_specs(
+    buy_conf: np.ndarray,
+    *,
+    override: Optional[float] = None,
+    use_absolute_levels: bool = False,
+) -> List[Tuple[float, Optional[float]]]:
+    specs: List[Tuple[float, Optional[float]]] = []
+    if override is not None:
+        validated = _validate_threshold("Buy", float(override), buy_conf, "CLI override")
+        if validated is not None:
+            return [(float(validated), None)]
+
+    buy_quantiles = np.linspace(0.80, 0.99, 10)
+    thresholds = [float(np.quantile(buy_conf, float(q))) for q in buy_quantiles]
+    specs.extend((thr, float(q)) for thr, q in zip(thresholds, buy_quantiles))
+
+    if use_absolute_levels:
+        fallback_levels = [0.40, 0.50, 0.60, 0.70, 0.80, 0.85, 0.90]
+        specs.extend((float(np.clip(level, 0.0, 1.0)), None) for level in fallback_levels)
+
+    seen: set[float] = set()
+    deduped: List[Tuple[float, Optional[float]]] = []
+    for thr, quant in specs:
+        key = round(thr, 6)
+        if key in seen:
+            continue
+        seen.add(key)
+        deduped.append((thr, quant))
+    return deduped
+
+
+def _take_profit_grid_search(
+    pred_df: pd.DataFrame,
+    *,
+    buy_aligned: Predictions,
+    buy_specs: List[Tuple[float, Optional[float]]],
+    tp_candidates: List[float],
+    sl_candidates: List[float],
+    progress_fn: Optional[Callable[[int, int], None]] = None,
+    extra_buy_below: Optional[float] = None,
+) -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame]:
+    if not tp_candidates or not buy_specs or not sl_candidates:
+        return {}, pd.DataFrame(), pd.DataFrame()
+
+    def _score(row: Dict[str, Any]) -> Tuple[float, float, float]:
+        def _finite(val: float) -> float:
+            return float(val) if np.isfinite(val) else float("-inf")
+
+        return (
+            _finite(row.get("total_roi", float("nan"))),
+            _finite(row.get("profit_factor", float("nan"))),
+            _finite(row.get("trimmed_mean_roi", float("nan"))),
+        )
+
+    grid_rows: List[Dict[str, Any]] = []
+    best_row: Optional[Dict[str, Any]] = None
+    best_trades = pd.DataFrame()
+    best_score = (float("-inf"), float("-inf"), float("-inf"))
+
+    total = max(1, len(buy_specs) * len(tp_candidates) * len(sl_candidates))
+    processed = 0
+
+    for buy_thr, buy_quant in buy_specs:
+        for tp_pct in tp_candidates:
+            for sl_pct in sl_candidates:
+                sl_arg = None if sl_pct <= 0 else sl_pct
+                trades, _ = _simulate_take_profit_trades(
+                    pred_df,
+                    buy_thr,
+                    tp_pct,
+                    extra_buy_below=extra_buy_below,
+                    stop_loss_pct=sl_arg,
+                )
+                summary = summarize_trades(
+                    trades,
+                    buy_aligned=buy_aligned,
+                    buy_threshold=buy_thr,
+                    sell_aligned=None,
+                    sell_threshold=None,
+                )
+                row = {
+                    "buy_quantile": buy_quant,
+                    "buy_threshold": float(buy_thr),
+                    "take_profit_pct": float(tp_pct),
+                    "take_loss_pct": float(sl_pct),
+                    "trades": summary.get("trades", 0),
+                    "total_roi": summary.get("total_profit", float("nan")),
+                    "mean_roi": summary.get("raw_mean", float("nan")),
+                    "winsor_mean_roi": summary.get("winsor_mean", float("nan")),
+                    "trimmed_mean_roi": summary.get("trimmed_mean", float("nan")),
+                    "median_roi": summary.get("median", float("nan")),
+                    "win_rate": summary.get("win_rate", float("nan")),
+                    "profit_factor": summary.get("profit_factor", float("nan")),
+                    "avg_hold_minutes": summary.get("avg_hold_minutes", float("nan")),
+                    "avg_win_hold_minutes": summary.get("avg_win_hold_minutes", float("nan")),
+                    "avg_loss_hold_minutes": summary.get("avg_loss_hold_minutes", float("nan")),
+                    "exposure_pct": summary.get("exposure_pct", float("nan")),
+                }
+                grid_rows.append(row)
+
+                score = _score(row)
+                if score > best_score:
+                    best_score = score
+                    best_row = row
+                    best_trades = trades
+
+                processed += 1
+                if progress_fn is not None:
+                    progress_fn(processed, total)
+
+    grid_df = pd.DataFrame(grid_rows)
+    if best_row is None:
+        best_row = {}
+    return best_row, grid_df, best_trades
 
 
 def select_balanced_threshold(
@@ -6019,6 +6694,8 @@ def conduct_walk_forward(
     *,
     freq: str = "M",
     max_workers: Optional[int] = None,
+    exit_weights: Optional[List[float]] = None,
+    rl_weights: Optional[List[float]] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, float], List[Dict[str, Any]]]:
     if pred_df.empty:
         return [], {}, []
@@ -6048,17 +6725,36 @@ def conduct_walk_forward(
         train_buy = subset_predictions(buy_aligned, train_ids)
         train_sell = subset_predictions(sell_aligned, train_ids)
 
-        train_best, _ = grid_search(train_buy, train_sell, train_pred_df, max_workers=max_workers)
+        train_best, _ = grid_search(
+            train_buy,
+            train_sell,
+            train_pred_df,
+            max_workers=max_workers,
+            tp_weights=exit_weights,
+            hazard_weights=[None],
+            rl_weights=rl_weights,
+        )
         if not train_best:
             continue
 
         buy_thr = float(train_best["buy_threshold"])
         sell_thr = float(train_best["sell_threshold"])
+        tp_w = train_best.get("tp_weight", float("nan"))
+        rl_w = train_best.get("rl_weight", float("nan"))
+        tp_w = None if not np.isfinite(tp_w) else float(tp_w)
+        rl_w = None if not np.isfinite(rl_w) else float(rl_w)
 
         test_buy = subset_predictions(buy_aligned, test_ids)
         test_sell = subset_predictions(sell_aligned, test_ids)
 
-        trades, open_trade = _simulate_trades(test_pred_df, buy_thr, sell_thr)
+        trades, open_trade = _simulate_trades(
+            test_pred_df,
+            buy_thr,
+            sell_thr,
+            tp_weight=tp_w,
+            hazard_weight=None,
+            rl_weight=rl_w,
+        )
         summary = summarize_trades(
             trades,
             buy_aligned=test_buy,
@@ -6426,19 +7122,19 @@ def print_summary(
                 dmax=format_minutes(summary.get("max_bad_offender_equal_profit_delay_min", float("nan"))),
             )
         )
-    if "mean_sell_tp_conf_at_exit" in summary:
+    if "mean_sell_exit_conf_at_exit" in summary:
         print(
-            "  • Exit confidences: TP μ {tp} | Hazard μ {hz} | Combined μ {cb}".format(
-                tp=_fmt("mean_sell_tp_conf_at_exit", suffix=""),
-                hz=_fmt("mean_sell_hazard_conf_at_exit", suffix=""),
+            "  • Exit confidences: Exit μ {ex} | RL μ {rl} | Combined μ {cb}".format(
+                ex=_fmt("mean_sell_exit_conf_at_exit", suffix=""),
+                rl=_fmt("mean_sell_rl_conf_at_exit", suffix=""),
                 cb=_fmt("mean_sell_combined_conf_at_exit", suffix=""),
             )
         )
-    if "mean_sell_tp_conf_at_exit_long_trades" in summary:
+    if "mean_sell_exit_conf_at_exit_long_trades" in summary:
         print(
-            "    ↳ Long trades: TP μ {tp} | Hazard μ {hz} | Combined μ {cb}".format(
-                tp=_fmt("mean_sell_tp_conf_at_exit_long_trades", suffix=""),
-                hz=_fmt("mean_sell_hazard_conf_at_exit_long_trades", suffix=""),
+            "    ↳ Long trades: Exit μ {ex} | RL μ {rl} | Combined μ {cb}".format(
+                ex=_fmt("mean_sell_exit_conf_at_exit_long_trades", suffix=""),
+                rl=_fmt("mean_sell_rl_conf_at_exit_long_trades", suffix=""),
                 cb=_fmt("mean_sell_combined_conf_at_exit_long_trades", suffix=""),
             )
         )
@@ -6967,29 +7663,90 @@ def parse_args() -> argparse.Namespace:
         action="store_true",
         help="Match trading.py inference: trading-style predictive features and sell entry markers aligned to buy timestamps.",
     )
+    # Preferred spelling (alias) for take-profit-only experiment
+    parser.add_argument(
+        "--experiment5",
+        dest="experiement5",
+        nargs="?",
+        const=float("nan"),
+        type=float,
+        default=None,
+        help=(
+            "Disable the SELL model and exit buys at a fixed take-profit percent. "
+            "Provide a percent (e.g., 1.5) or omit to grid search for the best take-profit."
+        ),
+    )
+    parser.add_argument(
+        "--experiement5",
+        nargs="?",
+        const=float("nan"),
+        type=float,
+        default=None,
+        help=(
+            "Disable the SELL model and exit buys at a fixed take-profit percent. "
+            "Provide a percent (e.g., 1.5) or omit to grid search for the best take-profit."
+        ),
+    )
+    parser.add_argument(
+        "--take-loss-pct",
+        type=float,
+        default=None,
+        help="Optional stop-loss percent for experiment5 take-profit mode (e.g., 0.8 = exit if price drops 0.8% from entry).",
+    )
+    parser.add_argument(
+        "--sell-exit-weight",
+        type=float,
+        default=None,
+        help="Blend weight for the main SELL exit head (exit_soon_prob). Overrides legacy tp/hazard weights.",
+    )
+    parser.add_argument(
+        "--sell-rl-weight",
+        type=float,
+        default=0.0,
+        help="Blend weight for the RL/combined SELL head in confidence (default: 0.0). Single value.",
+    )
+    parser.add_argument(
+        "--sell-best-choice",
+        type=str,
+        choices=["auto", "exit", "rl"],
+        default="auto",
+        help="Which SELL checkpoint to load when not provided: auto (mtime), exit, or rl.",
+    )
     parser.add_argument(
         "--sell-tp-weight",
         type=float,
-        default=0.7,
-        help="Blend weight for the take-profit head in SELL confidence (default: 0.7). Single value.",
+        default=None,
+        help="(Deprecated) Legacy TP weight; if provided and exit weight not set, it will be treated as exit weight.",
     )
     parser.add_argument(
         "--sell-hazard-weight",
         type=float,
-        default=0.3,
-        help="Blend weight for the hazard head in SELL confidence (default: 0.3). Single value.",
+        default=None,
+        help="(Deprecated) Legacy hazard weight; if provided and exit weight not set, it will be added to exit weight.",
+    )
+    parser.add_argument(
+        "--grid-sell-exit-weights",
+        type=str,
+        default="",
+        help="Optional: comma-separated EXIT weights to sweep (default auto grid 0,0.25,0.5,0.75,1 if unset).",
     )
     parser.add_argument(
         "--grid-sell-tp-weights",
         type=str,
         default="",
-        help="Optional: comma-separated TP weights to sweep (default auto grid 0,0.25,0.5,0.75,1).",
+        help=argparse.SUPPRESS,
     )
     parser.add_argument(
         "--grid-sell-hazard-weights",
         type=str,
         default="",
-        help="Optional: comma-separated hazard weights to sweep (default auto grid 0,0.25,0.5,0.75,1).",
+        help=argparse.SUPPRESS,
+    )
+    parser.add_argument(
+        "--grid-sell-rl-weights",
+        type=str,
+        default="",
+        help="Optional: comma-separated RL/combined weights to sweep (default: none; 0 uses base blend).",
     )
     parser.add_argument(
         "--rank-sell-checkpoints",
@@ -7183,8 +7940,10 @@ def parse_args() -> argparse.Namespace:
                 continue
         return out or None
 
-    args.grid_sell_tp_weights = _parse_weights(getattr(args, "grid_sell_tp_weights", ""))
-    args.grid_sell_hazard_weights = _parse_weights(getattr(args, "grid_sell_hazard_weights", ""))
+    args.grid_sell_exit_weights = _parse_weights(getattr(args, "grid_sell_exit_weights", ""))
+    args.grid_sell_tp_weights = _parse_weights(getattr(args, "grid_sell_tp_weights", ""))  # legacy
+    args.grid_sell_hazard_weights = _parse_weights(getattr(args, "grid_sell_hazard_weights", ""))  # legacy
+    args.grid_sell_rl_weights = _parse_weights(getattr(args, "grid_sell_rl_weights", ""))
     if not (0.0 < args.dataset_percent <= 100.0):
         parser.error("--dataset-percent must be in the (0, 100] range.")
     if args.unseen and args.unseen_inference:
@@ -7206,6 +7965,35 @@ def parse_args() -> argparse.Namespace:
         parser.error("--feature-zero-workers must be positive.")
     if args.feature_zero_max_combos <= 0:
         parser.error("--feature-zero-max-combos must be positive.")
+    if args.experiement5 is not None and np.isfinite(args.experiement5) and args.experiement5 <= 0:
+        parser.error("--experiement5 take-profit percent must be positive when provided.")
+    if args.take_loss_pct is not None and args.take_loss_pct <= 0:
+        parser.error("--take-loss-pct must be positive when provided.")
+
+    # Resolve single vs grid weight sources for SELL confidence blending
+    def _resolve_weight_grid(single: Optional[float], grid: Optional[List[float]]) -> Optional[List[float]]:
+        if grid:
+            return grid
+        if single is None:
+            return None
+        return [single]
+
+    # Resolve exit weight (prefers new flag, otherwise sums legacy tp+hazard)
+    if args.sell_exit_weight is None:
+        legacy_sum = 0.0
+        if args.sell_tp_weight is not None:
+            legacy_sum += float(args.sell_tp_weight)
+        if args.sell_hazard_weight is not None:
+            legacy_sum += float(args.sell_hazard_weight)
+        args.sell_exit_weight = legacy_sum if legacy_sum > 0 else None
+
+    args.grid_sell_tp = _resolve_weight_grid(args.sell_exit_weight, args.grid_sell_exit_weights or args.grid_sell_tp_weights)
+    args.grid_sell_hazard = [None]  # no hazard weighting in new architecture
+    args.grid_sell_rl = _resolve_weight_grid(getattr(args, "sell_rl_weight", None), getattr(args, "grid_sell_rl_weights", None))
+    if args.grid_sell_tp is None:
+        args.grid_sell_tp = [0.0, 0.25, 0.5, 0.75, 1.0]
+    if args.grid_sell_rl is None:
+        args.grid_sell_rl = [0.0, args.sell_rl_weight] if args.sell_rl_weight is not None else [0.0]
     try:
         args.adaptive_period_grid = _parse_period_grid_spec(args.adaptive_period_grid)
     except ValueError as exc:  # noqa: BLE001
@@ -7220,6 +8008,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> None:
     args = parse_args()
     run_timestamp = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+
+    # Resolve default SELL checkpoint based on requested best-choice
+    if not getattr(args, "sell_checkpoint_override", None):
+        args.sell_checkpoint_override = _resolve_best_checkpoint("sell", best_choice=getattr(args, "sell_best_choice", "auto"))
     setattr(args, "_feature_dump_ts", run_timestamp)
     global EXPERIMENT3_ENTRY_BLOCK
     EXPERIMENT3_ENTRY_BLOCK = bool(getattr(args, "experiment3", False))
@@ -7227,6 +8019,12 @@ def main() -> None:
     experiment_buy_below = EXPERIMENT_BUY_LOW_CONF_CUTOFF if experiment_requested else None
     _set_experiment_buy_low_cutoff(experiment_buy_below)
     experiment4 = bool(getattr(args, "experiment4", False))
+    experiment5_arg = getattr(args, "experiement5", None)
+    experiment5_active = experiment5_arg is not None
+    experiment5_auto_tp = experiment5_active and not np.isfinite(experiment5_arg)
+    experiment5_tp_value: Optional[float] = None if experiment5_auto_tp else (
+        float(experiment5_arg) if experiment5_active else None
+    )
     device = ensure_device(args.device)
     print(c(f"Device → {device}", CYAN))
     if EXPERIMENT3_ENTRY_BLOCK:
@@ -7240,6 +8038,16 @@ def main() -> None:
         )
     if experiment4:
         print(c("Experiment4 enabled: trading.py-style predictive features and sell entry alignment.", MAGENTA))
+    if experiment5_active:
+        if experiment5_auto_tp:
+            print(c("Experiement5 enabled: SELL model ignored; grid-searching take-profit percent for buy-only exits.", MAGENTA))
+        else:
+            print(
+                c(
+                    f"Experiement5 enabled: SELL model ignored; exits fire once price reaches +{experiment5_tp_value:.3f}% from entry.",
+                    MAGENTA,
+                )
+            )
 
     candles_override: Optional[pd.DataFrame] = None
     adaptive_report: Optional[Dict[str, Any]] = None
@@ -7333,8 +8141,8 @@ def main() -> None:
                 detail=f"{done:,}/{total:,} rows",
             ),
             dtype=precision_dtype,
-            sell_tp_weight=args.sell_tp_weight,
-            sell_hazard_weight=args.sell_hazard_weight,
+            sell_exit_weight=args.sell_exit_weight,
+            sell_rl_weight=args.sell_rl_weight,
             experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         )
         stage.end(
@@ -7503,8 +8311,8 @@ def main() -> None:
                 detail=f"{done:,}/{total:,} rows",
             ),
             dtype=precision_dtype,
-            sell_tp_weight=args.sell_tp_weight,
-            sell_hazard_weight=args.sell_hazard_weight,
+            sell_exit_weight=args.sell_exit_weight,
+            sell_rl_weight=args.sell_rl_weight,
             experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
         )
         stage.end(
@@ -7557,7 +8365,8 @@ def main() -> None:
                 )
             )
 
-    stage = ProgressStage(stage_idx, total_steps, "Grid search & thresholds")
+    stage_label = "Take-profit sweep" if experiment5_active else "Grid search & thresholds"
+    stage = ProgressStage(stage_idx, total_steps, stage_label)
     stage.start("aligning predictions")
     buy_aligned, sell_aligned = align_buy_sell(buy_preds, sell_preds)
 
@@ -7575,14 +8384,144 @@ def main() -> None:
         )
 
     pred_df = _prepare_prediction_frame(buy_aligned, sell_aligned, progress_fn=_frame_progress)
+    use_abs_thresholds = bool(args.unseen)
+    workers = _grid_worker_count(args)
+
+    if experiment5_active:
+        def _tp_progress(done: int, total: int) -> None:
+            pct = done / total if total else 0.0
+            detail = f"take-profit grid {done:,}/{total:,} combos"
+            stage.update(ratio=GRID_START + GRID_SPAN * pct, detail=detail)
+
+        buy_conf_arr = buy_aligned.confidence.astype(np.float32)
+        buy_specs = _build_buy_threshold_specs(
+            buy_conf_arr,
+            override=getattr(args, "buy_threshold", None),
+            use_absolute_levels=use_abs_thresholds,
+        )
+        tp_candidates = TAKE_PROFIT_PCT_GRID if (experiment5_auto_tp or experiment5_tp_value is None) else [experiment5_tp_value]
+        sl_candidates = STOP_LOSS_PCT_GRID
+        if getattr(args, "take_loss_pct", None) is not None:
+            sl_candidates = [float(getattr(args, "take_loss_pct"))]
+
+        best_tp, tp_grid, tp_trades = _take_profit_grid_search(
+            pred_df,
+            buy_aligned=buy_aligned,
+            buy_specs=buy_specs,
+            tp_candidates=tp_candidates,
+            sl_candidates=sl_candidates,
+            progress_fn=_tp_progress,
+            extra_buy_below=_resolve_buy_low_cutoff(None),
+        )
+        stage.end(f"{len(tp_trades):,} trades (take-profit sweep)")
+
+        if not best_tp:
+            print("\n⚠️  Take-profit sweep produced no trades.")
+            return
+
+        buy_thresh = float(best_tp.get("buy_threshold", float("nan")))
+        tp_pct = float(best_tp.get("take_profit_pct", float("nan")))
+        summary = summarize_trades(
+            tp_trades,
+            buy_aligned=buy_aligned,
+            buy_threshold=buy_thresh,
+            sell_aligned=None,
+            sell_threshold=None,
+        )
+        summary["take_profit_pct"] = tp_pct
+        summary["take_loss_pct"] = float(best_tp.get("take_loss_pct", getattr(args, "take_loss_pct", float("nan")))) if best_tp else getattr(args, "take_loss_pct", None)
+        min_trade = float(tp_trades["net_return"].min()) if not tp_trades.empty else float("nan")
+        max_trade = float(tp_trades["net_return"].max()) if not tp_trades.empty else float("nan")
+        # In take-profit mode, treat max drawdown as the worst single-trade ROI (user expectation),
+        # while preserving equity drawdown separately for reference.
+        if np.isfinite(min_trade):
+            summary["equity_max_drawdown"] = summary.get("max_drawdown", float("nan"))
+            summary["max_drawdown"] = min_trade
+        summary["single_trade_drawdown"] = min_trade
+        summary["worst_trade_roi"] = min_trade
+        summary["best_trade_roi"] = max_trade
+        label_parts = ["SELL model disabled; exits at take-profit"]
+        if getattr(args, "take_loss_pct", None):
+            label_parts.append(f"stop-loss {getattr(args, 'take_loss_pct'):.3f}%")
+        print_summary(
+            summary,
+            buy_thresh,
+            None,
+            title="Take-Profit Trade Summary",
+            threshold_label="; ".join(label_parts),
+        )
+        if np.isfinite(min_trade):
+            print(
+                "  • Per-trade ROI range: worst {worst:.3f}% | best {best:.3f}%".format(
+                    worst=min_trade,
+                    best=max_trade,
+                )
+            )
+        print(
+            "  • Take-profit target: {tp:.3f}% | stop-loss: {sl} | combinations evaluated: {combos:,}".format(
+                tp=tp_pct,
+                sl=(f"{summary.get('take_loss_pct'):.3f}%" if summary.get("take_loss_pct") is not None and np.isfinite(summary.get("take_loss_pct")) else "none"),
+                combos=len(tp_grid),
+            )
+        )
+        if not tp_grid.empty:
+            top_tp = tp_grid.sort_values(
+                ["total_roi", "profit_factor", "trimmed_mean_roi"],
+                ascending=[False, False, False],
+            ).head(5)
+            print(header("Top Take-Profit Combos"))
+            for _, row in top_tp.iterrows():
+                quant = row.get("buy_quantile")
+                quant_label = f"p{int(float(quant) * 100):02d}" if isinstance(quant, (float, np.floating)) and np.isfinite(quant) else "abs"
+                print(
+                    "  • buy {bt:.4f} ({ql}) | tp {tp:.2f}% | sl {sl} | trades {tr:d} | total {tot} | PF {pf}".format(
+                        bt=row.get("buy_threshold", float("nan")),
+                        ql=quant_label,
+                        tp=row.get("take_profit_pct", float("nan")),
+                        sl=(f"{row.get('take_loss_pct'):.2f}%" if np.isfinite(row.get("take_loss_pct", np.nan)) else "none"),
+                        tr=int(row.get("trades", 0)),
+                        tot=format_number(row.get("total_roi", float("nan")), suffix="%"),
+                        pf=format_number(row.get("profit_factor", float("nan")), precision=2),
+                    )
+                )
+
+        if args.trade_output:
+            output_path = Path(args.trade_output)
+            payload: Dict[str, Any] = {
+                "mode": "experiement5_take_profit",
+                "thresholds": {
+                    "buy": buy_thresh,
+                    "sell": None,
+                    "take_profit_pct": tp_pct,
+                    "take_loss_pct": getattr(args, "take_loss_pct", None),
+                    "source": "tp_grid_auto" if (experiment5_auto_tp or experiment5_tp_value is None) else "tp_fixed",
+                },
+                "summary": summary,
+                "grid_best": best_tp,
+                "grid": tp_grid.to_dict(orient="records") if isinstance(tp_grid, pd.DataFrame) else None,
+                "trades": _df_to_records(tp_trades),
+                "candles": _df_to_records(pred_df),
+            }
+            try:
+                if str(output_path).endswith(".gz"):
+                    import gzip
+
+                    with gzip.open(output_path, "wt", encoding="utf-8") as f:
+                        json.dump(payload, f, default=str)
+                else:
+                    with open(output_path, "w", encoding="utf-8") as f:
+                        json.dump(payload, f, ensure_ascii=False, default=str)
+                print(f"\nSaved take-profit trade output to {output_path}")
+            except Exception as exc:  # noqa: BLE001
+                print(c(f"⚠️ Failed to write take-profit output to {output_path}: {exc}", YELLOW))
+
+        return
 
     def _grid_progress(done: int, total: int) -> None:
         pct = done / total if total else 0.0
         detail = f"grid {done:,}/{total:,} combos"
         stage.update(ratio=GRID_START + GRID_SPAN * pct, detail=detail)
 
-    use_abs_thresholds = bool(args.unseen)
-    workers = _grid_worker_count(args)
     best, grid = grid_search(
         buy_aligned,
         sell_aligned,
@@ -7590,6 +8529,9 @@ def main() -> None:
         progress_fn=_grid_progress,
         use_absolute_levels=use_abs_thresholds,
         max_workers=workers,
+        tp_weights=args.grid_sell_tp,
+        hazard_weights=args.grid_sell_hazard,
+        rl_weights=args.grid_sell_rl,
     )
 
     experiment_cutoff_cache: Dict[Tuple[float, float, str], Optional[float]] = {}
@@ -7669,6 +8611,9 @@ def main() -> None:
         progress_fn=_stacked_progress,
         use_absolute_levels=use_abs_thresholds,
         max_workers=workers,
+        tp_weights=args.grid_sell_tp,
+        hazard_weights=args.grid_sell_hazard,
+        rl_weights=args.grid_sell_rl,
     )
 
     min_balanced_avg_win_hold = 100.0
@@ -7701,6 +8646,12 @@ def main() -> None:
     grid_best_buy = float(best["buy_threshold"])
     grid_best_sell = float(best["sell_threshold"])
     grid_best_total = float(best.get("total_roi", 0.0))
+    grid_best_tp = best.get("tp_weight", float("nan"))
+    grid_best_hz = best.get("hazard_weight", float("nan"))
+    grid_best_rl = best.get("rl_weight", float("nan"))
+    sel_tp_weight = None if not np.isfinite(grid_best_tp) else float(grid_best_tp)
+    sel_hz_weight = None if not np.isfinite(grid_best_hz) else float(grid_best_hz)
+    sel_rl_weight = None if not np.isfinite(grid_best_rl) else float(grid_best_rl)
     threshold_source = "grid search best (total ROI)"
 
     stage.update(ratio=0.95, detail="selecting thresholds")
@@ -7768,8 +8719,26 @@ def main() -> None:
     status_detail = "complete" if adaptive_report else "skipped"
     stage.update(ratio=0.95, detail=status_detail)
     stage.update(ratio=0.98, detail="simulating trades")
-    main_cutoff = _select_experiment_cutoff(buy_thresh, sell_thresh, objective="total_roi")
-    trade_df, open_trade = _simulate_trades(pred_df, buy_thresh, sell_thresh, extra_buy_below=main_cutoff)
+    sim_with_weights = lambda df, b, s, extra_buy_below=None: _simulate_trades(
+        df,
+        b,
+        s,
+        tp_weight=sel_tp_weight,
+        hazard_weight=sel_hz_weight,
+        rl_weight=sel_rl_weight,
+        extra_buy_below=extra_buy_below,
+    )
+
+    main_cutoff = _select_experiment_cutoff(buy_thresh, sell_thresh, objective="total_roi", simulate_fn=sim_with_weights)
+    trade_df, open_trade = _simulate_trades(
+        pred_df,
+        buy_thresh,
+        sell_thresh,
+        tp_weight=sel_tp_weight,
+        hazard_weight=sel_hz_weight,
+        rl_weight=sel_rl_weight,
+        extra_buy_below=main_cutoff,
+    )
     if experiment_requested:
         _set_experiment_buy_low_cutoff(main_cutoff)
     stage.end(f"{len(trade_df):,} trades")
@@ -7837,8 +8806,8 @@ def main() -> None:
                     bundle_override=sell_bundle_v,
                     quiet=True,
                     dtype=precision_dtype,
-                    sell_tp_weight=args.sell_tp_weight,
-                    sell_hazard_weight=args.sell_hazard_weight,
+                    sell_exit_weight=args.sell_exit_weight,
+                    sell_rl_weight=args.sell_rl_weight,
                     experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
                 )
                 buy_aligned_v, sell_aligned_v = align_buy_sell(buy_preds_v, sell_preds_v)
@@ -7848,13 +8817,29 @@ def main() -> None:
                     sell_aligned_v,
                     pred_df_v,
                     max_workers=workers,
+                    tp_weights=args.grid_sell_tp,
+                    hazard_weights=args.grid_sell_hazard,
+                    rl_weights=args.grid_sell_rl,
                 )
                 if not best_v:
                     variant_results.append({"key": key, "desc": desc, "error": "grid empty"})
                     continue
                 buy_thr_v = float(best_v["buy_threshold"])
                 sell_thr_v = float(best_v["sell_threshold"])
-                trades_v, _ = _simulate_trades(pred_df_v, buy_thr_v, sell_thr_v)
+                tp_v = best_v.get("tp_weight", float("nan"))
+                hz_v = best_v.get("hazard_weight", float("nan"))
+                rl_v = best_v.get("rl_weight", float("nan"))
+                tp_v = None if not np.isfinite(tp_v) else float(tp_v)
+                hz_v = None if not np.isfinite(hz_v) else float(hz_v)
+                rl_v = None if not np.isfinite(rl_v) else float(rl_v)
+                trades_v, _ = _simulate_trades(
+                    pred_df_v,
+                    buy_thr_v,
+                    sell_thr_v,
+                    tp_weight=tp_v,
+                    hazard_weight=hz_v,
+                    rl_weight=rl_v,
+                )
                 summary_v = summarize_trades(
                     trades_v,
                     buy_aligned=buy_aligned_v,
@@ -8228,6 +9213,8 @@ def main() -> None:
         buy_aligned,
         sell_aligned,
         max_workers=args.grid_workers,
+        exit_weights=args.grid_sell_tp,
+        rl_weights=args.grid_sell_rl,
     )
     print_walk_forward_report(walk_results, walk_aggregates, walk_gating)
     print_adaptive_walk_forward_report(adaptive_report, adaptive_gating)

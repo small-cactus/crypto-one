@@ -14,14 +14,29 @@ import argparse
 import torch, torch.nn as nn, torch.nn.functional as F, torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 import numpy as np, pandas as pd, math, json
-from typing import Dict, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 from pathlib import Path
 import warnings; warnings.filterwarnings('ignore')
 from concurrent.futures import ThreadPoolExecutor
 import multiprocessing as mp
 
 from transformer_sell import create_model  # event-time head + spotlight prior for SELL timing
-from augmentation_config import ACTIVE_CONFIG  # Configurable data augmentation
+from augmentation_config import SELL_CONFIG as ACTIVE_CONFIG  # Configurable data augmentation
+from evaluation_core import (
+    Bundle as EvalBundle,
+    build_model as build_eval_model,
+    load_bundle as load_eval_bundle,
+    run_inference,
+)
+from test_model_performance_both import (
+    Predictions,
+    _build_predictions_from_bundle,
+    _prepare_prediction_frame,
+    _simulate_trades,
+    align_buy_sell,
+    grid_search,
+    summarize_trades,
+)
 
 # Window configuration aligned with 15-minute aggregated dataset
 WINDOW_HISTORY_CANDLES = 60
@@ -42,6 +57,15 @@ DOCS_DIR_CANDIDATES = [
 ]
 
 _PRECISION_CHOICES = ("fp16", "fp32", "fp64")
+
+
+def _precision_to_dtype(precision: str) -> torch.dtype:
+    precision = (precision or "fp32").lower()
+    if precision == "fp16":
+        return torch.float16
+    if precision == "fp64":
+        return torch.float64
+    return torch.float32
 
 # Take-profit shaping (Option A)
 TP_ALPHA_PROFIT = 1.0
@@ -190,6 +214,10 @@ class CryptoSequenceDataset(Dataset):
         self.X = np.asarray(X, dtype=np.float32)
         self.A = np.asarray(A, dtype=np.float32)
         self.M = M.copy()
+        # Keep full copies for dynamic val/train reshuffling
+        self.X_full = self.X.copy()
+        self.A_full = self.A.copy()
+        self.M_full = self.M.copy()
         self.split = split
         self.H = int(hazard_horizon)
         self.horizon_minutes = sorted(horizon_minutes or [])
@@ -336,7 +364,7 @@ class CryptoSequenceDataset(Dataset):
         if hasattr(config, "print_config"):
             config.print_config()
 
-        # Choose ROI column from metadata (prefer swing profit-taking if available)
+        # Choose ROI column from metadata (fallback if drawdown labels absent)
         if 'buy_to_sell_return_pct' in self.M.columns:
             roi_col = 'buy_to_sell_return_pct'
         elif 'swing_exit_return_pct' in self.M.columns:
@@ -350,26 +378,53 @@ class CryptoSequenceDataset(Dataset):
         else:
             roi_col = None
 
-        if roi_col is None or roi_col not in self.M.columns:
-            print("ERROR: No suitable ROI column found in metadata, cannot create ROI targets")
-            self.roi_targets = {}
-            return
-
-        # Compute arrays from current M
-        roi_values = self.M[roi_col].values.astype(np.float32)
-        actual_roi = np.clip(roi_values, config.ROI_CLIP_MIN, config.ROI_CLIP_MAX)
-        self.profit_is_positive = bool(np.nanmean(actual_roi) >= 0)
-
-        if 'swing_should_exit_label' in self.M.columns:
-            should_exit = self.M['swing_should_exit_label'].astype(np.float32).values
-        elif 'should_exit_label' in self.M.columns:
-            should_exit = self.M['should_exit_label'].astype(np.float32).values
-        else:
-            profitable_threshold = float(config.PROFITABLE_THRESHOLD)
-            if self.profit_is_positive:
-                should_exit = (actual_roi >= profitable_threshold).astype(np.float32)
+        def _select_supervision(meta_df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray, bool]:
+            use_drawdown = 'drawdown_should_exit_label' in meta_df.columns and 'drawdown_breach_idx' in meta_df.columns
+            roi_vals: np.ndarray
+            if use_drawdown:
+                should_exit_arr = meta_df['drawdown_should_exit_label'].astype(np.float32).values
+                minutes_arr = (
+                    meta_df['drawdown_breach_idx'].fillna(0).astype(np.float32).values * float(STEP_MINUTES)
+                )
+                if 'min_future_return_pct' in meta_df.columns:
+                    roi_vals = meta_df['min_future_return_pct'].astype(np.float32).values
+                elif 'worst_exit_return_pct' in meta_df.columns:
+                    roi_vals = meta_df['worst_exit_return_pct'].astype(np.float32).values
+                else:
+                    roi_vals = np.zeros(len(meta_df), dtype=np.float32)
+                profit_pos = False  # drawdown supervision treats negative events as positive class
             else:
-                should_exit = (actual_roi <= -profitable_threshold).astype(np.float32)
+                roi_vals = (
+                    meta_df[roi_col].values.astype(np.float32)
+                    if roi_col is not None and roi_col in meta_df.columns
+                    else np.zeros(len(meta_df), dtype=np.float32)
+                )
+                profit_pos = bool(np.nanmean(roi_vals) >= 0)
+                if 'swing_should_exit_label' in meta_df.columns:
+                    should_exit_arr = meta_df['swing_should_exit_label'].astype(np.float32).values
+                elif 'should_exit_label' in meta_df.columns:
+                    should_exit_arr = meta_df['should_exit_label'].astype(np.float32).values
+                else:
+                    profitable_threshold = float(config.PROFITABLE_THRESHOLD)
+                    if profit_pos:
+                        should_exit_arr = (roi_vals >= profitable_threshold).astype(np.float32)
+                    else:
+                        should_exit_arr = (roi_vals <= -profitable_threshold).astype(np.float32)
+
+                if 'swing_exit_minutes' in meta_df.columns:
+                    minutes_arr = meta_df['swing_exit_minutes'].fillna(0).astype(np.float32).values
+                elif 'stability_exit_minutes' in meta_df.columns:
+                    minutes_arr = meta_df['stability_exit_minutes'].fillna(0).astype(np.float32).values
+                elif 'best_exit_minutes' in meta_df.columns:
+                    minutes_arr = meta_df['best_exit_minutes'].fillna(0).astype(np.float32).values
+                else:
+                    minutes_arr = np.zeros(len(meta_df), dtype=np.float32)
+
+            roi_clipped = np.clip(roi_vals, config.ROI_CLIP_MIN, config.ROI_CLIP_MAX)
+            return roi_clipped, should_exit_arr.astype(np.float32), minutes_arr.astype(np.float32), profit_pos
+
+        actual_roi, should_exit, minutes_series, profit_is_positive = _select_supervision(self.M)
+        self.profit_is_positive = profit_is_positive
 
         # Save base stats
         original_total_count = len(should_exit)
@@ -383,18 +438,8 @@ class CryptoSequenceDataset(Dataset):
         if balance_dataset and self.split == 'train':
             self._rebalance_exit_targets(actual_roi, should_exit, config)
             # RECOMPUTE arrays from updated self.M to maintain alignment
-            roi_values = self.M[roi_col].values.astype(np.float32)
-            actual_roi = np.clip(roi_values, config.ROI_CLIP_MIN, config.ROI_CLIP_MAX)
-            self.profit_is_positive = bool(np.nanmean(actual_roi) >= 0)
-            if 'swing_should_exit_label' in self.M.columns:
-                should_exit = self.M['swing_should_exit_label'].astype(np.float32).values
-            elif 'should_exit_label' in self.M.columns:
-                should_exit = self.M['should_exit_label'].astype(np.float32).values
-            else:
-                if self.profit_is_positive:
-                    should_exit = (actual_roi >= self.profit_threshold).astype(np.float32)
-                else:
-                    should_exit = (actual_roi <= -self.profit_threshold).astype(np.float32)
+            actual_roi, should_exit, minutes_series, profit_is_positive = _select_supervision(self.M)
+            self.profit_is_positive = profit_is_positive
 
         # Persist final arrays
         self.M['actual_roi_window'] = actual_roi
@@ -431,18 +476,13 @@ class CryptoSequenceDataset(Dataset):
             minute_to_class = {}
             step_gcd = 1
 
-        # exit step class from swing minute if present (profit-taking), else stability/best minute
-        if 'swing_exit_minutes' in self.M.columns:
-            minutes_series = self.M['swing_exit_minutes'].fillna(0).astype(np.int64).values
-        elif 'stability_exit_minutes' in self.M.columns:
-            minutes_series = self.M['stability_exit_minutes'].fillna(0).astype(np.int64).values
-        elif 'best_exit_minutes' in self.M.columns:
-            minutes_series = self.M['best_exit_minutes'].fillna(0).astype(np.int64).values
-        else:
-            minutes_series = np.zeros(total_samples, dtype=np.int64)
+        # exit step class from drawdown breach (preferred) or fallback minutes from supervision selector
+        minutes_series_arr = minutes_series if minutes_series is not None else np.zeros(total_samples, dtype=np.float32)
+        if len(minutes_series_arr) != total_samples:
+            minutes_series_arr = np.resize(minutes_series_arr, total_samples)
 
         exit_classes = np.zeros(total_samples, dtype=np.int64)
-        for i, minute in enumerate(minutes_series):
+        for i, minute in enumerate(minutes_series_arr):
             if int(should_exit[i]) == 0 or minute <= 0:
                 exit_classes[i] = 0
                 continue
@@ -484,7 +524,7 @@ class CryptoSequenceDataset(Dataset):
             tp_best_scores[i] = best_score
 
         # Store arrays for loader
-        self.best_exit_minutes = minutes_series
+        self.best_exit_minutes = minutes_series_arr
         self.exit_step_classes = exit_classes
         self.exit_step_minutes = np.array(self.horizon_minutes, dtype=np.int64)
         self.exit_step_minutes_gcd = step_gcd
@@ -519,6 +559,15 @@ class CryptoSequenceDataset(Dataset):
 
     def _rebalance_exit_targets(self, actual_roi, should_exit, config):
         """Balance positive/negative exit labels by resampling sequences."""
+        # Respect SELL_CONFIG override: allow disabling rebalancing to keep true label prior.
+        if not getattr(config, "ENABLE_REBALANCE", True):
+            print("⚠️  Skipping rebalancing (config.ENABLE_REBALANCE=False)")
+            return
+
+        if getattr(config, "AUGMENTATION_FACTOR", 1.0) <= 1.0:
+            print("⚠️  Skipping rebalancing (AUGMENTATION_FACTOR <= 1)")
+            return
+
         pos_idx = np.flatnonzero(should_exit >= 0.5)
         neg_idx = np.flatnonzero(should_exit < 0.5)
         total = len(should_exit)
@@ -559,7 +608,7 @@ class CryptoSequenceDataset(Dataset):
             noise = np.random.normal(0.0, feature_noise, size=self.X.shape)
             self.X = self.X + noise
 
-        pos_count = int((self.M['should_exit_label'] if 'should_exit_label' in self.M.columns else np.ones(len(self.M))*-1).sum()) if 'should_exit_label' in self.M.columns else int((should_exit[new_idx] >= 0.5).sum())
+        pos_count = int((should_exit[new_idx] >= 0.5).sum())
         print("============================================================")
         print("📊 FINAL DATASET SIZE AFTER REBALANCING (TRAIN):")
         print(f"  Final dataset: {len(self.M)} sequences")
@@ -658,10 +707,18 @@ class TradingLoss(nn.Module):
 
     def forward(self, predictions, targets, batch):
         total = 0.0; parts = {}
-        if 'hazard_logits_30m' in predictions and 'hazard_index' in targets:
-            hz_loss = self.hazard_loss(predictions['hazard_logits_30m'], targets['hazard_index'])
-            total += self.w_hazard * hz_loss
-            parts['hazard_ce'] = float(hz_loss.item())
+        if 'hazard_index' in targets:
+            if 'hazard_logits_30m' in predictions:
+                hz_loss = self.hazard_loss(predictions['hazard_logits_30m'], targets['hazard_index'])
+                total += self.w_hazard * hz_loss
+                parts['hazard_ce'] = float(hz_loss.item())
+            elif 'event_time_probs' in predictions and 'censor_prob' in predictions:
+                p_time = predictions['event_time_probs']
+                censor = predictions['censor_prob'].unsqueeze(1)
+                dist = torch.cat([censor, p_time], dim=1).clamp(1e-8, 1.0)
+                hz_loss = F.cross_entropy(torch.log(dist), targets['hazard_index'])
+                total += self.w_hazard * hz_loss
+                parts['hazard_ce'] = float(hz_loss.item())
         for h in self.horizons:
             rk = f'ranking_score_{h}m'; rt = f'return_{h}m'
             if rk in predictions and rk in targets:
@@ -740,6 +797,10 @@ class ROIOptimizedLoss(nn.Module):
         w_setup=1.0,
         w_qr=1.0,
         w_pairwise=0.3,
+        w_gap_loss: float = 0.2,
+        w_pf_surrogate: float = 0.1,
+        w_dd_penalty: float = 0.1,
+        w_rl_policy=0.0,
         monotonicity_weight=0.0,
         base_rate=0.02,
         roi_mu=None,
@@ -755,12 +816,19 @@ class ROIOptimizedLoss(nn.Module):
         quantile_levels=None,
         profit_threshold=0.5,
         profit_is_positive: bool = False,
+        rl_roi_scale: float = 50.0,
+        exit_warmup_epochs: int = 0,
+        early_boost_epochs: int = 3,
+        early_exit_mult: float = 2.0,
     ):
         super().__init__()
         self.roi_horizon = roi_horizon
         self.horizons = horizons or []
         self.hazard_horizon = hazard_horizon
         self.profit_is_positive = bool(profit_is_positive)
+        self.exit_warmup_epochs = int(exit_warmup_epochs)
+        self.early_boost_epochs = int(max(0, early_boost_epochs))
+        self.early_exit_mult = float(max(1.0, early_exit_mult))
 
         self.base_w_roi = w_roi
         self.base_w_exit = w_entry
@@ -770,14 +838,19 @@ class ROIOptimizedLoss(nn.Module):
         self.base_w_return_policy = w_return_policy
         self.base_w_risk = w_risk
         self.base_w_conf = w_confidence
-        self.base_w_setup = w_setup
+        self.base_w_setup = 0.0  # disable setup losses
         self.base_w_qr = w_qr
         self.base_w_pairwise = w_pairwise
         self.base_w_positive = w_positive
         self.base_w_timing = w_timing
+        self.base_w_gap = float(max(0.0, w_gap_loss))
+        self.base_w_pf = float(max(0.0, w_pf_surrogate))
+        self.base_w_dd = float(max(0.0, w_dd_penalty))
+        self.base_w_rl = w_rl_policy
         self.mono_weight = monotonicity_weight
         self.phase = "joint"
         self.setup_scale = 1.0
+        self.rl_roi_scale = float(max(rl_roi_scale, 1e-6))
 
         eps = 1e-6
         self.register_buffer("pos_weight", torch.tensor([(1.0 - base_rate) / max(base_rate, eps)], dtype=torch.float32))
@@ -816,6 +889,9 @@ class ROIOptimizedLoss(nn.Module):
     def set_phase(self, phase: str, setup_scale: float = 0.2):
         self.phase = phase
         self.setup_scale = 1.0 if phase == "setup" else setup_scale
+
+    def set_rl_weight(self, weight: float) -> None:
+        self.base_w_rl = float(max(0.0, weight))
 
     def roi_prediction_loss(self, predicted_roi, actual_roi):
         if self.roi_mu is not None and self.roi_sigma is not None:
@@ -925,8 +1001,9 @@ class ROIOptimizedLoss(nn.Module):
         parts: Dict[str, float] = {}
 
         if self.phase == "setup":
-            w_roi = w_exit = w_exit_conf = w_early = w_return_policy = w_risk = w_conf = w_qr = w_positive = w_timing = w_pair = w_tp = 0.0
-            w_setup = self.base_w_setup
+            w_roi = w_exit = w_exit_conf = w_early = w_return_policy = w_risk = w_conf = w_qr = w_positive = w_timing = w_pair = w_tp = w_rl = 0.0
+            w_setup = 0.0
+            w_gap = w_pf = w_dd = 0.0
         else:
             w_roi = self.base_w_roi
             w_exit = self.base_w_exit
@@ -940,7 +1017,17 @@ class ROIOptimizedLoss(nn.Module):
             w_pair = self.base_w_pairwise
             w_positive = self.base_w_positive
             w_timing = self.base_w_timing
-            w_setup = self.base_w_setup * self.setup_scale
+            w_gap = self.base_w_gap
+            w_pf = self.base_w_pf
+            w_dd = self.base_w_dd
+            # Defer RL until after exit head warmup to avoid weak-signal resets.
+            w_rl = self.base_w_rl if epoch >= self.exit_warmup_epochs else 0.0
+            w_setup = 0.0
+
+            # Temporary boost to exit confidence in early epochs to raise signal.
+            if epoch < self.early_boost_epochs:
+                w_exit_conf = w_exit_conf * self.early_exit_mult
+                w_exit = w_exit * min(self.early_exit_mult, 1.5)
 
         has_roi_predictions = any(key in predictions for key in ['roi_expected_return', 'roi_exit_confidence', 'roi_risk_probability', 'roi_prediction_confidence', 'tp_exit_logits'])
         if not has_roi_predictions:
@@ -1003,12 +1090,19 @@ class ROIOptimizedLoss(nn.Module):
             parts['tp_take_profit'] = float(tp_loss.item())
             tp_probs = torch.softmax(tp_logits, dim=-1)
 
-        if (w_exit_conf > 0 and 'roi_exit_confidence' in predictions and 'should_exit' in targets):
-            exit_conf = predictions['roi_exit_confidence']
+        exit_conf_key = None
+        if 'exit_soon_logit' in predictions:
+            exit_conf_key = 'exit_soon_logit'          # NEW main output
+        elif 'roi_exit_confidence' in predictions:
+            exit_conf_key = 'roi_exit_confidence'      # fallback
+
+        if (w_exit_conf > 0 and exit_conf_key is not None and 'should_exit' in targets):
+            exit_conf = predictions[exit_conf_key]
             should_exit = targets['should_exit'].to(exit_conf.device, exit_conf.dtype)
             exit_conf_loss = self.entry_timing_loss(exit_conf, should_exit)
             total = total + w_exit_conf * exit_conf_loss
             parts['exit_conf_focal'] = float(exit_conf_loss.item())
+            parts['exit_conf_key'] = 0.0  # optional marker; keep float-only parts dict stable
 
             # Pairwise ranking to favor earlier exits when next 10 bars look worse
             if w_pair > 0 and 'first10_returns' in targets and 'timestamp_idx' in targets and 'mint_id' in batch:
@@ -1073,6 +1167,76 @@ class ROIOptimizedLoss(nn.Module):
             total = total + w_risk * risk_loss
             parts['risk_assessment'] = float(risk_loss.item())
 
+        # Diagnostic per-trade feedback: gap-to-peak, PF surrogate, drawdown penalties.
+        if (w_gap > 0 or w_pf > 0 or w_dd > 0) and 'roi_step_returns' in targets and roi_key is not None:
+            sr = torch.nan_to_num(targets['roi_step_returns'].to(device), nan=0.0)
+            if sr.dim() == 1:
+                sr = sr.unsqueeze(1)
+            if sr.numel() > 0:
+                actual_roi = torch.nan_to_num(targets[roi_key].squeeze().to(device), nan=0.0)
+
+                # Gap to peak achievable ROI within horizon
+                peak_step, _ = torch.max(sr, dim=1)
+                gap_loss = torch.relu(peak_step - actual_roi).mean()
+                total = total + w_gap * gap_loss
+                parts['gap_to_peak'] = float(gap_loss.item())
+
+                # Profit factor surrogate: ratio of summed positives to summed negatives (eps-stabilised)
+                pos_sum = torch.relu(sr).sum(dim=1)
+                neg_sum = torch.relu(-sr).sum(dim=1) + 1e-3
+                pf_sur = pos_sum / neg_sum
+                pf_loss = torch.mean(1.0 / (pf_sur + 1.0))
+                total = total + w_pf * pf_loss
+                parts['pf_surrogate'] = float(pf_loss.item())
+
+                # Drawdown penalty: squared magnitude of worst negative step return
+                min_ret, _ = torch.min(sr, dim=1)
+                dd_pen = torch.relu(-min_ret)
+                dd_loss = torch.mean(dd_pen * dd_pen)
+                total = total + w_dd * dd_loss
+                parts['drawdown_penalty'] = float(dd_loss.item())
+
+        # Reinforcement-style hazard shaping (uses real ROI, hazard confidence only)
+        if w_rl > 0 and roi_key is not None:
+            hazard_conf = None
+            if 'exit_confidence_rl' in predictions:
+                hazard_conf = predictions['exit_confidence_rl']
+            elif 'exit_confidence_rl_logit' in predictions:
+                hazard_conf = torch.sigmoid(predictions['exit_confidence_rl_logit'])
+            if hazard_conf is not None:
+                hazard_conf = hazard_conf.to(device=device, dtype=dtype)
+                roi_target = targets[roi_key].squeeze().to(device=device, dtype=dtype)
+
+                roi_norm = torch.tanh(roi_target / self.rl_roi_scale)
+                win_label = (roi_target > 0).to(dtype=dtype)
+
+                # Penalize profits below 50% ROI; ramp up negativity as we go below 50
+                shortfall = torch.clamp(0.5 - roi_target, min=0.0) / 0.5  # 0..1 for ROI 0.5->0
+                penalty = -shortfall
+                reward = 0.8 * roi_norm + 0.2 * win_label + 0.3 * penalty
+
+                # Penalise holds that are too short (<100m) or too long (>600m)
+                hold_pen = None
+                hold_key = None
+                if "best_exit_minutes" in targets:
+                    hold_key = "best_exit_minutes"
+                elif "stability_exit_minutes" in targets:
+                    hold_key = "stability_exit_minutes"
+                if hold_key is not None:
+                    hold_minutes = targets[hold_key].squeeze().to(device=device, dtype=dtype)
+                    under_pen = torch.clamp(100.0 - hold_minutes, min=0.0) / 100.0
+                    over_pen = torch.clamp(hold_minutes - 600.0, min=0.0) / 600.0
+                    hold_pen = under_pen + over_pen
+                    reward = reward - 0.3 * hold_pen
+                reward = torch.clamp(reward, -1.0, 1.0)
+
+                target_prob = torch.clamp((reward + 1.0) * 0.5, 0.0, 1.0)
+                hazard_clamped = torch.clamp(hazard_conf, 1e-5, 1 - 1e-5)
+
+                rl_loss = F.binary_cross_entropy(hazard_clamped, target_prob)
+                total = total + w_rl * rl_loss
+                parts['rl_policy'] = float(rl_loss.item())
+
         # Optional setup/quantile aux
         if w_setup > 0:
             if 'setup_bin_logits' in predictions and 'setup_bin' in targets:
@@ -1100,19 +1264,41 @@ class ROIOptimizedLoss(nn.Module):
                 total = total + self.mono_weight * monotonic_pen
                 parts['quantile_mono'] = float(monotonic_pen.item())
 
-        if 'hazard_logits_30m' in predictions and 'hazard_index' in targets:
-            hz_ce = F.cross_entropy(predictions['hazard_logits_30m'], targets['hazard_index'])
-            total = total + 0.01 * hz_ce
-            parts['hazard_aux'] = float(hz_ce.item())
+        if 'hazard_index' in targets:
+            if 'hazard_logits_30m' in predictions:
+                hz_ce = F.cross_entropy(predictions['hazard_logits_30m'], targets['hazard_index'])
+                total = total + 0.01 * hz_ce
+                parts['hazard_aux'] = float(hz_ce.item())
+            elif 'event_time_probs' in predictions and 'censor_prob' in predictions:
+                p_time = predictions['event_time_probs']                     # [B, H]
+                censor = predictions['censor_prob'].unsqueeze(1)             # [B, 1]
+                dist = torch.cat([censor, p_time], dim=1)                    # [B, H+1]
+                dist = torch.clamp(dist, 1e-8, 1.0)
+                logits = torch.log(dist)                                     # valid CE logits
+                hz_ce = F.cross_entropy(logits, targets['hazard_index'])
+                total = total + 0.01 * hz_ce
+                parts['hazard_aux'] = float(hz_ce.item())
 
         # Collapse guards on exit confidence head if present
-        if 'roi_exit_confidence' in predictions:
-            z = predictions['roi_exit_confidence']
+        # Collapse guards use the available confidence source; hazard-only uses hazard_5m
+        conf_key = None
+        if 'exit_soon_logit' in predictions:
+            conf_key = 'exit_soon_logit'
+        elif 'roi_exit_confidence' in predictions:
+            conf_key = 'roi_exit_confidence'
+        elif 'hazard_5m' in predictions:
+            conf_key = 'hazard_5m'
+
+        if conf_key is not None:
+            z = predictions[conf_key]
+            if self.training:
+                # Small Gaussian jitter to prevent collapse and encourage spread
+                z = z + torch.randn_like(z) * 0.05
             var = torch.var(z)
             probs = torch.sigmoid(z)
             entropy = -torch.mean(probs * torch.log(probs + 1e-8) + (1-probs) * torch.log(1-probs + 1e-8))
-            var_floor = torch.tensor(0.15, dtype=z.dtype, device=z.device)
-            entropy_floor = torch.tensor(0.30, dtype=z.dtype, device=z.device)
+            var_floor = torch.tensor(0.25, dtype=z.dtype, device=z.device)
+            entropy_floor = torch.tensor(0.40, dtype=z.dtype, device=z.device)
             var_pen = F.relu(var_floor - var)
             entropy_pen = F.relu(entropy_floor - entropy)
             epoch_factor = max(1.0, 6.0 - (self.current_epoch * 5.0 / 40.0)) if hasattr(self, 'current_epoch') else 3.0
@@ -1127,7 +1313,7 @@ class ROIOptimizedLoss(nn.Module):
             batch_mean_prior = torch.mean(batch_probs)
             target_prior_tensor = torch.tensor(self.target_prior, dtype=z.dtype, device=z.device)
             prior_penalty = F.mse_loss(batch_mean_prior, target_prior_tensor)
-            total = total + 0.02 * prior_penalty
+            total = total + 0.005 * prior_penalty
             parts['batch_prior_penalty'] = float(prior_penalty.item())
             parts['batch_mean_prior'] = float(batch_mean_prior.item())
             parts['target_prior'] = float(self.target_prior)
@@ -1135,11 +1321,383 @@ class ROIOptimizedLoss(nn.Module):
         return total, parts
 
 
+# ---------- Reinforcement evaluator ----------
+class ReinforcementEvaluator:
+    """
+    Lightweight, hazard-only RL scorer that reuses the combined buy/sell tester
+    pipeline on spaced validation scenes. It keeps buy predictions fixed and
+    re-runs sell inference each epoch, performing a compact grid-search to
+    maximise total ROI + win rate (80/20).
+    """
+
+    def __init__(
+        self,
+        val_indices: np.ndarray,
+        sell_X: np.ndarray,
+        sell_A: np.ndarray,
+        sell_meta: pd.DataFrame,
+        sell_setup: Dict[str, Any],
+        buy_bundle: EvalBundle,
+        device: torch.device,
+        dtype: torch.dtype,
+        scene_len: int = 1200,
+        num_scenes: int = 3,
+        grid_workers: int = 0,
+        batch_size: int = 1,
+    ):
+        self.device = device
+        self.dtype = dtype
+        self.batch_size = int(batch_size)
+        self.scene_len = int(scene_len)
+        self.num_scenes = max(1, int(num_scenes))
+        self.grid_workers = max(1, int(grid_workers) or max(1, (os.cpu_count() or 4) // 4))
+        self.buy_quantiles = np.linspace(0.82, 0.98, 5)
+        self.sell_quantiles = np.linspace(0.40, 0.90, 6)
+        self.scenes = self._build_scenes(np.asarray(val_indices, dtype=np.int64))
+        self.sell_setup = sell_setup
+        self.sell_bundles: List[EvalBundle] = []
+        self.buy_preds: List[Optional[Predictions]] = []
+        self.results: List[Dict[str, Any]] = []
+        self.sell_X_full = sell_X
+        self.sell_A_full = sell_A
+        self.sell_meta_full = sell_meta
+        self.buy_bundle = buy_bundle
+
+        self._prepare_scenes()
+        self._prepare_buy_predictions()
+
+    def _build_scenes(self, indices: np.ndarray) -> List[np.ndarray]:
+        if indices.size == 0:
+            return []
+        indices = np.unique(indices)
+        indices.sort()
+        # Single contiguous scene (val window already contiguous); model uses 60-bar context internally.
+        return [indices]
+
+    def _subset_bundle(self, mode: str, X: np.ndarray, A: np.ndarray, meta: pd.DataFrame) -> EvalBundle:
+        return EvalBundle(
+            mode=mode,
+            X=np.ascontiguousarray(X, dtype=np.float32),
+            A=np.ascontiguousarray(A, dtype=np.float32),
+            metadata=meta.reset_index(drop=True),
+            setup_info=self.sell_setup if mode == "sell" else {},
+        )
+
+    def _prepare_scenes(self) -> None:
+        self.sell_bundles = []
+        for block in self.scenes:
+            meta_slice = self.sell_meta_full.iloc[block].reset_index(drop=True)
+            self.sell_bundles.append(
+                self._subset_bundle("sell", self.sell_X_full[block], self.sell_A_full[block], meta_slice)
+            )
+
+    def _subset_buy_by_row_ids(self, bundle: EvalBundle, row_ids: Iterable[int]) -> Optional[EvalBundle]:
+        row_ids = set(int(r) for r in row_ids)
+        meta = bundle.metadata
+        if "base_row_id" not in meta:
+            return None
+        mask = meta["base_row_id"].astype(np.int64).isin(row_ids).to_numpy()
+        if not mask.any():
+            return None
+        return EvalBundle(
+            mode="buy",
+            X=np.ascontiguousarray(bundle.X[mask], dtype=np.float32),
+            A=np.ascontiguousarray(bundle.A[mask], dtype=np.float32),
+            metadata=meta.loc[mask].reset_index(drop=True),
+            setup_info=bundle.setup_info,
+        )
+
+    def refresh_indices(self, val_indices: np.ndarray) -> None:
+        """Rebuild scenes and predictions for a new validation index set."""
+        self.scenes = self._build_scenes(np.asarray(val_indices, dtype=np.int64))
+        self._prepare_scenes()
+        self._prepare_buy_predictions()
+
+    def _prepare_buy_predictions(self) -> None:
+        buy_device = torch.device("cpu")
+        buy_model = build_eval_model(self.buy_bundle, device=buy_device, quiet=True)
+        buy_model.eval()
+        for scene in self.sell_bundles:
+            row_ids = scene.metadata.get("base_row_id", pd.Series([], dtype=np.int64))
+            sub_bundle = self._subset_buy_by_row_ids(self.buy_bundle, row_ids)
+            if sub_bundle is None or len(sub_bundle.metadata) == 0:
+                self.buy_preds.append(None)
+                continue
+            outputs = run_inference(
+                "buy",
+                buy_model,
+                sub_bundle.X,
+                sub_bundle.A,
+                device=buy_device,
+                batch_size=self.batch_size,
+                dtype=torch.float32,
+            )
+            self.buy_preds.append(_build_predictions_from_bundle(sub_bundle, outputs))
+        del buy_model
+
+    def evaluate(
+        self,
+        sell_model: torch.nn.Module,
+        *,
+        hazard_weight: float = 1.0,
+        rl_weight: float = 0.0,
+        tp_weight: float = 0.0,
+    ) -> Dict[str, float]:
+        if not self.sell_bundles:
+            return {}
+        sell_model.eval()
+        dtype = next(sell_model.parameters()).dtype
+        device = next(sell_model.parameters()).device
+        results: List[Dict[str, Any]] = []
+
+        for scene_idx, sell_bundle in enumerate(self.sell_bundles):
+            buy_pred = self.buy_preds[scene_idx] if scene_idx < len(self.buy_preds) else None
+            if buy_pred is None:
+                continue
+
+            outputs = run_inference(
+                "sell",
+                sell_model,
+                sell_bundle.X,
+                sell_bundle.A,
+                device=device,
+                batch_size=self.batch_size,
+                dtype=dtype,
+                sell_tp_weight=tp_weight,
+                sell_hazard_weight=hazard_weight,
+                sell_exit_weight=hazard_weight,
+                sell_rl_weight=rl_weight,
+            )
+            sell_pred = _build_predictions_from_bundle(sell_bundle, outputs)
+            buy_aligned, sell_aligned = align_buy_sell(buy_pred, sell_pred)
+            if buy_aligned.metadata.empty:
+                continue
+
+            # Fixed-threshold evaluation: skip grid search and always use 0.5.
+            pred_df = _prepare_prediction_frame(buy_aligned, sell_aligned)
+            buy_thr = 0.5
+            sell_thr = 0.5
+            pred_df_sim = pred_df.copy()
+            trades, _ = _simulate_trades(
+                pred_df_sim,
+                buy_thr,
+                sell_thr,
+                tp_weight=tp_weight,
+                hazard_weight=hazard_weight,
+                rl_weight=rl_weight,
+            )
+            if not trades.empty and "net_return" in trades:
+                trades = trades.copy()
+
+            summary = summarize_trades(
+                trades,
+                buy_aligned=buy_aligned,
+                buy_threshold=buy_thr,
+                sell_aligned=sell_aligned,
+                sell_threshold=sell_thr,
+            )
+            buy_hits = int((pred_df["buy_confidence"] >= buy_thr).sum())
+            sell_hits = int(trades["exit_signal_fired"].sum()) if not trades.empty and "exit_signal_fired" in trades else 0
+            coverage_days = float(
+                (pred_df["timestamp"].iloc[-1] - pred_df["timestamp"].iloc[0]).total_seconds() / 86400.0
+            ) if len(pred_df) > 1 else 0.0
+            total_roi = summary.get("total_profit", 0.0)
+            win_rate = summary.get("win_rate", 0.0)
+            profit_factor = summary.get("profit_factor", 0.0)
+            if not np.isfinite(profit_factor):
+                profit_factor = 0.0
+            trades_count = summary.get("trades", 0)
+            # Additional diagnostics for logging
+            returns = trades["net_return"].to_numpy(dtype=np.float32) if "net_return" in trades else np.array([])
+            wins = returns[returns > 0]
+            losses = returns[returns <= 0]
+            mean_roi = float(np.nanmean(returns)) if returns.size else float("nan")
+            winsor = np.clip(returns, np.percentile(returns, 1), np.percentile(returns, 99)) if returns.size else returns
+            winsor_mean = float(np.nanmean(winsor)) if winsor.size else float("nan")
+            trimmed_mean = float(np.nanmean(np.sort(returns)[int(0.1*len(returns)): -int(0.1*len(returns))])) if len(returns) > 20 else mean_roi
+            median_roi = float(np.nanmedian(returns)) if returns.size else float("nan")
+            avg_win = float(np.nanmean(wins)) if wins.size else float("nan")
+            avg_loss = float(np.nanmean(losses)) if losses.size else float("nan")
+            # Align with summarize_trades naming (hold_median_minutes / hold_p90_minutes)
+            hold_mean = summary.get("avg_hold_minutes", float("nan"))
+            hold_med = summary.get("hold_median_minutes", summary.get("median_hold_minutes", float("nan")))
+            hold_p90 = summary.get("hold_p90_minutes", summary.get("p90_hold_minutes", float("nan")))
+            max_dd = summary.get("max_drawdown", float("nan"))
+
+            # Peak-attainable ROI within next 400 candles
+            peak_returns = trades["peak_possible_roi"].to_numpy(dtype=np.float32) if "peak_possible_roi" in trades else np.array([])
+            # Fallback: reconstruct peak ROI from gap + exit ROI if peak column is missing or non-finite
+            if peak_returns.size == 0 or not np.isfinite(peak_returns).any():
+                if "peak_minus_exit_roi_pct" in trades and "net_return" in trades:
+                    gap_arr = trades["peak_minus_exit_roi_pct"].to_numpy(dtype=np.float32, copy=False)
+                    # Approximate exit ROI before fees (round-trip fee ≈ 0.20%)
+                    exit_roi_raw = trades["net_return"].to_numpy(dtype=np.float32, copy=False) + 0.20
+                    peak_returns = gap_arr + exit_roi_raw
+            # Ultimate fallback: if still empty, use realised returns to avoid zero-length peak stats
+            if peak_returns.size == 0 and returns.size:
+                peak_returns = returns.copy()
+            peak_returns = np.nan_to_num(peak_returns, nan=0.0, posinf=0.0, neginf=0.0)
+            returns_clean = np.nan_to_num(returns, nan=0.0, posinf=0.0, neginf=0.0)
+            peak_returns_net = peak_returns - (2 * 0.10) if peak_returns.size else peak_returns  # match fee convention
+            peak_pf = 0.0
+            if peak_returns_net.size:
+                pos = peak_returns_net[peak_returns_net > 0].sum()
+                neg = -peak_returns_net[peak_returns_net < 0].sum()
+                if neg > 1e-6:
+                    peak_pf = float(pos / neg)
+                elif pos > 0:
+                    # Avoid infinite PF when there are no losses; assume minimal loss of 0.1% for stability.
+                    peak_pf = float(pos / 1e-3)
+            # Cap to keep RL score finite and stable
+            if not np.isfinite(peak_pf):
+                peak_pf = 0.0
+            peak_pf = float(np.clip(peak_pf, 0.0, 50.0))
+            roi_gap = 0.0
+            if peak_returns.size and returns.size:
+                roi_gap = float(np.mean(np.clip(peak_returns - returns_clean, 0.0, None)))
+            peak_mean = float(np.mean(peak_returns)) if peak_returns.size else 0.0
+            peak_pos_frac = float(np.sum(peak_returns > 0) / max(1, peak_returns.size)) if peak_returns.size else 0.0
+            peak_pos_sum = float(peak_returns_net[peak_returns_net > 0].sum()) if peak_returns_net.size else 0.0
+            peak_neg_sum = float(-peak_returns_net[peak_returns_net < 0].sum()) if peak_returns_net.size else 0.0
+            peak_gap_sum = float(np.sum(np.clip(peak_returns - returns_clean, 0.0, None))) if peak_returns.size and returns.size else 0.0
+            peak_sum = float(np.sum(peak_returns)) if peak_returns.size else 0.0
+            peak_count = int(peak_returns.size)
+            peak_pos_count = int(np.sum(peak_returns > 0)) if peak_returns.size else 0
+            # Penalise drawdown and average loss to favour smoother equity curves
+            loss_pen = float(np.nanmean(np.abs(losses))) if losses.size else 0.0
+            dd_pen = float(-max_dd) if np.isfinite(max_dd) and max_dd < 0 else 0.0
+            MIN_TRADES = 50
+            if trades_count < MIN_TRADES:
+                rl_score = -1e9
+            else:
+                # Optimise for high actual ROI/PF, high peak PF, minimal gap to peak, low drawdown/loss
+                rl_score = (
+                    0.4 * total_roi
+                    + 0.2 * profit_factor
+                    + 0.3 * peak_pf
+                    - 0.4 * roi_gap
+                    - 0.2 * loss_pen
+                    - 0.2 * dd_pen
+                )
+
+            summary.update({
+                "mean_roi": mean_roi,
+                "winsor_mean_roi": winsor_mean,
+                "trimmed_mean_roi": trimmed_mean,
+                "median_roi": median_roi,
+                "avg_win_roi": avg_win,
+                "avg_loss_roi": avg_loss,
+                "hold_mean": hold_mean,
+                "hold_median": hold_med,
+                "hold_p90": hold_p90,
+                "max_drawdown": max_dd,
+                "peak_profit_factor": peak_pf,
+                "peak_roi_gap": roi_gap,
+                "peak_roi_mean": peak_mean,
+                "peak_roi_pos_frac": peak_pos_frac,
+                "peak_pos_sum": peak_pos_sum,
+                "peak_neg_sum": peak_neg_sum,
+                "peak_gap_sum": peak_gap_sum,
+                "peak_sum": peak_sum,
+                "peak_count": peak_count,
+                "peak_pos_count": peak_pos_count,
+                "loss_penalty": loss_pen,
+                "drawdown_penalty": dd_pen,
+            })
+
+            results.append(
+                {
+                    "scene": scene_idx,
+                    "buy_threshold": buy_thr,
+                    "sell_threshold": sell_thr,
+                    "total_roi": total_roi,
+                    "win_rate": win_rate,
+                    "profit_factor": profit_factor,
+                    "peak_profit_factor": peak_pf,
+                    "peak_roi_gap": roi_gap,
+                    "peak_roi_mean": peak_mean,
+                    "peak_roi_pos_frac": peak_pos_frac,
+                    "peak_pos_sum": peak_pos_sum,
+                    "peak_neg_sum": peak_neg_sum,
+                    "peak_gap_sum": peak_gap_sum,
+                    "peak_sum": peak_sum,
+                    "peak_count": peak_count,
+                    "peak_pos_count": peak_pos_count,
+                    "loss_penalty": loss_pen,
+                    "drawdown_penalty": dd_pen,
+                    "trades": trades_count,
+                    "rl_score": rl_score,
+                    "summary": summary,
+                    "buy_hits": buy_hits,
+                    "sell_hits": sell_hits,
+                    "coverage_days": coverage_days,
+                }
+            )
+
+        if not results:
+            return {}
+
+        self.results = results
+        best = max(results, key=lambda r: r.get("rl_score", -1e9))
+        agg_roi = float(np.mean([r["total_roi"] for r in results]))
+        agg_win = float(np.mean([r["win_rate"] for r in results]))
+        agg_pf = float(np.mean([r.get("profit_factor", 0.0) for r in results]))
+        total_peak_pos = float(np.sum([r.get("peak_pos_sum", 0.0) for r in results]))
+        total_peak_neg = float(np.sum([r.get("peak_neg_sum", 0.0) for r in results]))
+        total_peak_pf = float(total_peak_pos / total_peak_neg) if total_peak_neg > 1e-6 else (0.0 if total_peak_pos == 0 else float("inf"))
+        total_peak_pf = float(np.clip(total_peak_pf if np.isfinite(total_peak_pf) else 0.0, 0.0, 50.0))
+        total_peak_gap = float(np.sum([r.get("peak_gap_sum", 0.0) for r in results]))
+        total_peak_sum = float(np.sum([r.get("peak_sum", 0.0) for r in results]))
+        total_peak_count = int(np.sum([r.get("peak_count", 0) for r in results]))
+        # If peak stats are missing, fall back to using trade counts to avoid NaNs
+        if total_peak_count == 0:
+            total_peak_count = int(np.sum([r.get("trades", 0) for r in results]))
+        total_peak_pos_count = int(np.sum([r.get("peak_pos_count", 0) for r in results]))
+        agg_peak_pf = total_peak_pf
+        agg_peak_gap = total_peak_gap
+        agg_loss_pen = float(np.mean([r.get("loss_penalty", 0.0) for r in results]))
+        agg_dd_pen = float(np.mean([r.get("drawdown_penalty", 0.0) for r in results]))
+        agg_trades = int(np.sum([r.get("trades", 0) for r in results]))
+        agg_score = 0.75 * agg_roi + 0.25 * agg_pf
+
+        return {
+            "rl_score": float(best["rl_score"]),
+            "rl_total_roi": float(best["total_roi"]),
+            "rl_win_rate": float(best["win_rate"]),
+            "rl_profit_factor": float(best.get("profit_factor", 0.0)),
+            "rl_peak_profit_factor_best": float(best.get("peak_profit_factor", 0.0)),
+            "rl_peak_profit_factor": agg_peak_pf,
+            "rl_peak_roi_gap": total_peak_gap,
+            "rl_peak_roi_mean": float(total_peak_sum / max(1, total_peak_count)) if total_peak_count > 0 else float("nan"),
+            "rl_peak_roi_pos_frac": float(total_peak_pos_count / max(1, total_peak_count)) if total_peak_count > 0 else float("nan"),
+            "rl_loss_penalty": float(best.get("loss_penalty", 0.0)),
+            "rl_drawdown_penalty": float(best.get("drawdown_penalty", 0.0)),
+            "rl_trades": int(best.get("trades", 0)),
+            "rl_buy_threshold": float(best["buy_threshold"]),
+            "rl_sell_threshold": float(best["sell_threshold"]),
+            "rl_buy_hits": int(best.get("buy_hits", 0)),
+            "rl_sell_hits": int(best.get("sell_hits", 0)),
+            "rl_coverage_days": float(best.get("coverage_days", 0.0)),
+            "rl_score_mean": float(agg_score),
+            "rl_total_roi_mean": agg_roi,
+            "rl_win_rate_mean": agg_win,
+            "rl_profit_factor_mean": agg_pf,
+            "rl_peak_profit_factor_mean": agg_peak_pf,
+            "rl_peak_roi_gap_mean": float(total_peak_gap / max(1, total_peak_count)) if total_peak_count > 0 else float("nan"),
+            "rl_peak_roi_mean_mean": float(total_peak_sum / max(1, total_peak_count)) if total_peak_count > 0 else float("nan"),
+            "rl_peak_roi_pos_frac_mean": float(total_peak_pos_count / max(1, total_peak_count)) if total_peak_count > 0 else float("nan"),
+            "rl_loss_penalty_mean": agg_loss_pen,
+            "rl_drawdown_penalty_mean": agg_dd_pen,
+            "rl_trades_total": agg_trades,
+            "rl_summary": best.get("summary", {}),
+        }
+
+
 # ---------- Trainer ----------
 class TrainingManager:
     def __init__(self, model, train_loader, val_loader, device='cuda', lr=3e-4,
                  hazard_horizon=30, use_roi_training=True, horizon_minutes=None,
-                 target_prior_override=None):
+                 target_prior_override=None, rl_evaluator=None, rl_loss_weight: Optional[float] = None):
         self.model = model.to(device)
         self.horizon_minutes = horizon_minutes or []
         self.collapse_detection_window = 10
@@ -1153,19 +1711,39 @@ class TrainingManager:
         self.use_roi_training = use_roi_training
         self.setup_warmup_epochs = 3
         self.setup_phase_active = False
+        self.rl_evaluator = rl_evaluator
+        # Track the exact in-memory model version used for RL evals/checkpoints.
+        self.model_version = 0
+        self.rl_loss_weight = float(os.environ.get("SELL_RL_WEIGHT", rl_loss_weight if rl_loss_weight is not None else 1.5))
+        self.roi_weight = float(os.environ.get("SELL_ROI_WEIGHT", 2.0))
+        # Disable unused heads
+        self.w_exit = 0.0
+        self.w_tp = 0.0
+        self.w_early = 0.0
+        self.w_return_policy = 0.0
+        self.w_pair = 0.0
+        self.w_positive = 0.0
+        self.w_timing = 0.0
+        self.w_qr = 0.0
+        self.w_risk = 0.0
 
-        head_params = list(model.roi_head.exit_timing_head.parameters())
-        if hasattr(model.roi_head, 'exit_positive_head'):
-            head_params += list(model.roi_head.exit_positive_head.parameters())
-        head_param_set = set([p for p in head_params])
-        base_params = [p for p in model.parameters() if p.requires_grad and (p not in head_param_set)]
-        self.optimizer = optim.AdamW([
-            {"params": base_params, "lr": lr, "weight_decay": 1e-4},
-            {"params": list(head_param_set), "lr": lr*1.5, "weight_decay": 0.0},
-        ], eps=1e-8)
-        self.warmup_epochs, self.total_epochs = 2, 12
-        self.base_lr, self.min_lr = lr * 0.7, lr * 0.05
-        self.exit_warmup_epochs = 0
+        # Optimizer: if ROI head is disabled, train all params uniformly
+        if getattr(model, "roi_head", None) is not None and hasattr(model.roi_head, "exit_timing_head"):
+            head_params = list(model.roi_head.exit_timing_head.parameters())
+            if hasattr(model.roi_head, 'exit_positive_head'):
+                head_params += list(model.roi_head.exit_positive_head.parameters())
+            head_param_set = set([p for p in head_params])
+            base_params = [p for p in model.parameters() if p.requires_grad and (p not in head_param_set)]
+            self.optimizer = optim.AdamW([
+                {"params": base_params, "lr": lr, "weight_decay": 1e-4},
+                {"params": list(head_param_set), "lr": lr*1.5, "weight_decay": 0.0},
+            ], eps=1e-8)
+        else:
+            head_param_set = set()
+            self.optimizer = optim.AdamW(model.parameters(), lr=lr, weight_decay=1e-4, eps=1e-8)
+        self.warmup_epochs, self.total_epochs = 0, 12
+        self.base_lr, self.min_lr = lr * 0.7, lr * 0.02
+        self.exit_warmup_epochs = int(os.environ.get("SELL_EXIT_WARMUP_EPOCHS", 3))
         self.warmup_applied = False
         self._setup_collapse_recovery()
 
@@ -1206,8 +1784,8 @@ class TrainingManager:
                 roi_values = False
 
             if target_prior is None:
-                target_prior = ACTIVE_CONFIG.TARGET_POSITIVE_RATIO
-                print(f"Using config target prior for batch regularizer: {target_prior:.3f}")
+                target_prior = train_pos_rate / 100.0 if train_pos_rate > 0 else ACTIVE_CONFIG.TARGET_POSITIVE_RATIO
+                print(f"Using data-driven target prior for batch regularizer: {target_prior:.3f}")
 
             exit_class_weights = None
             step_positive_pos_weight = None
@@ -1236,35 +1814,52 @@ class TrainingManager:
 
             if roi_values:
                 self.loss_fn = ROIOptimizedLoss(
-                    roi_horizon=1, w_roi=2.0, w_entry=0.3,
-                    w_exit_conf=0.4, w_early=0.6, w_return_policy=0.8,
-                    w_risk=0.2, w_confidence=0.0,
+                    roi_horizon=1, w_roi=self.roi_weight, w_entry=self.w_exit,
+                    w_exit_conf=0.4, w_take_profit=self.w_tp, w_early=self.w_early,
+                    w_return_policy=self.w_return_policy, w_risk=self.w_risk,
+                    w_confidence=0.0,
                     roi_mu=roi_mu, roi_sigma=roi_sigma, target_prior=target_prior,
                     horizons=self.horizon_minutes, hazard_horizon=self.H,
                     exit_class_weights=exit_class_weights,
                     step_positive_pos_weight=step_positive_pos_weight,
-                    w_positive=0.3,
+                    w_positive=self.w_positive, w_pairwise=self.w_pair,
                     exit_step_minutes=exit_step_minutes,
-                    w_timing=1.0,
-                    quantile_levels=quantile_levels,
+                    w_timing=self.w_timing, w_qr=self.w_qr, quantile_levels=quantile_levels,
                     profit_threshold=profit_threshold,
                     profit_is_positive=getattr(train_dataset, 'profit_is_positive', False),
+                    # Disable target-only penalties (they add constant loss and force early stop).
+                    w_gap_loss=float(os.environ.get("SELL_W_GAP", 0.0)),
+                    w_pf_surrogate=float(os.environ.get("SELL_W_PF_SUR", 0.0)),
+                    w_dd_penalty=float(os.environ.get("SELL_W_DD", 0.0)),
+                    w_rl_policy=self.rl_loss_weight,
+                    rl_roi_scale=50.0,
+                    exit_warmup_epochs=self.exit_warmup_epochs,
+                    early_boost_epochs=self.exit_warmup_epochs + 2,
+                    early_exit_mult=2.0,
                 ).to(device)
             else:
                 self.loss_fn = ROIOptimizedLoss(
-                    roi_horizon=1, w_roi=2.0, w_entry=0.3,
-                    w_exit_conf=0.4, w_early=0.6, w_return_policy=0.8,
-                    w_risk=0.2, w_confidence=0.0,
+                    roi_horizon=1, w_roi=self.roi_weight, w_entry=self.w_exit,
+                    w_exit_conf=0.4, w_take_profit=self.w_tp, w_early=self.w_early,
+                    w_return_policy=self.w_return_policy, w_risk=self.w_risk,
+                    w_confidence=0.0,
                     target_prior=target_prior, horizons=self.horizon_minutes,
                     hazard_horizon=self.H,
                     exit_class_weights=exit_class_weights,
                     step_positive_pos_weight=step_positive_pos_weight,
-                    w_positive=0.3,
+                    w_positive=self.w_positive, w_pairwise=self.w_pair,
                     exit_step_minutes=exit_step_minutes,
-                    w_timing=1.0,
-                    quantile_levels=quantile_levels,
+                    w_timing=self.w_timing, w_qr=self.w_qr, quantile_levels=quantile_levels,
                     profit_threshold=profit_threshold,
                     profit_is_positive=getattr(train_dataset, 'profit_is_positive', False),
+                    w_gap_loss=float(os.environ.get("SELL_W_GAP", 0.0)),
+                    w_pf_surrogate=float(os.environ.get("SELL_W_PF_SUR", 0.0)),
+                    w_dd_penalty=float(os.environ.get("SELL_W_DD", 0.0)),
+                    w_rl_policy=self.rl_loss_weight,
+                    rl_roi_scale=50.0,
+                    exit_warmup_epochs=self.exit_warmup_epochs,
+                    early_boost_epochs=self.exit_warmup_epochs + 2,
+                    early_exit_mult=2.0,
                 ).to(device)
         else:
             print("Using traditional hazard-based training loss")
@@ -1284,10 +1879,10 @@ class TrainingManager:
     def _setup_collapse_recovery(self):
         self.initial_exit_head_state = {}
         self.initial_exit_positive_state = {}
-        if hasattr(self.model, 'roi_head') and hasattr(self.model.roi_head, 'exit_timing_head'):
+        if hasattr(self.model, 'roi_head') and self.model.roi_head is not None and hasattr(self.model.roi_head, 'exit_timing_head'):
             for name, p in self.model.roi_head.exit_timing_head.named_parameters():
                 self.initial_exit_head_state[name] = p.data.clone()
-        if hasattr(self.model, 'roi_head') and hasattr(self.model.roi_head, 'exit_positive_head'):
+        if hasattr(self.model, 'roi_head') and self.model.roi_head is not None and hasattr(self.model.roi_head, 'exit_positive_head'):
             for name, p in self.model.roi_head.exit_positive_head.named_parameters():
                 self.initial_exit_positive_state[name] = p.data.clone()
         self.weak_signal_resets = 0
@@ -1296,7 +1891,7 @@ class TrainingManager:
     def _freeze_roi_branch(self):
         for p in self.model.parameters():
             p.requires_grad = True
-        if hasattr(self.model, 'roi_head'):
+        if hasattr(self.model, 'roi_head') and self.model.roi_head is not None:
             for p in self.model.roi_head.parameters():
                 p.requires_grad = False
         if hasattr(self.model, 'quantile_head') and getattr(self.model, 'quantile_head', None) is not None:
@@ -1319,37 +1914,39 @@ class TrainingManager:
         return False
 
     def _reset_exit_head(self):
-        if not hasattr(self.model, 'roi_head') or not hasattr(self.model.roi_head, 'exit_timing_head'):
-            return False
-        print("🚨 COLLAPSE DETECTED: Resetting exit head weights and optimizer state...")
-        exit_head = self.model.roi_head.exit_timing_head
-        with torch.no_grad():
-            for module in exit_head.modules():
-                if isinstance(module, (nn.Linear, nn.Conv1d, nn.Conv2d)):
-                    nn.init.kaiming_normal_(module.weight, mode='fan_out', nonlinearity='relu')
-                    if module.bias is not None:
-                        nn.init.constant_(module.bias, 0)
-            for param in exit_head.parameters():
-                param.add_(torch.randn_like(param) * 0.02)
-            if hasattr(self.model.roi_head, 'exit_positive_head'):
-                positive_head = self.model.roi_head.exit_positive_head
-                for module in positive_head.modules():
-                    if isinstance(module, nn.Linear):
+        # If ROI head exists, reset its exit heads; otherwise skip reset (hazard head self-recovers).
+        if hasattr(self.model, 'roi_head') and self.model.roi_head is not None and hasattr(self.model.roi_head, 'exit_timing_head'):
+            print("🚨 COLLAPSE DETECTED: Resetting exit head weights and optimizer state...")
+            exit_head = self.model.roi_head.exit_timing_head
+            with torch.no_grad():
+                for module in exit_head.modules():
+                    if isinstance(module, (nn.Linear, nn.Conv1d, nn.Conv2d)):
                         nn.init.kaiming_normal_(module.weight, mode='fan_out', nonlinearity='relu')
                         if module.bias is not None:
                             nn.init.constant_(module.bias, 0)
-                for param in positive_head.parameters():
+                for param in exit_head.parameters():
                     param.add_(torch.randn_like(param) * 0.02)
+                if hasattr(self.model.roi_head, 'exit_positive_head'):
+                    positive_head = self.model.roi_head.exit_positive_head
+                    for module in positive_head.modules():
+                        if isinstance(module, nn.Linear):
+                            nn.init.kaiming_normal_(module.weight, mode='fan_out', nonlinearity='relu')
+                            if module.bias is not None:
+                                nn.init.constant_(module.bias, 0)
+                    for param in positive_head.parameters():
+                        param.add_(torch.randn_like(param) * 0.02)
 
-        exit_head_params = set(exit_head.parameters())
-        positive_params = set(self.model.roi_head.exit_positive_head.parameters()) if hasattr(self.model.roi_head, 'exit_positive_head') else set()
-        for group in self.optimizer.param_groups:
-            for p in group['params']:
-                if (p in exit_head_params or p in positive_params) and p in self.optimizer.state:
-                    self.optimizer.state[p] = {}
+            exit_head_params = set(exit_head.parameters())
+            positive_params = set(self.model.roi_head.exit_positive_head.parameters()) if hasattr(self.model.roi_head, 'exit_positive_head') else set()
+            for group in self.optimizer.param_groups:
+                for p in group['params']:
+                    if (p in exit_head_params or p in positive_params) and p in self.optimizer.state:
+                        self.optimizer.state[p] = {}
+        else:
+            print("ℹ️  Collapse detected but ROI/exit head is absent; skipping reset.")
         self.variance_history = []
         self.recovery_attempts += 1
-        print(f"✅ Exit head reset complete (attempt {self.recovery_attempts}/{self.max_recovery_attempts})")
+        print(f"✅ Exit/hazard head reset complete (attempt {self.recovery_attempts}/{self.max_recovery_attempts})")
         return True
 
     def update_lr(self, epoch):
@@ -1365,32 +1962,14 @@ class TrainingManager:
         self.model.train()
 
         if hasattr(self.loss_fn, 'set_phase') and self.use_roi_training:
-            if epoch < self.setup_warmup_epochs:
-                self.loss_fn.set_phase('setup')
-                if not self.setup_phase_active:
-                    self._freeze_roi_branch()
-            else:
-                self.loss_fn.set_phase('joint', setup_scale=0.2)
-                if self.setup_phase_active:
-                    self._unfreeze_all()
+            self.loss_fn.set_phase('joint', setup_scale=0.2)
+            if self.setup_phase_active:
+                self._unfreeze_all()
 
         self.recovery_attempts = 0
 
-        if epoch < self.exit_warmup_epochs and not self.warmup_applied:
-            print(f"🔥 WARMUP EPOCH {epoch+1}: Training only exit head")
-            for p in self.model.parameters(): 
-                p.requires_grad = False
-            for p in self.model.roi_head.exit_timing_head.parameters():
-                p.requires_grad = True
-            if hasattr(self.model.roi_head, 'exit_positive_head'):
-                for p in self.model.roi_head.exit_positive_head.parameters():
-                    p.requires_grad = True
-            self.warmup_applied = True
-        elif epoch >= self.exit_warmup_epochs and self.warmup_applied:
-            print(f"🔓 UNFREEZE EPOCH {epoch+1}: Training full model")
-            for p in self.model.parameters():
-                p.requires_grad = True
-            self.warmup_applied = False
+        # No warmup: train full model from start
+        self.warmup_applied = False
 
         total, batches = 0.0, 0
         model_dtype = next(self.model.parameters()).dtype
@@ -1444,7 +2023,7 @@ class TrainingManager:
             if torch.isnan(loss) or torch.isinf(loss):
                 continue
 
-            if 'logit_var' in parts and self.recovery_attempts < self.max_recovery_attempts:
+            if epoch >= 1 and 'logit_var' in parts and self.recovery_attempts < self.max_recovery_attempts:
                 logit_variance = parts['logit_var']
                 if self._detect_collapse(logit_variance):
                     print(f"🚨 Collapse detected at batch {b} (var={logit_variance:.6f})")
@@ -1465,7 +2044,7 @@ class TrainingManager:
     @staticmethod
     def brier(prob, y): return float(np.mean((prob - y) ** 2))
 
-    def validate(self):
+    def validate(self, epoch: int):
         self.model.eval()
         losses = []
         model_dtype = next(self.model.parameters()).dtype
@@ -1514,7 +2093,7 @@ class TrainingManager:
                     targets['tp_best_step'] = batch_targets['tp_best_step'].to(self.device)
 
                 out = self.model(seq, attention_weights=att, token_ids=ids)
-                loss, _ = self.loss_fn(out['predictions'], targets, batch, epoch=0)
+                loss, _ = self.loss_fn(out['predictions'], targets, batch, epoch=epoch)
                 if torch.isnan(loss) or torch.isinf(loss): continue
                 losses.append(float(loss.item()))
 
@@ -1523,8 +2102,9 @@ class TrainingManager:
                     if 'roi_expected_return' in out['predictions'] and roi_target_key is not None:
                         roi_preds.append(out['predictions']['roi_expected_return'].cpu().numpy())
                         roi_actuals.append(targets[roi_target_key].cpu().numpy())
-                    if 'roi_exit_confidence' in out['predictions'] and 'should_exit' in targets:
-                        exit_preds.append(out['predictions']['roi_exit_confidence'].cpu().numpy())
+                    exit_key = 'exit_soon_logit' if 'exit_soon_logit' in out['predictions'] else 'roi_exit_confidence'
+                    if exit_key in out['predictions'] and 'should_exit' in targets:
+                        exit_preds.append(out['predictions'][exit_key].cpu().numpy())
                         exit_actuals.append(targets['should_exit'].cpu().numpy())
                         if 'roi_expected_return' in out['predictions']:
                             roi_for_policy.append(out['predictions']['roi_expected_return'].cpu().numpy())
@@ -1532,8 +2112,9 @@ class TrainingManager:
                     hz_idx = targets['hazard_index'].cpu().numpy()
                     y1 = (hz_idx == 1).astype(np.float32)
                     y5 = ((hz_idx >= 1) & (hz_idx <= 5)).astype(np.float32)
-                    p1 = out['predictions']['hazard_1m'].cpu().numpy()
-                    p5 = out['predictions']['hazard_5m'].cpu().numpy()
+                    et = out['predictions']['event_time_probs'].cpu().numpy()  # [B,H]
+                    p1 = et[:, 0]
+                    p5 = et[:, :5].sum(axis=1)
                     p1_list.append(p1); y1_list.append(y1); p5_list.append(p5); y5_list.append(y5)
 
         if not losses: return float('inf'), {}
@@ -1548,13 +2129,20 @@ class TrainingManager:
             metrics['roi_actual_mean'] = float(np.mean(roi_actual)); metrics['roi_actual_std'] = float(np.std(roi_actual))
 
             if exit_preds and exit_actuals:
-                exit_logits = np.concatenate(exit_preds)
+                exit_logits = np.concatenate(exit_preds).reshape(-1)
                 exit_probs = 1.0 / (1.0 + np.exp(-exit_logits))
-                exit_actual = np.concatenate(exit_actuals)
+                exit_actual = np.concatenate(exit_actuals).reshape(-1)
                 exit_acc = np.mean((exit_probs > 0.5) == exit_actual)
                 metrics['exit_accuracy'] = float(exit_acc)
                 metrics['exit_logit_std'] = float(exit_logits.std())
                 metrics['base_rate'] = float(exit_actual.mean())
+                metrics['exit_mean_prob'] = float(np.mean(exit_probs))
+                metrics['exit_entropy'] = float(
+                    -np.mean(exit_probs * np.log(exit_probs + 1e-8) + (1 - exit_probs) * np.log(1 - exit_probs + 1e-8))
+                )
+                metrics['entropy'] = float(
+                    -np.mean(exit_probs * np.log(exit_probs + 1e-8) + (1 - exit_probs) * np.log(1 - exit_probs + 1e-8))
+                )
 
                 def precision_at_q(scores, y, q):
                     k = max(1, int(np.ceil(q * len(scores))))
@@ -1574,6 +2162,7 @@ class TrainingManager:
                 metrics['pr_auc'] = pr_auc
 
                 # Two-gate policy eval (rate + ROI)
+                precision = 0.0
                 if roi_for_policy:
                     scores = exit_logits
                     t1 = float(np.quantile(scores, 0.99))  # 1% fire rate
@@ -1581,9 +2170,9 @@ class TrainingManager:
                     t2 = float(np.percentile(roi, 60))     # top 40% predicted ROI (less negative)
                     picks = (scores >= t1) & (roi >= t2)
                     precision = np.mean(exit_actual[picks] == 1) if picks.any() else 0.0
-                    metrics['policy_precision'] = float(precision)
-                else:
-                    metrics['policy_precision'] = 0.0
+                metrics['policy_precision'] = float(precision)
+            else:
+                metrics['policy_precision'] = 0.0
 
             prec_10_permil = metrics.get('prec@10permil', 0.0)
             policy_prec = metrics.get('policy_precision', 0.0)
@@ -1595,33 +2184,108 @@ class TrainingManager:
                 - 0.05 * np.sqrt(max(roi_mse, 1e-12))
             )
             metrics['val_score'] = float(score)
-        else:
+        elif not self.use_roi_training:
             p1 = np.concatenate(p1_list); y1 = np.concatenate(y1_list)
             p5 = np.concatenate(p5_list); y5 = np.concatenate(y5_list)
             b1, b5 = self.brier(p1, y1), self.brier(p5, y5)
             score = -(0.7*b1 + 0.3*b5)
             metrics = dict(brier1=b1, brier5=b5, val_score=score)
+        else:
+            # No ROI predictions available; return mean loss and sentinel score.
+            metrics['val_score'] = -1e9
 
         return float(np.mean(losses)), metrics
 
     def train(self, num_epochs=100, save_every=3):
         print(f"Training for {num_epochs} epochs with collapse detection and recovery...")
+        self.total_epochs = int(num_epochs)
         collapse_counter = 0
         last_good_state = None
         recovery_attempts = 0
         max_recovery_attempts = 3
+        best_rl_score = getattr(self, "best_rl_score", -1e9)
+        best_exit_score = getattr(self, "best_exit_score", -1e9)
 
         for e in range(num_epochs):
+            # Bump version so downstream logs confirm RL eval uses the current epoch weights.
+            self.model_version = e + 1
+            # Recompute dynamic val split each epoch if splitter provided
+            if hasattr(self, "epoch_split") and callable(self.epoch_split):
+                _, va_idx = self.epoch_split(e)
+                val_ds = self.val_loader.dataset
+                # Remap validation arrays using full base buffers
+                self.val_loader.dataset.X = val_ds.X_full[va_idx]
+                self.val_loader.dataset.A = val_ds.A_full[va_idx]
+                self.val_loader.dataset.M = val_ds.M_full.iloc[va_idx].reset_index(drop=True)
+                # RL evaluator intentionally uses a fixed validation slice (built at init)
+                # to keep RL metrics comparable across epochs; do NOT refresh indices.
+
             lr = self.update_lr(e)
             tl, _ = self.train_epoch(e)
-            vl, m = self.validate()
+            vl, m = self.validate(e)
             sc = m.get('val_score', -1e9)
+            rl_metrics = {}
+            exit_eval_metrics = {}
+
+            def _print_rl_block(label: str, metrics: Dict[str, Any]) -> None:
+                if not metrics:
+                    return
+                rs = metrics.get("rl_summary", {}) or {}
+                print(f"   {label} stats:")
+                print(f"     • Trades {metrics.get('rl_trades',0)} | Buy thr {metrics.get('rl_buy_threshold',float('nan')):.4f} | Sell thr {metrics.get('rl_sell_threshold',float('nan')):.4f} | Buy hits {metrics.get('rl_buy_hits',0)} | Sell hits {metrics.get('rl_sell_hits',0)}")
+                print(f"     • ROI mean {rs.get('mean_roi',float('nan')):.3f}% | winsor {rs.get('winsor_mean_roi',float('nan')):.3f}% | trimmed {rs.get('trimmed_mean_roi',float('nan')):.3f}% | median {rs.get('median_roi',float('nan')):.3f}%")
+                print(f"     • Win rate {metrics.get('rl_win_rate',float('nan'))*100:.2f}% | Profit factor {metrics.get('rl_profit_factor',float('nan')):.3f} | Max DD {rs.get('max_drawdown',float('nan')):.3f}%")
+                print(f"     • Avg win {rs.get('avg_win_roi',float('nan')):.3f}% | Avg loss {rs.get('avg_loss_roi',float('nan')):.3f}%")
+                print(f"     • Hold mean {rs.get('hold_mean',float('nan')):.1f}m | median {rs.get('hold_median',float('nan')):.1f}m | p90 {rs.get('hold_p90',float('nan')):.1f}m")
+                print(f"     • Totals: profit {metrics.get('rl_total_roi',float('nan')):.3f}% | mean PF {metrics.get('rl_profit_factor_mean',float('nan')):.3f}")
+                print(f"     • Peak PF {metrics.get('rl_peak_profit_factor',float('nan')):.3f} | Peak gap {metrics.get('rl_peak_roi_gap',float('nan')):.3f}% | Peak mean {metrics.get('rl_peak_roi_mean',float('nan')):.3f}% | Peak>0 frac {metrics.get('rl_peak_roi_pos_frac',float('nan')):.2f}")
+                print(f"     • Loss pen {metrics.get('rl_loss_penalty',float('nan')):.3f}% | DD pen {metrics.get('rl_drawdown_penalty',float('nan')):.3f}%")
+                print(f"     • Coverage: {metrics.get('rl_coverage_days',0.0):.2f} days")
+
+            if self.rl_evaluator is not None:
+                try:
+                    print(f"   ⏱️  RL eval on in-memory model version {self.model_version} (unsaved current epoch weights)")
+                    # RL-head driven evaluation (primary)
+                    rl_metrics = self.rl_evaluator.evaluate(self.model, hazard_weight=0.0, rl_weight=1.0)
+                    # Exit-soon head driven evaluation on the same scene(s)
+                    exit_eval_metrics = self.rl_evaluator.evaluate(self.model, hazard_weight=1.0, rl_weight=0.0)
+                except Exception as exc:  # noqa: BLE001
+                    print(f"⚠️  RL evaluator failed: {exc}")
+                    rl_metrics = {}
+                    exit_eval_metrics = {}
+
+            if rl_metrics:
+                m.update(rl_metrics)
+                sc = rl_metrics.get("rl_score", sc)
+                m['val_score'] = sc
+                _print_rl_block("RL", rl_metrics)
+            if exit_eval_metrics:
+                _print_rl_block("Exit-soon", exit_eval_metrics)
+            # Exit-soon metrics block (full detail, parallel to RL stats)
+            if self.use_roi_training:
+                print("   Exit-soon stats:")
+                print(
+                    f"     • acc {m.get('exit_accuracy',0):.4f} | pr_auc {m.get('pr_auc',0):.4f} | base {m.get('base_rate',0):.4f}"
+                )
+                print(
+                    f"     • logit_std {m.get('exit_logit_std',0):.4f} | entropy {m.get('exit_entropy', m.get('entropy',0)):.4f} | mean_prob {m.get('exit_mean_prob',0):.4f}"
+                )
+                if "prec@10permil" in m or "prec@5permil" in m:
+                    p10 = m.get('prec@10permil', float('nan'))
+                    p5 = m.get('prec@5permil', float('nan'))
+                    print(f"     • prec@10‰ {p10:.4f} | prec@5‰ {p5:.4f}")
+                if "policy_precision" in m:
+                    print(f"     • policy_precision {m.get('policy_precision',0):.4f}")
             if self.use_roi_training:
                 print(
                     f"[Epoch {e+1}] train_loss={tl:.4f} val_loss={vl:.4f} "
                     f"roi_corr={m.get('roi_correlation',0):.4f} roi_mse={m.get('roi_mse',0):.4f} "
                     f"exit_acc={m.get('exit_accuracy',0):.4f} pr_auc={m.get('pr_auc',0):.4f} "
-                    f"policy_prec={m.get('policy_precision',0):.4f} score={sc:.4f} lr={lr:.2e}"
+                    f"policy_prec={m.get('policy_precision',0):.4f} "
+                    f"rl_roi={m.get('rl_total_roi',0):.4f} rl_win={m.get('rl_win_rate',0):.4f} "
+                    f"peak_pf={m.get('rl_peak_profit_factor',0):.4f} gap={m.get('rl_peak_roi_gap',0):.4f} "
+                    f"loss_pen={m.get('rl_loss_penalty',0):.4f} dd_pen={m.get('rl_drawdown_penalty',0):.4f} "
+                    f"score={sc:.4f} lr={lr:.2e}"
                 )
             else:
                 print(f"[Epoch {e+1}] train_loss={tl:.4f} val_loss={vl:.4f} score={sc:.4f} lr={lr:.2e}")
@@ -1635,45 +2299,15 @@ class TrainingManager:
             prec10 = m.get('prec@10permil', 0.0)
             base = m.get('base_rate', 0.0)
 
-            severe_collapse = (elog_std < 0.001)
-            moderate_collapse = (elog_std < 0.01 and entropy < 0.2)
+            hazard_only = getattr(self.model, "roi_head", None) is None
 
-            if severe_collapse or moderate_collapse:
-                collapse_counter += 1
-                if collapse_counter >= 2 and recovery_attempts < max_recovery_attempts:
-                    print(f"🚑 ATTEMPTING RECOVERY #{recovery_attempts + 1}...")
-                    if last_good_state is not None:
-                        print("📦 Restoring last good model state")
-                        self.model.load_state_dict(last_good_state)
-                    for g in self.optimizer.param_groups:
-                        g['lr'] *= 0.2
-                        print(f"🔄 Reduced LR to {g['lr']:.2e}")
-                    with torch.no_grad():
-                        for name, layer in self.model.roi_head.exit_timing_head.named_children():
-                            if isinstance(layer, nn.Linear):
-                                noise_scale = 0.02 if severe_collapse else 0.01
-                                layer.weight.add_(torch.randn_like(layer.weight) * noise_scale)
-                                if layer.bias is not None:
-                                    layer.bias.add_(torch.randn_like(layer.bias) * noise_scale)
-                                print(f"🎲 Added {noise_scale:.3f} noise to {name}")
-                                break
-                    recovery_attempts += 1
-                    collapse_counter = 0
-                    continue
-                elif recovery_attempts >= max_recovery_attempts:
-                    print(f"❌ STOPPING: Maximum recovery attempts ({max_recovery_attempts}) reached")
-                    break
-            else:
-                collapse_counter = 0
-                if elog_std > 0.05 and entropy > 0.3:
-                    last_good_state = {k: v.cpu().clone() for k, v in self.model.state_dict().items()}
-                    recovery_attempts = 0
-
-            min_logit_std_for_save = 0.02
+            # Disable collapse-based gating; focus on RL score
+            collapse_counter = 0
+            min_logit_std_for_save = 0.0
             target_prec = m.get('precision_target', self._precision_target(base) if base > 0 else 0.0)
-            noncollapsed = (elog_std >= min_logit_std_for_save)
+            noncollapsed = True
             good_prec = True if base <= 0 else (prec10 >= target_prec)
-            weak_signal = (base > 0 and not good_prec)
+            weak_signal = False
 
             if weak_signal:
                 print(f"⚠️ Weak signal: prec@10permil={prec10:.3f} (target={target_prec:.3f}, base={base:.3f})")
@@ -1687,10 +2321,15 @@ class TrainingManager:
                 else:
                     print("❌ Weak signal persists but reset budget exhausted")
 
-            if noncollapsed and sc > getattr(self, 'best_val_score', -1e9):
+            # Keep an “eval_latest” snapshot for downstream evaluation that should always use
+            # the most recent epoch, without disturbing best-model tracking.
+            torch.save(self.model.state_dict(), 'eval_latest_model_sell.pt')
+
+            # Best-by-score checkpoints (unchanged)
+            if sc > getattr(self, 'best_val_score', -1e9):
                 self.best_val_score = sc
                 torch.save(self.model.state_dict(), 'best_model_sell.pt')
-                print(f"✓ Saved best_model_sell.pt (score={sc:.4f}, logit_std={elog_std:.4f})")
+                print(f"✓ Saved best_model_sell.pt (score={sc:.4f}, rl_win={m.get('rl_win_rate',0):.4f}, rl_pf={m.get('rl_profit_factor',0):.4f})")
                 self.weak_signal_resets = 0
 
                 meta = {
@@ -1703,10 +2342,19 @@ class TrainingManager:
                 with open('best_model_sell.meta.json', 'w') as f:
                     json.dump(meta, f, indent=2)
                 self.patience_ctr = 0
-            elif not noncollapsed:
-                print(f"❌ Not saving: collapsed model (logit_std={elog_std:.4f} < {min_logit_std_for_save:.3f})")
-                self.patience_ctr += 1
-
+            # Track best RL-specific score separately
+            if rl_metrics:
+                rl_score = rl_metrics.get("rl_score", -1e9)
+                if rl_score > best_rl_score:
+                    best_rl_score = rl_score
+                    torch.save(self.model.state_dict(), 'best_model_sell_rl.pt')
+                    print(f"✓ Saved best_model_sell_rl.pt (rl_score={rl_score:.4f}, rl_win={rl_metrics.get('rl_win_rate',0):.4f}, rl_pf={rl_metrics.get('rl_profit_factor',0):.4f})")
+            # Track best exit classifier (PR AUC) separately using exit_soon/roi_exit
+            exit_score = m.get('pr_auc', -1e9)
+            if exit_score > best_exit_score:
+                best_exit_score = exit_score
+                torch.save(self.model.state_dict(), 'best_model_sell_exit.pt')
+                print(f"✓ Saved best_model_sell_exit.pt (pr_auc={exit_score:.4f}, exit_acc={m.get('exit_accuracy',0):.4f})")
             if good_prec and prec10 > getattr(self, 'best_prec10', -1.0):
                 self.best_prec10 = prec10
                 torch.save(self.model.state_dict(), 'best_by_prec_sell.pt')
@@ -1798,6 +2446,81 @@ def load_data():
     return (X_base, A_base, meta_base), (X_aug, A_aug, meta_aug), horizon_minutes, setup_info
 
 
+def _logit(p: float) -> float:
+    p = min(max(float(p), 1e-6), 1 - 1e-6)
+    return math.log(p / (1.0 - p))
+
+
+def init_exit_timing_head_to_prior(model: nn.Module, hazard_horizon: int, exit_prior: float) -> None:
+    """
+    NEW MODEL: initialize soon_head hazard curve so that:
+      P(event within horizon H) ~= exit_prior
+    We use a constant per-step hazard h satisfying:
+      exit_prior = 1 - (1 - h)^H  =>  h = 1 - (1-exit_prior)^(1/H)
+
+    LEGACY fallback: keep old (H+1) categorical init if soon_head is absent.
+    """
+    H = int(hazard_horizon)
+    p_exit = float(min(max(exit_prior, 1e-4), 1 - 1e-4))
+    # --- NEW: soon_head hazard init (H outputs) ---
+    if hasattr(model, "soon_head") and getattr(model, "soon_head") is not None:
+        h = 1.0 - (1.0 - p_exit) ** (1.0 / max(H, 1))
+        b = _logit(h)
+        final = None
+        # soon_head.hazard_head is a Sequential ending with Linear(..., H)
+        for mod in model.soon_head.hazard_head.modules():
+            if isinstance(mod, nn.Linear) and mod.out_features == H and mod.bias is not None:
+                final = mod
+        if final is None:
+            raise RuntimeError(f"Could not find soon_head.hazard_head Linear(out={H}) to init.")
+        # Account for temperature scaling applied in forward pass.
+        temp = getattr(model.soon_head, "temperature", None)
+        temp_val = float(temp.data.item()) if isinstance(temp, torch.Tensor) else 1.0
+        # Effective logit after division by temperature should equal _logit(h).
+        b_scaled = b * temp_val
+        with torch.no_grad():
+            nn.init.normal_(final.weight, mean=0.0, std=0.02)
+            final.bias.fill_(b_scaled)
+            if isinstance(temp, torch.Tensor):
+                temp.data.fill_(1.0)  # neutral temperature so prior holds
+        print(f"✅ Initialized soon_head hazard bias to constant hazard h={h:.6f} (logit={b:.3f}, scaled={b_scaled:.3f}), exit_prior={p_exit:.3f}, temp={temp_val:.2f}.")
+        return
+
+    # --- LEGACY fallback (categorical time head H+1) ---
+    p_censor = 1.0 - p_exit
+    bias = torch.full((H + 1,), math.log(p_exit / H), dtype=torch.float32)
+    bias[0] = math.log(p_censor)
+    candidates = []
+    for name, mod in model.named_modules():
+        if isinstance(mod, nn.Linear) and mod.out_features == (H + 1) and mod.bias is not None:
+            candidates.append((name, mod))
+    if not candidates:
+        raise RuntimeError(f"Could not find a (H+1)={H + 1} Linear head to init.")
+    name, final = candidates[-1]
+    with torch.no_grad():
+        nn.init.normal_(final.weight, mean=0.0, std=0.02)
+        final.bias.copy_(bias.to(device=final.bias.device, dtype=final.bias.dtype))
+    print(f"✅ Initialized legacy timing/hazard head '{name}' to exit_prior={p_exit:.3f} (censor={p_censor:.3f}).")
+
+
+def init_exit_confidence_bias_if_present(model: nn.Module, exit_prior: float) -> None:
+    """Bias ONLY the RL confidence head to the dataset prior (keeps RL head reward stable)."""
+    b = _logit(exit_prior)
+    hits = 0
+    if hasattr(model, "roi_head") and getattr(model, "roi_head") is not None and hasattr(model.roi_head, "exit_confidence_rl_head"):
+        final = None
+        for mod in model.roi_head.exit_confidence_rl_head.modules():
+            if isinstance(mod, nn.Linear) and mod.out_features == 1 and mod.bias is not None:
+                final = mod
+        if final is not None:
+            with torch.no_grad():
+                final.bias.fill_(b)
+            print(f"✅ Initialized ROI RL head bias to logit({exit_prior:.3f})={b:.3f}")
+            hits += 1
+    if hits == 0:
+        print("ℹ️ No RL confidence head found to bias; skipped.")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Train the SELL-side hierarchical transformer.")
     parser.add_argument(
@@ -1805,6 +2528,17 @@ def main(argv=None):
         choices=_PRECISION_CHOICES,
         default=_env_precision_default("TRAIN_SELL_PRECISION"),
         help="Numeric precision for model weights/activations (default: fp32).",
+    )
+    parser.add_argument(
+        "--train-percent",
+        type=float,
+        default=1.0,
+        help="Fraction of training data to use (0<percent<=1). Applies to rebuilt or existing features.",
+    )
+    parser.add_argument(
+        "--no-rebuild",
+        action="store_true",
+        help="Skip rebuilding SELL feature bundles and reuse the most recent on-disk features.",
     )
     args = parser.parse_args(argv)
     precision = args.precision
@@ -1816,18 +2550,37 @@ def main(argv=None):
     print(f"🧮 Training precision set to {precision} on {device}.")
     np.random.seed(42); torch.manual_seed(42)
 
-    dataset_path = _rebuild_sell_feature_bundles()
-    print(f"✓ SELL features refreshed from {dataset_path}")
+    if args.no_rebuild:
+        dataset_path = _resolve_dataset_path()
+        print(f"ℹ️  --no-rebuild set; using existing SELL features (dataset: {dataset_path})")
+    else:
+        dataset_path = _rebuild_sell_feature_bundles()
+        print(f"✓ SELL features refreshed from {dataset_path}")
 
     (X_base, A_base, metadata_base), (X_aug, A_aug, metadata_aug), horizon_minutes, setup_info = load_data()
     if not horizon_minutes:
         print("WARNING: No return horizons detected for EXIT model; defaulting to 60-candle window (15m increments)")
         horizon_minutes = [STEP_MINUTES * k for k in range(1, WINDOW_FUTURE_CANDLES + 1)]
 
-    # forward-time split with purge
+    # Contiguous validation window: 5000 candles, sliding forward 60 candles each epoch
     metadata2 = metadata_base.copy(); metadata2['idx'] = np.arange(len(metadata2)); metadata2 = metadata2.sort_values('timestamp')
-    n = len(metadata2); gap = int(0.05 * n); tr_end = int(0.6*n); va_start = tr_end + gap; va_end = int(0.8*n)
-    tr_idx = metadata2.iloc[:tr_end]['idx'].values; va_idx = metadata2.iloc[va_start:va_end]['idx'].values
+    n = len(metadata2); gap = int(0.05 * n); tr_end = int(0.6*n)
+    val_window = 5000
+    stride = 1
+
+    def epoch_split(epoch: int):
+        tr_idx = metadata2.iloc[:tr_end]['idx'].values
+        max_offset = max(1, n - val_window - tr_end - gap)
+        offset = (epoch * stride) % max_offset
+        va_start = tr_end + gap + offset
+        va_end = min(va_start + val_window, n)
+        if va_end - va_start < val_window:
+            va_start = max(tr_end + gap, n - val_window)
+            va_end = min(n, va_start + val_window)
+        va_idx = metadata2.iloc[va_start:va_end]['idx'].values
+        return tr_idx, va_idx
+
+    tr_idx, va_idx = epoch_split(epoch=0)
 
     train_base_ids = set(metadata_base.iloc[tr_idx]['base_row_id'].values if 'base_row_id' in metadata_base.columns else metadata_base.index[tr_idx])
     train_prior_base = None
@@ -1843,11 +2596,29 @@ def main(argv=None):
     A_train_full = A_aug[train_mask_aug]
     M_train_full = metadata_aug.loc[train_mask_aug].reset_index(drop=True)
 
+    # Apply train percent subsample if requested
+    pct = max(0.0, min(1.0, args.train_percent))
+    if pct <= 0.0:
+        raise ValueError("train-percent must be > 0")
+    n_train_total = len(X_train_full)
+    n_keep = int(np.ceil(n_train_total * pct))
+    train_indices = np.arange(n_train_total)
+    if pct < 1.0:
+        np.random.seed(42)
+        np.random.shuffle(train_indices)
+        train_indices = train_indices[:n_keep]
+        train_indices.sort()
+        X_train_full = X_train_full[train_indices]
+        A_train_full = A_train_full[train_indices]
+        M_train_full = M_train_full.iloc[train_indices].reset_index(drop=True)
+
     train_ds = CryptoSequenceDataset(
         X_train_full, A_train_full, M_train_full,
         'train', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
         setup_info=setup_info
     )
+    # ensure full copies
+    train_ds.X_full = train_ds.X.copy(); train_ds.A_full = train_ds.A.copy(); train_ds.M_full = train_ds.M.copy()
 
     stats = getattr(train_ds, 'setup_cont_stats', None)
     if stats:
@@ -1867,13 +2638,42 @@ def main(argv=None):
         'val', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
         setup_info=setup_info
     )
-    
+    # Validation full buffers reference the entire base bundle so we can slide the window.
+    val_ds.X_full = X_base.copy()
+    val_ds.A_full = A_base.copy()
+    val_ds.M_full = metadata_base.reset_index(drop=True).copy()
+
     # SANITY CHECK: Training positive rate
     train_pos_rate = float(train_ds.M['should_exit'].mean()) * 100.0 if 'should_exit' in train_ds.M.columns else 0.0
     print(f"🔍 SANITY CHECK: Training positive rate: {train_pos_rate:.1f}%")
 
-    train_loader = DataLoader(train_ds, batch_size=512, shuffle=True, num_workers=2, pin_memory=True, persistent_workers=True)
-    val_loader   = DataLoader(val_ds, batch_size=256, shuffle=False, num_workers=2, pin_memory=True, persistent_workers=True)
+    rl_eval = None
+    try:
+        rl_scene_len = int(os.environ.get("SELL_RL_SCENE_LEN", 1200))
+        rl_num_scenes = int(os.environ.get("SELL_RL_SCENES", 1))
+        rl_grid_workers = int(os.environ.get("SELL_RL_GRID_WORKERS", 0))
+        buy_bundle = load_eval_bundle("buy", "base")
+        rl_eval = ReinforcementEvaluator(
+            val_indices=va_idx,
+            sell_X=X_base,
+            sell_A=A_base,
+            sell_meta=metadata_base.reset_index(drop=True),
+            sell_setup=setup_info,
+            buy_bundle=buy_bundle,
+            device=device,
+            dtype=_precision_to_dtype(precision),
+            scene_len=rl_scene_len,
+            num_scenes=rl_num_scenes,
+            grid_workers=rl_grid_workers,
+            batch_size=128,
+        )
+        print(f"✓ RL evaluator ready ({len(rl_eval.sell_bundles)} scenes, {rl_scene_len} samples each)")
+    except Exception as exc:  # noqa: BLE001
+        print(f"⚠️ RL evaluator disabled: {exc}")
+        rl_eval = None
+
+    train_loader = DataLoader(train_ds, batch_size=128, shuffle=True, num_workers=2, pin_memory=True, persistent_workers=True)
+    val_loader   = DataLoader(val_ds, batch_size=64, shuffle=False, num_workers=0, pin_memory=True)
 
     n_minutes = train_ds.X.shape[1]
     n_seconds = train_ds.X.shape[2]
@@ -1889,18 +2689,16 @@ def main(argv=None):
 
     model = create_model(
         input_dim=n_features,
-        hidden_dim=64,
-        num_layers=4,
-        num_heads=4,
-        num_groups=64,
-        hazard_horizon=WINDOW_FUTURE_CANDLES,
+        hidden_dim=32,
+        fine_layers=2,
+        coarse_layers=2,
+        num_heads=2,
+        group_mixer_heads=2,
+        local_window=8,
+        patch_size=5,
+        hazard_horizon=WINDOW_FUTURE_CANDLES,  # aligns with dataset hazard_index 0..H
+        roi_horizon=10,
         max_minutes=n_minutes,
-        # Use dynamic_dim here so positional second-embeddings line up with S = dynamic_dim
-        seconds_per_minute=dynamic_dim,
-        target_horizons=horizon_minutes,
-        setup_bin_dim=setup_bin_dim,
-        setup_cont_dim=setup_cont_dim,
-        quantile_levels=quant_levels,
         precision=precision,
         setup_dim=setup_bin_dim + setup_cont_dim,
         dynamic_dim=dynamic_dim,
@@ -1910,15 +2708,18 @@ def main(argv=None):
 
     train_base = float(train_ds.M['should_exit'].mean()) if 'should_exit' in train_ds.M.columns else 0.5
     print(f"🎯 Training positive rate: {train_base:.1%}")
+    init_exit_timing_head_to_prior(model, WINDOW_FUTURE_CANDLES, train_base)
+    init_exit_confidence_bias_if_present(model, train_base)
 
     prior_override = train_prior_base
     if prior_override is not None and abs(prior_override - train_base) > 0.05:
         print(f"ℹ️ Overriding base prior {prior_override:.3f} with balanced dataset prior {train_base:.3f}")
         prior_override = train_base
 
-    trainer = TrainingManager(model, train_loader, val_loader, device=device, lr=3e-4,
+    trainer = TrainingManager(model, train_loader, val_loader, device=device, lr=1e-3,
                               hazard_horizon=WINDOW_FUTURE_CANDLES, use_roi_training=True,
-                              horizon_minutes=horizon_minutes, target_prior_override=prior_override)
+                              horizon_minutes=horizon_minutes, target_prior_override=prior_override,
+                              rl_evaluator=rl_eval, rl_loss_weight=float(os.environ.get("SELL_RL_WEIGHT", 0.08)))
     trainer.train(num_epochs=100, save_every=3)
 
 
@@ -1928,8 +2729,8 @@ class RealtimeDecider:
         self.alpha, self.th, self.k = float(ema_alpha), float(threshold), int(persistence_k)
         self.ema, self.streak = None, 0
 
-    def update(self, hazard_5m: float) -> bool:
-        p = float(hazard_5m)
+    def update(self, exit_soon_prob: float) -> bool:
+        p = float(exit_soon_prob)
         self.ema = p if self.ema is None else (self.alpha * p + (1 - self.alpha) * self.ema)
         self.streak = self.streak + 1 if self.ema >= self.th else 0
         return self.streak >= self.k

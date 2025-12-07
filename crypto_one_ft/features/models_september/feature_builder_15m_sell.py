@@ -22,7 +22,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from augmentation_config import ACTIVE_CONFIG
+from augmentation_config import SELL_CONFIG as ACTIVE_CONFIG
 from predictive_features import PREDICTIVE_COLUMNS, PredictiveFeatureGenerator
 
 DOCS_CANDIDATES = [
@@ -730,18 +730,26 @@ def apply_data_augmentation(
     roi_col: str,
     config=ACTIVE_CONFIG,
     enable: bool = True,
+    label_col: str = "should_exit_label",
 ) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
     """
-    Balanced oversampling by should_exit_label. Does not perturb ROI targets for exits.
+    Balanced oversampling by the provided label column.
+    For SELL we intentionally skip augmentation when AUGMENTATION_FACTOR <= 1
+    to avoid distorting the natural drawdown-heavy prior.
     """
-    if not enable or len(M) == 0:
+    if (not enable) or len(M) == 0:
         log("Skipping augmentation (disabled or empty dataset)")
+        return X, A, M
+
+    # Respect low augmentation factor: keep dataset prior untouched.
+    if getattr(config, "AUGMENTATION_FACTOR", 1.0) <= 1.0:
+        log("Skipping augmentation (AUGMENTATION_FACTOR <= 1)")
         return X, A, M
 
     rng = np.random.default_rng(24)
 
-    if "should_exit_label" in M.columns:
-        labels = M["should_exit_label"].astype(np.float32).values
+    if label_col in M.columns:
+        labels = M[label_col].astype(np.float32).values
     else:
         thr = float(config.PROFITABLE_THRESHOLD)
         roi_values = np.clip(M[roi_col].values.astype(np.float32), config.ROI_CLIP_MIN, config.ROI_CLIP_MAX)
@@ -828,9 +836,6 @@ def extract_sequences_from_new_kline(
     buy_meta: Optional[pd.DataFrame] = None
     ts_values = candles["timestamp"].to_numpy()
 
-    # Drawdown hazard: time to drop of bps
-    hazard = event_time_labels_drawdown(close_raw, hist, horizon, hold_minutes, bps)
-
     step_minutes = 15
     horizon_minutes_list = [step_minutes * k for k in range(1, horizon + 1)]
     total_sequences = len(candles) - min_total + 1
@@ -839,7 +844,7 @@ def extract_sequences_from_new_kline(
     A_list: List[np.ndarray] = []
     meta_records: List[Dict[str, object]] = []
 
-    thr_pct = float(ACTIVE_CONFIG.PROFITABLE_THRESHOLD)  # magnitude in percent
+    thr_pct = float(ACTIVE_CONFIG.PROFITABLE_THRESHOLD)  # magnitude in percent (drawdown magnitude)
 
     for seq_start in range(total_sequences):
         seq_end = seq_start + hist
@@ -1041,10 +1046,8 @@ def extract_sequences_from_new_kline(
         else:
             stability_minutes = int(stability_step * step_minutes)
 
-        # Hazard only active if label positive (keeps censoring consistent)
-        hazard_idx = int(hazard[seq_start]) if seq_start < len(hazard) else 0
-        if not should_exit:
-            hazard_idx = 0
+        # Hazard: align exactly with drawdown breach index (1..H), 0 if none.
+        hazard_idx = int(breach_idx) if should_exit else 0
 
         # Drawdown stats (positive numbers = percent drop magnitude)
         drawdowns = -future_returns_np
@@ -1086,6 +1089,8 @@ def extract_sequences_from_new_kline(
             "liquidity": float(volume_raw[seq_end - 1]),
             "hazard_event_index_30m": hazard_idx,
             "hazard_event_index_window": hazard_idx,
+            "drawdown_breach_idx": int(breach_idx),
+            "drawdown_breach_minutes": int(breach_idx * step_minutes),
             "entry_price": float(current_price),
             "linked_buy_row_id": int(linked_buy_row),
             "linked_buy_timestamp": cur_ts if pd.notna(cur_ts) else pd.NaT,
@@ -1102,7 +1107,8 @@ def extract_sequences_from_new_kline(
             "max_future_return_pct": float(np.max(future_returns_np) if future_returns_np.size else 0.0),
 
             # Use swing-based profit-taking as primary exit label; keep drawdown separately
-            "should_exit_label": bool(swing_should_exit),
+            # Primary exit label = drawdown breach; swing label kept for analysis only
+            "should_exit_label": bool(should_exit),
             "drawdown_should_exit_label": bool(should_exit),
             "swing_should_exit_label": bool(swing_should_exit),
             "swing_exit_return_pct": float(swing_exit_return),
@@ -1240,7 +1246,9 @@ def main() -> None:
     X_base, A_base, M_base = X, A, M.copy()
     if enable_aug:
         log("Applying balanced augmentation for sell dataset (label-driven)...")
-        X_aug, A_aug, M_aug = apply_data_augmentation(X_base, A_base, M_base, roi_col, ACTIVE_CONFIG, True)
+        X_aug, A_aug, M_aug = apply_data_augmentation(
+            X_base, A_base, M_base, roi_col, ACTIVE_CONFIG, True, label_col="drawdown_should_exit_label"
+        )
     else:
         log("Augmentation disabled")
         X_aug, A_aug, M_aug = X_base, A_base, M_base
