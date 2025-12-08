@@ -31,8 +31,8 @@ WINDOW_HISTORY_CANDLES = 60
 WINDOW_FUTURE_CANDLES = 60
 STEP_MINUTES = 15
 
-BUY_MODEL_HIDDEN_DIM = 64
-BUY_MODEL_NUM_LAYERS = 5
+BUY_MODEL_HIDDEN_DIM = 16
+BUY_MODEL_NUM_LAYERS = 2
 BUY_MODEL_NUM_HEADS = 4
 BUY_MODEL_NUM_GROUPS = 32
 ROOT_DIR = Path(__file__).resolve().parent
@@ -473,6 +473,9 @@ class CryptoSequenceDataset(Dataset):
         a = torch.nan_to_num(a, nan=0.1, posinf=10.0, neginf=0.1)
         if x_future is not None:
             x_future = torch.nan_to_num(x_future, nan=0.0, posinf=1e10, neginf=-1e10)
+        else:
+            # Use empty tensor so DataLoader collate works; model ignores zero-length future
+            x_future = torch.tensor([], dtype=torch.float32)
 
         rank_t = {c: torch.tensor([self.rank_arrs[c][idx]], dtype=torch.float32)  # single precision
                   for c in self.target_cols['ranking_scores']}
@@ -710,8 +713,8 @@ class ROIOptimizedLoss(nn.Module):
     def __init__(
         self,
         roi_horizon=1,
-        w_roi=1.0,
-        w_entry=0.5,
+        w_roi=0.0,
+        w_entry=1.0,
         w_risk=0.2,
         w_confidence=0.0,
         w_setup=0.0,
@@ -732,6 +735,9 @@ class ROIOptimizedLoss(nn.Module):
         focal_adapt_rate=0.4,
         focal_recall_target=0.55,
         focal_posrate_target=0.25,
+        tversky_alpha: float = 0.7,
+        tversky_beta: float = 0.3,
+        tversky_gamma: float = 1.50,
     ):
         super().__init__()
         self.roi_horizon = roi_horizon
@@ -757,9 +763,14 @@ class ROIOptimizedLoss(nn.Module):
         self._posrate_target = float(focal_posrate_target)
         self._ema_recall = None
         self._ema_posrate = None
+        # Balanced precision/recall control (Focal Tversky)
+        self.tversky_alpha = float(tversky_alpha)  # FP weight (precision)
+        self.tversky_beta = float(tversky_beta)    # FN weight (recall)
+        self.tversky_gamma = float(tversky_gamma)  # focal exponent
 
-        # Imbalance handling for entry classification
+        # Imbalance handling for entry classification (precision-leaning via base-rate clamp)
         eps = 1e-6
+        base_rate = float(np.clip(base_rate, 0.10, 0.30))
         self.register_buffer(
             "pos_weight", torch.tensor([(1.0 - base_rate) / max(base_rate, eps)], dtype=torch.float32)
         )
@@ -810,31 +821,29 @@ class ROIOptimizedLoss(nn.Module):
         return huber
     
     def entry_timing_loss(self, entry_confidence, should_enter):
-        """Recall-focused focal loss that up-weights positive buy signals"""
+        """
+        Balanced focal entry loss:
+        - BCE with modest class weighting for calibration
+        - Focal Tversky term to penalise FP and FN simultaneously (precision + recall)
+        """
         target = should_enter.to(dtype=entry_confidence.dtype, device=entry_confidence.device)
-        
-        # Ensure target shape matches entry_confidence shape
         if target.dim() != entry_confidence.dim():
             target = target.view_as(entry_confidence)
-        
-        # Use dataset prior to emphasise recall of rare buy targets
-        pos_weight = self.pos_weight.to(entry_confidence.device, entry_confidence.dtype)
-        alpha_pos = torch.clamp(pos_weight / (pos_weight + 1.0), min=0.6, max=0.95)
-        alpha = float(alpha_pos.item())  # keep scalar for torch.where
-        gamma = float(self._gamma)
 
+        pos_weight = self.pos_weight.to(entry_confidence.device, entry_confidence.dtype)
         bce = F.binary_cross_entropy_with_logits(
-            entry_confidence, target, reduction='none', pos_weight=pos_weight
+            entry_confidence, target, reduction='mean', pos_weight=pos_weight
         )
-        p_t = torch.where(target == 1, torch.sigmoid(entry_confidence), 
-                         1 - torch.sigmoid(entry_confidence))
-        
-        # Focal loss components
-        focal_weight = (1 - p_t) ** gamma  # Focus on hard examples
-        alpha_weight = torch.where(target == 1, alpha, 1 - alpha)  # Class balancing
-        
-        focal_loss = (alpha_weight * focal_weight * bce).mean()
-        return focal_loss
+
+        probs = torch.sigmoid(entry_confidence)
+        tp = (probs * target).sum()
+        fp = (probs * (1 - target)).sum()
+        fn = ((1 - probs) * target).sum()
+        denom = tp + self.tversky_alpha * fp + self.tversky_beta * fn + 1e-8
+        tversky = tp / denom
+        focal_tversky = (1.0 - tversky) ** self.tversky_gamma
+
+        return 0.5 * bce + 0.5 * focal_tversky
     
     def risk_assessment_loss(self, risk_logits, actual_negative):
         """BCE with logits for predicting probability of negative ROI"""
@@ -1038,8 +1047,9 @@ class ROIOptimizedLoss(nn.Module):
             z = predictions['roi_entry_confidence']
             var = torch.var(z)
             probs = torch.sigmoid(z)
+            probs = torch.clamp(probs, 1e-6, 1 - 1e-6)  # prevent log(0) → NaN
             entropy = -torch.mean(
-                probs * torch.log(probs + 1e-8) + (1 - probs) * torch.log(1 - probs + 1e-8)
+                probs * torch.log(probs) + (1 - probs) * torch.log(1 - probs)
             )
 
             # Stronger anti-collapse regularizers (mirrors sell-side)
@@ -1075,7 +1085,6 @@ class ROIOptimizedLoss(nn.Module):
 class TrainingManager:
     def __init__(self, model, train_loader, val_loader, device='cuda', lr=3e-4,
                  hazard_horizon=30, use_roi_training=True, horizon_minutes=None,
-                 target_prior_override=None,
                  context_minutes: int | None = None,
                  future_minutes: int = 0,
                  bidir_train_minutes: bool = False,
@@ -1103,7 +1112,7 @@ class TrainingManager:
         self.device = device
         self.H = int(hazard_horizon)
         self.use_roi_training = use_roi_training
-        self.setup_warmup_epochs = 3
+        self.setup_warmup_epochs = 0
         self.setup_phase_active = False
 
         # Give entry head zero weight decay and higher LR to prevent shrinking
@@ -1155,10 +1164,6 @@ class TrainingManager:
                     target_prior = float(train_dataset.M['should_enter'].mean())
                     print(f"Computed training prior for batch regularizer: {target_prior:.3f}")
 
-            if target_prior_override is not None:
-                target_prior = float(target_prior_override)
-                print(f"Overriding training prior with base distribution: {target_prior:.3f}")
-            
             if roi_train is not None:
                 roi_mu = float(np.mean(roi_train))
                 roi_sigma = float(np.std(roi_train) + 1e-8)
@@ -1183,9 +1188,9 @@ class TrainingManager:
             # Aligning base_rate with the actual prior restores a sensible
             # pos_weight (~1×) and lets the classifier spread probabilities.
             if target_prior is not None:
-                base_rate_for_loss = float(max(min(target_prior, 0.999), 1e-4))
+                base_rate_for_loss = float(np.clip(target_prior, 0.10, 0.30))
             else:
-                base_rate_for_loss = float(max(min(train_dataset.M['should_enter'].mean(), 0.999), 1e-4))
+                base_rate_for_loss = float(np.clip(train_dataset.M['should_enter'].mean(), 0.10, 0.30))
             print(f"ROI loss base_rate set to {base_rate_for_loss:.3f} (pos_weight={(1-base_rate_for_loss)/base_rate_for_loss:.2f})")
                 
             # Create loss function based on whether we have ROI statistics
@@ -1193,8 +1198,8 @@ class TrainingManager:
             if roi_values:
                 self.loss_fn = ROIOptimizedLoss(
                     roi_horizon=1,
-                    w_roi=1.0,
-                    w_entry=0.5,
+                    w_roi=0.0,
+                    w_entry=1.0,
                     w_risk=0.2,
                     w_confidence=0.0,
                     roi_mu=roi_mu,
@@ -1211,8 +1216,8 @@ class TrainingManager:
                 print("Warning: Could not compute dataset ROI stats, falling back to batch-level")
                 self.loss_fn = ROIOptimizedLoss(
                     roi_horizon=1,
-                    w_roi=1.0,
-                    w_entry=0.5,
+                    w_roi=0.0,
+                    w_entry=1.0,
                     w_risk=0.2,
                     w_confidence=0.0,
                     target_prior=target_prior,
@@ -1327,6 +1332,26 @@ class TrainingManager:
         for g in self.optimizer.param_groups: g['lr'] = lr
         return lr
 
+    @staticmethod
+    def _build_future_mask(ctx_minutes: int, fut_minutes: int, seconds: int, device, dtype):
+        """
+        Create a flat attention mask that:
+        - Keeps context tokens strictly causal (no peeking at future minutes).
+        - Allows future tokens to see the full sequence (bidirectional) so they can learn with teacher forcing.
+        The mask is additive (0 allowed, -inf blocked) to match the flat-attention codepath.
+        """
+        ctx_tokens = ctx_minutes * seconds
+        fut_tokens = fut_minutes * seconds
+        total = ctx_tokens + fut_tokens
+        mask = torch.zeros((total, total), device=device, dtype=dtype)
+        if ctx_tokens > 0:
+            causal = torch.triu(torch.ones((ctx_tokens, ctx_tokens), device=device, dtype=dtype), diagonal=1)
+            mask[:ctx_tokens, :ctx_tokens] = causal * float("-inf")
+            if fut_tokens > 0:
+                mask[:ctx_tokens, ctx_tokens:] = float("-inf")
+        # Future rows remain zero (fully bidirectional)
+        return mask
+
     def train_epoch(self, epoch):
         self.model.train()
 
@@ -1369,7 +1394,8 @@ class TrainingManager:
             seq = batch['sequence'].to(self.device, dtype=model_dtype)          # [B, T, F] - match model dtype
             att = batch['attention_weights'].to(self.device, dtype=model_dtype) # [B, T] - match model dtype
             fut = batch.get('future_sequence')
-            fut = fut.to(self.device, dtype=model_dtype) if fut is not None else None
+            # Disable future concat for stability (train/infer symmetry)
+            fut = None
             ids = torch.tensor(batch['mint_id'], device=self.device, dtype=torch.long)
             
             # OPTIONAL: Add tiny train-time jitter to break duplicate ties
@@ -1417,6 +1443,15 @@ class TrainingManager:
 
             self.optimizer.zero_grad()
             ctx_minutes = self.context_minutes or seq.shape[1]
+            attn_mask_flat = None
+            if fut is not None and fut.numel() > 0:
+                attn_mask_flat = self._build_future_mask(
+                    ctx_minutes,
+                    fut.shape[1],
+                    seq.shape[2] if seq.dim() >= 3 else 1,
+                    device=self.device,
+                    dtype=model_dtype,
+                )
             out = self.model(
                 seq,
                 x_future=fut,
@@ -1425,7 +1460,7 @@ class TrainingManager:
                 context_minutes=ctx_minutes,
                 bidir_minutes=self.bidir_train_minutes,
                 bidir_seconds=self.bidir_train_seconds,
-                attn_mask_flat=None,
+                attn_mask_flat=attn_mask_flat,
             )
             loss, parts = self.loss_fn(out['predictions'], targets, batch, epoch=epoch)
             if torch.isnan(loss) or torch.isinf(loss): continue
@@ -1440,7 +1475,16 @@ class TrainingManager:
                         # Skip this batch to let the reset take effect
                         continue
             loss.backward(); nn.utils.clip_grad_norm_(self.model.parameters(), 0.5)
+            # Guard against NaN/Inf gradients
+            for p in self.model.parameters():
+                if p.grad is not None:
+                    if torch.isnan(p.grad).any() or torch.isinf(p.grad).any():
+                        p.grad = torch.nan_to_num(p.grad, nan=0.0, posinf=0.0, neginf=0.0)
             self.optimizer.step()
+            # Guard against NaN/Inf parameters after step
+            for p in self.model.parameters():
+                if torch.isnan(p).any() or torch.isinf(p).any():
+                    p.data = torch.nan_to_num(p.data, nan=0.0, posinf=0.0, neginf=0.0)
 
             total += float(loss.item()); batches += 1
             if b < 10 or b % 50 == 0:
@@ -1470,6 +1514,8 @@ class TrainingManager:
                 att = batch['attention_weights'].to(self.device, dtype=model_dtype)
                 fut = batch.get('future_sequence')
                 fut = fut.to(self.device, dtype=model_dtype) if fut is not None else None
+                if fut is not None and fut.numel() == 0:
+                    fut = None
                 ids = torch.tensor(batch['mint_id'], device=self.device, dtype=torch.long)
                 targets = {}
                 
@@ -1693,10 +1739,13 @@ class TrainingManager:
                 else:
                     metrics['policy_precision'] = 0.0
             
-            # CRITICAL FIX: Include precision@10permil in validation score
-            prec_10_permil = metrics.get('prec@10permil', 0.0)  # Get computed precision
-            score = 0.6 * roi_corr + 0.4 * prec_10_permil - 0.05 * np.sqrt(max(roi_mse, 1e-12))
-            metrics['val_score'] = score
+            # Balanced precision/recall validation score (F1 at 0.5 plus tail precision)
+            precision_050 = metrics.get('precision@050', 0.0)
+            recall_050 = metrics.get('recall@050', 0.0)
+            f1_050 = (2 * precision_050 * recall_050) / (precision_050 + recall_050 + 1e-8)
+            tail_prec = metrics.get('precision_q990', 0.0)
+            metrics['f1@050'] = f1_050
+            metrics['val_score'] = 0.7 * f1_050 + 0.3 * tail_prec
         else:
             # Traditional hazard-based metrics
             p1 = np.concatenate(p1_list); y1 = np.concatenate(y1_list)
@@ -1729,13 +1778,16 @@ class TrainingManager:
                 roi_pred_std = m.get('roi_pred_std', 0)
                 val_prec = m.get('precision@050', float("nan"))
                 val_recall = m.get('recall@050', float("nan"))
+                val_f1 = m.get('f1@050', float("nan"))
+                tail_prec = m.get('precision_q990', float("nan"))
                 pred_rate = m.get('pred_pos_rate', float("nan"))
                 focal_gamma = m.get('focal_gamma', getattr(self.loss_fn, "focal_gamma", float("nan")))
                 print(
                     f"[Epoch {e+1}] train_loss={tl:.4f} val_loss={vl:.4f} "
-                    f"roi_corr={roi_corr:.4f} roi_mse={roi_mse:.4f} entry_acc={entry_acc:.4f} "
-                    f"val_prec@0.5={val_prec:.3f} val_recall@0.5={val_recall:.3f} pred_rate@0.5={pred_rate*100:.2f}% "
-                    f"gamma={focal_gamma:.3f} roi_pred_mean={roi_pred_mean:.3f} roi_pred_std={roi_pred_std:.3f} "
+                    f"prec@0.5={val_prec:.3f} rec@0.5={val_recall:.3f} f1@0.5={val_f1:.3f} "
+                    f"tail_prec_q990={tail_prec:.3f} pred_rate@0.5={pred_rate*100:.2f}% "
+                    f"gamma={focal_gamma:.3f} roi_corr={roi_corr:.4f} roi_mse={roi_mse:.4f} "
+                    f"roi_pred_mean={roi_pred_mean:.3f} roi_pred_std={roi_pred_std:.3f} "
                     f"score={sc:.4f} lr={lr:.2e}"
                 )
             else:
@@ -2012,8 +2064,8 @@ def main(argv=None):
         "--bidir-train-minutes",
         dest="bidir_train_minutes",
         action="store_true",
-        default=True,
-        help="Use bidirectional attention across minutes during training (default: enabled; inference stays causal).",
+        default=False,
+        help="Use bidirectional attention across minutes during training (default: disabled to match causal inference).",
     )
     parser.add_argument(
         "--no-bidir-train-minutes",
@@ -2025,8 +2077,8 @@ def main(argv=None):
         "--bidir-train-seconds",
         dest="bidir_train_seconds",
         action="store_true",
-        default=True,
-        help="Use bidirectional attention within minutes during training (default: enabled).",
+        default=False,
+        help="Use bidirectional attention within minutes during training (default: disabled to match causal inference).",
     )
     parser.add_argument(
         "--no-bidir-train-seconds",
@@ -2057,6 +2109,11 @@ def main(argv=None):
         "--no-rebuild",
         action="store_true",
         help="Skip rebuilding feature bundles; use previously saved datasets.",
+    )
+    parser.add_argument(
+        "--balanced",
+        action="store_true",
+        help="Force a 50/50 positive/negative split in the training set via resampling.",
     )
     args = parser.parse_args(argv)
     precision = args.precision
@@ -2125,6 +2182,30 @@ def main(argv=None):
         'train', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
         setup_info=setup_info, entry_target=entry_target, context_minutes=ctx_minutes, F=F_train_full
     )
+    if args.balanced:
+        pos_idx = np.flatnonzero(train_ds.M['should_enter'] >= 0.5)
+        neg_idx = np.flatnonzero(train_ds.M['should_enter'] < 0.5)
+        if len(pos_idx) == 0 or len(neg_idx) == 0:
+            print("⚠️  Cannot balance: insufficient class diversity in training set.")
+        else:
+            target = max(len(pos_idx), len(neg_idx))
+            sel_pos = np.random.choice(pos_idx, size=target, replace=len(pos_idx) < target)
+            sel_neg = np.random.choice(neg_idx, size=target, replace=len(neg_idx) < target)
+            new_idx = np.concatenate([sel_pos, sel_neg])
+            np.random.shuffle(new_idx)
+            train_ds.X = train_ds.X[new_idx]
+            train_ds.A = train_ds.A[new_idx]
+            if train_ds.F is not None:
+                train_ds.F = train_ds.F[new_idx]
+            train_ds.M = train_ds.M.iloc[new_idx].reset_index(drop=True)
+            train_ds.hazard_index = train_ds.M[train_ds.hazard_col].astype(np.int64).values
+            if train_ds.setup_bin_targets is not None:
+                train_ds.setup_bin_targets = train_ds.setup_bin_targets[new_idx]
+            if train_ds.setup_cont_targets is not None:
+                train_ds.setup_cont_targets = train_ds.setup_cont_targets[new_idx]
+            print(f"✓ Balanced train set to 50/50 → {len(train_ds.M)} samples "
+                  f"(pos={int((train_ds.M['should_enter']>=0.5).sum())}, "
+                  f"neg={int((train_ds.M['should_enter']<0.5).sum())})")
 
     stats = getattr(train_ds, 'setup_cont_stats', None)
     if stats:
@@ -2139,7 +2220,8 @@ def main(argv=None):
         except Exception as exc:  # noqa: BLE001
             print(f"⚠️ Failed to update {info_path}: {exc}")
 
-    F_val = F_base[val_idx] if F_base is not None else None
+    # Validation/inference should not see future tokens; keep it causal
+    F_val = None
     val_ds   = CryptoSequenceDataset(
         X_base[val_idx], A_base[val_idx], metadata_base.iloc[val_idx].reset_index(drop=True),
         'val', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
@@ -2152,8 +2234,9 @@ def main(argv=None):
     if train_pos_rate > 30:
         print(f"⚠️ WARNING: Training positive rate {train_pos_rate:.1f}% is very high - consider removing pos_weight")
     # Reduced batch sizes for hierarchical attention to avoid GPU memory issues  
-    train_loader = DataLoader(train_ds, batch_size=256, shuffle=True, num_workers=2, pin_memory=True, persistent_workers=True)
-    val_loader   = DataLoader(val_ds, batch_size=128, shuffle=False, num_workers=2, pin_memory=True, persistent_workers=True)
+    # Use single-worker loaders to avoid worker crashes with variable-length future tensors
+    train_loader = DataLoader(train_ds, batch_size=256, shuffle=True, num_workers=0, pin_memory=False, persistent_workers=False)
+    val_loader   = DataLoader(val_ds, batch_size=128, shuffle=False, num_workers=0, pin_memory=False, persistent_workers=False)
 
     # X.shape is now [N, M, S, F] so features are at index 3
     n_minutes = train_ds.X.shape[1]
@@ -2197,7 +2280,6 @@ def main(argv=None):
         hazard_horizon=WINDOW_FUTURE_CANDLES,
         use_roi_training=True,
         horizon_minutes=horizon_minutes,
-        target_prior_override=train_prior_base,
         context_minutes=ctx_minutes,
         future_minutes=fut_minutes,
         bidir_train_minutes=args.bidir_train_minutes,

@@ -315,7 +315,11 @@ def prepare_new_kline_dataframe(
 
 
 def normalize_new_kline_features(candles: pd.DataFrame) -> pd.DataFrame:
+    """
+    Robust MAD-based normalization with wider clipping range to preserve extremes.
+    """
     candles = candles.copy()
+    CLIP = 30.0  # widen from the previous ±10 range
     for col in NEW_KLINE_NUMERIC_COLUMNS:
         values = candles[col].astype(np.float32).values
         if np.all(np.isnan(values)):
@@ -341,7 +345,7 @@ def normalize_new_kline_features(candles: pd.DataFrame) -> pd.DataFrame:
         mad = np.nanmedian(np.abs(finite - med))
         scale = max(1.4826 * mad, 1e-6)
         norm = (series - med) / scale
-        candles[col] = np.clip(np.nan_to_num(norm, nan=0.0, posinf=0.0, neginf=0.0), -10.0, 10.0)
+        candles[col] = np.clip(np.nan_to_num(norm, nan=0.0, posinf=0.0, neginf=0.0), -CLIP, CLIP)
 
     return candles
 
