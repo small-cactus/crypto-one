@@ -822,13 +822,14 @@ def apply_data_augmentation(
     roi_col: str,
     config=ACTIVE_CONFIG,
     enable: bool = True,
-) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
+    F: Optional[np.ndarray] = None,
+) -> Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], pd.DataFrame]:
     """
     Balanced oversampling by should_exit_label. Does not perturb ROI targets for exits.
     """
     if not enable or len(M) == 0:
         log("Skipping augmentation (disabled or empty dataset)")
-        return X, A, M
+        return X, A, None, M
 
     rng = np.random.default_rng(24)
 
@@ -843,7 +844,7 @@ def apply_data_augmentation(
     neg_idx = np.where(labels <= 0.5)[0]
     if len(pos_idx) == 0 or len(neg_idx) == 0:
         log("Cannot balance dataset (need both positive and negative samples)")
-        return X, A, M
+        return X, A, None, M
 
     target_total = int(math.ceil(len(M) * config.AUGMENTATION_FACTOR))
     target_pos = int(round(target_total * config.TARGET_POSITIVE_RATIO))
@@ -854,7 +855,7 @@ def apply_data_augmentation(
 
     if add_pos == 0 and add_neg == 0:
         log("Dataset already balanced; no augmentation performed")
-        return X, A, M
+        return X, A, None, M
 
     aug_indices: List[int] = []
     if add_pos:
@@ -864,6 +865,7 @@ def apply_data_augmentation(
 
     noise_scale = config.FEATURE_NOISE_STD / 100.0
     aug_X, aug_A, aug_meta = [], [], []
+    aug_F: List[np.ndarray] = []
 
     for idx in aug_indices:
         x_aug = X[idx].copy()
@@ -876,17 +878,23 @@ def apply_data_augmentation(
 
         aug_X.append(x_aug)
         aug_A.append(A[idx].copy())
+        aug_F.append(F[idx].copy() if F is not None else None)
         aug_meta.append(meta)
 
     if not aug_X:
         log("No augmented rows created after sampling")
-        return X, A, M
+        return X, A, F, M
 
     X_new = np.concatenate([X, np.stack(aug_X)], axis=0)
     A_new = np.concatenate([A, np.stack(aug_A)], axis=0)
+    if F is not None:
+        valid_aug_f = [f for f in aug_F if f is not None]
+        F_new = np.concatenate([F, np.stack(valid_aug_f)], axis=0) if valid_aug_f else F
+    else:
+        F_new = None
     M_new = pd.concat([M, pd.DataFrame(aug_meta)], ignore_index=True)
     log(f"Augmented dataset size: {len(M)} -> {len(M_new)}")
-    return X_new, A_new, M_new
+    return X_new, A_new, F_new, M_new
 
 
 def extract_sequences_from_new_kline(
@@ -898,7 +906,7 @@ def extract_sequences_from_new_kline(
     bps: int,
     *,
     feature_tensor: Optional[np.ndarray] = None,
-) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, pd.DataFrame]:
     hist = max(hist_candles, NEW_HISTORY_CANDLES)
     horizon = max(horizon_candles, NEW_FUTURE_CANDLES)
     min_total = hist + horizon
@@ -908,6 +916,7 @@ def extract_sequences_from_new_kline(
         return (
             np.zeros((0, hist, n_scales, len(NEW_KLINE_NUMERIC_COLUMNS) + 1), dtype=np.float32),
             np.zeros((0, hist, 1), dtype=np.float32),
+            np.zeros((0, horizon, n_scales, len(NEW_KLINE_NUMERIC_COLUMNS)), dtype=np.float32),
             pd.DataFrame(),
         )
 
@@ -935,6 +944,7 @@ def extract_sequences_from_new_kline(
     total_sequences = len(candles) - min_total + 1
 
     X_list: List[np.ndarray] = []
+    F_list: List[np.ndarray] = []
     A_list: List[np.ndarray] = []
     meta_records: List[Dict[str, object]] = []
 
@@ -977,6 +987,7 @@ def extract_sequences_from_new_kline(
         entry_indicator[-1, 0, 0] = 1.0
 
         seq_tensor = np.concatenate([seq_features, entry_indicator], axis=2)  # [hist, S, F+1]
+        future_features = feature_tensor[seq_end:future_end]  # [horizon, S, F]
 
         # Simple recency attention prior
         attn = np.full(hist, ATTN_BASE_WEIGHT, dtype=np.float32)
@@ -1252,6 +1263,7 @@ def extract_sequences_from_new_kline(
             meta[f"setup_cont_{col_name}"] = float(value)
 
         X_list.append(seq_tensor)
+        F_list.append(future_features)
         A_list.append(attn)
         meta_records.append(meta)
 
@@ -1259,13 +1271,15 @@ def extract_sequences_from_new_kline(
         return (
             np.zeros((0, hist, n_scales, len(NEW_KLINE_NUMERIC_COLUMNS) + 1), dtype=np.float32),
             np.zeros((0, hist, 1), dtype=np.float32),
+            np.zeros((0, horizon, n_scales, len(NEW_KLINE_NUMERIC_COLUMNS)), dtype=np.float32),
             pd.DataFrame(),
         )
 
     X = np.stack(X_list).astype(np.float32)
+    F = np.stack(F_list).astype(np.float32)
     A = np.stack(A_list).astype(np.float32)[:, :, None]
     M = pd.DataFrame(meta_records)
-    return X, A, M
+    return X, A, F, M
 
 
 def parse_args() -> argparse.Namespace:
@@ -1315,7 +1329,7 @@ def main() -> None:
     feature_tensor, scale_order = build_multiscale_feature_tensor(candles, raw_df, predictive_gen)
     log(f"Multiscale features built with scales={scale_order}; tensor shape={feature_tensor.shape}")
 
-    X, A, M = extract_sequences_from_new_kline(
+    X, A, F, M = extract_sequences_from_new_kline(
         candles=candles,
         hist_candles=args.hist,
         horizon_candles=args.horizon,
@@ -1342,20 +1356,24 @@ def main() -> None:
         roi_col = "stability_exit_return_pct"
     enable_aug = args.augment or (not args.no_augment and len(M) > 0)
 
-    X_base, A_base, M_base = X, A, M.copy()
+    X_base, A_base, F_base, M_base = X, A, F, M.copy()
     if enable_aug:
         log("Applying balanced augmentation for sell dataset (label-driven)...")
-        X_aug, A_aug, M_aug = apply_data_augmentation(X_base, A_base, M_base, roi_col, ACTIVE_CONFIG, True)
+        X_aug, A_aug, F_aug, M_aug = apply_data_augmentation(
+            X_base, A_base, M_base, roi_col, ACTIVE_CONFIG, True, F=F_base
+        )
     else:
         log("Augmentation disabled")
-        X_aug, A_aug, M_aug = X_base, A_base, M_base
+        X_aug, A_aug, F_aug, M_aug = X_base, A_base, F_base, M_base
 
     np.save(out_dir / "sequence_features_15m_sell_base.npy", X_base)
     np.save(out_dir / "attention_weights_15m_sell_base.npy", A_base)
+    np.save(out_dir / "sequence_future_15m_sell_base.npy", F_base)
     M_base.to_parquet(out_dir / "sequence_metadata_15m_sell_base.parquet", index=False)
 
     np.save(out_dir / "sequence_features_15m_sell.npy", X_aug)
     np.save(out_dir / "attention_weights_15m_sell.npy", A_aug)
+    np.save(out_dir / "sequence_future_15m_sell.npy", F_aug)
     M_aug.to_parquet(out_dir / "sequence_metadata_15m_sell.parquet", index=False)
 
     setup_info = {
@@ -1372,8 +1390,8 @@ def main() -> None:
     with open(out_dir / "setup_vector_info_sell.json", "w", encoding="utf-8") as fh:
         json.dump(setup_info, fh, indent=2)
 
-    log(f"Saved base sell dataset: X{X_base.shape}, A{A_base.shape}, M={len(M_base)}")
-    log(f"Saved augmented sell dataset: X{X_aug.shape}, A{A_aug.shape}, M={len(M_aug)}")
+    log(f"Saved base sell dataset: X{X_base.shape}, A{A_base.shape}, F{F_base.shape}, M={len(M_base)}")
+    log(f"Saved augmented sell dataset: X{X_aug.shape}, A{A_aug.shape}, F{F_aug.shape}, M={len(M_aug)}")
     log("Sell feature building complete.")
 
 

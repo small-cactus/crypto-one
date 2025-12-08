@@ -399,10 +399,15 @@ class Predictions:
     metadata: pd.DataFrame
     expected_roi: np.ndarray
     confidence: np.ndarray
+    logits: np.ndarray
     bundle: Bundle
     extras: Dict[str, np.ndarray]
     row_lookup: Dict[int, int]
     row_ids: np.ndarray
+
+    def as_pandas(self) -> pd.DataFrame:
+        """Return predictions merged with metadata for convenience."""
+        return _predictions_to_dataframe(self)
 
 
 @dataclass(frozen=True)
@@ -823,6 +828,7 @@ def _build_predictions_from_bundle(bundle: Bundle, outputs: Dict[str, np.ndarray
         metadata=metadata,
         expected_roi=expected_roi,
         confidence=confidence,
+        logits=logits,
         bundle=sorted_bundle,
         extras=extras,
         row_lookup=row_lookup,
@@ -982,17 +988,51 @@ def rank_buy_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opti
     raw_df = raw_df.tail(rows_used).reset_index(drop=True)
     print(f"  • Using {rows_used:,}/{rows_total:,} rows ({pct:.1f}% slice)")
 
-    total_steps = 2 + len(checkpoints)
+    total_steps = 3 + len(checkpoints)
     stage = ProgressStage(1, total_steps, "Rank BUY checkpoints")
     stage.start("building BUY features")
     buy_bundle, _, _ = build_mode_bundle(raw_df, fb_buy, "buy", match_trading=bool(getattr(args, "experiment4", False)))
+
+    # Build SELL bundle once (inference per buy checkpoint as requested)
+    import feature_builder_15m_sell as fb_sell  # noqa: WPF001
+    stage.update(completed=1, total=stage.total, detail="building SELL features")
+    sell_bundle, _, _ = build_mode_bundle(raw_df, fb_sell, "sell", match_trading=bool(getattr(args, "experiment4", False)))
+
+    # Choose sell checkpoint: user override > best_model_sell.pt > newest checkpoint
+    sell_ckpt: Optional[Path] = args.sell_checkpoint_override
+    if sell_ckpt is None:
+        if Path("best_model_sell.pt").exists():
+            sell_ckpt = Path("best_model_sell.pt")
+        else:
+            all_sell_ckpts = sorted(Path(".").glob("checkpoint_epoch_*.pt"), key=lambda p: p.stat().st_mtime, reverse=True)
+            sell_ckpt = all_sell_ckpts[0] if all_sell_ckpts else None
+    if sell_ckpt is None:
+        print(c("⚠️ No SELL checkpoint available; cannot rank BUY checkpoints reliably.", YELLOW))
+        return None, None
 
     best_ckpt = None
     best_roi = -1e9
     best_record = None
 
+    grid_workers = args.grid_workers
+
     for idx, ckpt in enumerate(checkpoints, start=1):
-        stage.update(completed=1 + idx, total=stage.total, detail=f"[{idx}/{len(checkpoints)}] buy inference {ckpt.name}")
+        stage.update(completed=2 + idx, total=stage.total, detail=f"[{idx}/{len(checkpoints)}] sell+buy inference {ckpt.name}")
+
+        # SELL inference (run once per BUY checkpoint)
+        sell_preds, _, _ = infer(
+            "sell",
+            device,
+            args.batch_size,
+            bundle_override=sell_bundle,
+            dtype=dtype,
+            sell_tp_weight=args.sell_tp_weight,
+            sell_hazard_weight=args.sell_hazard_weight,
+            checkpoint_override=sell_ckpt,
+            quiet=True,
+            experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
+        )
+
         buy_preds, _, _ = infer(
             "buy",
             device,
@@ -1007,13 +1047,28 @@ def rank_buy_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opti
 
         if buy_preds.metadata.empty:
             continue
-        pred_df = buy_preds.as_pandas()
-        roi_key = "roi_expected_return" if "roi_expected_return" in pred_df else None
-        score = float(pred_df[roi_key].mean()) if roi_key else float(pred_df["logits"].mean())
+
+        # Align and grid search using fixed SELL predictions
+        buy_aligned, sell_aligned = align_buy_sell(buy_preds, sell_preds)
+        if buy_aligned.metadata.empty:
+            continue
+        pred_df = _prepare_prediction_frame(buy_aligned, sell_aligned)
+        best, _ = grid_search(
+            buy_aligned,
+            sell_aligned,
+            pred_df,
+            use_absolute_levels=bool(args.unseen),
+            max_workers=grid_workers,
+            tp_weights=args.grid_sell_tp_weights,
+            hazard_weights=args.grid_sell_hazard_weights,
+        )
+        if not best:
+            continue
+        score = float(best.get("total_roi", -1e9))
         if score > best_roi:
             best_roi = score
             best_ckpt = ckpt
-            best_record = {"score": score}
+            best_record = best
 
     stage.end("ranking complete")
 
@@ -1247,6 +1302,7 @@ def align_buy_sell(buy: Predictions, sell: Predictions) -> Tuple[Predictions, Pr
                 metadata = pred.metadata.iloc[idx_list].reset_index(drop=True)
                 expected = pred.expected_roi[idx_list]
                 conf = pred.confidence[idx_list]
+                logits = pred.logits[idx_list]
                 extras = {key: value[idx_list] for key, value in pred.extras.items()}
                 subset_bundle = Bundle(
                     mode=pred.bundle.mode,
@@ -1261,6 +1317,7 @@ def align_buy_sell(buy: Predictions, sell: Predictions) -> Tuple[Predictions, Pr
                     metadata=metadata,
                     expected_roi=expected,
                     confidence=conf,
+                    logits=logits,
                     bundle=subset_bundle,
                     extras=extras,
                     row_lookup=row_lookup,
@@ -1277,6 +1334,7 @@ def align_buy_sell(buy: Predictions, sell: Predictions) -> Tuple[Predictions, Pr
         metadata = pred.metadata.iloc[idx].reset_index(drop=True)
         expected = pred.expected_roi[idx]
         conf = pred.confidence[idx]
+        logits = pred.logits[idx]
         extras = {key: value[idx] for key, value in pred.extras.items()}
         subset_bundle = Bundle(
             mode=pred.bundle.mode,
@@ -1291,6 +1349,7 @@ def align_buy_sell(buy: Predictions, sell: Predictions) -> Tuple[Predictions, Pr
             metadata=metadata,
             expected_roi=expected,
             confidence=conf,
+            logits=logits,
             bundle=subset_bundle,
             extras=extras,
             row_lookup=row_lookup,
@@ -1323,6 +1382,7 @@ def subset_predictions(pred: Predictions, row_ids: Iterable[int]) -> Predictions
             metadata=empty_metadata,
             expected_roi=np.empty((0,), dtype=np.float32),
             confidence=np.empty((0,), dtype=np.float32),
+            logits=np.empty((0,), dtype=np.float32),
             bundle=empty_bundle,
             extras=empty_extras,
             row_lookup={},
@@ -1333,6 +1393,7 @@ def subset_predictions(pred: Predictions, row_ids: Iterable[int]) -> Predictions
     metadata = pred.metadata.iloc[idx].reset_index(drop=True)
     expected = pred.expected_roi[idx]
     confidence = pred.confidence[idx]
+    logits = pred.logits[idx]
     extras = {key: value[idx] for key, value in pred.extras.items()}
     subset_bundle = Bundle(
         mode=pred.bundle.mode,
@@ -1347,6 +1408,7 @@ def subset_predictions(pred: Predictions, row_ids: Iterable[int]) -> Predictions
         metadata=metadata,
         expected_roi=expected,
         confidence=confidence,
+        logits=logits,
         bundle=subset_bundle,
         extras=extras,
         row_lookup=row_lookup,
@@ -1360,6 +1422,26 @@ def winsorize(arr: np.ndarray, pct: float = 1.0) -> np.ndarray:
     lo = np.percentile(arr, pct)
     hi = np.percentile(arr, 100 - pct)
     return np.clip(arr, lo, hi)
+
+
+# Convenience: convert predictions to a pandas DataFrame
+def _predictions_to_dataframe(pred: Predictions) -> pd.DataFrame:
+    df = pred.metadata.copy()
+    n = len(df)
+    def _attach(name: str, arr: np.ndarray):
+        if arr is None:
+            return
+        if arr.ndim == 1 and len(arr) == n:
+            df[name] = arr
+    _attach("expected_roi", pred.expected_roi)
+    _attach("confidence", pred.confidence)
+    _attach("logits", pred.logits)
+    for key, value in pred.extras.items():
+        if value is None:
+            continue
+        if isinstance(value, np.ndarray) and value.ndim == 1 and len(value) == n:
+            df[key] = value
+    return df
 
 
 def trimmed(arr: np.ndarray, proportion: float = 0.1) -> float:
@@ -2451,7 +2533,7 @@ def build_mode_bundle(
         candles = pre_candles.copy()
         _progress(0.25, "using pre-normalized candles")
     _progress(0.45, "extracting sequences")
-    X, A, M = module.extract_sequences_from_new_kline(
+    X, A, _, M = module.extract_sequences_from_new_kline(
         candles=candles,
         hist_candles=module.NEW_HISTORY_CANDLES,
         horizon_candles=module.NEW_FUTURE_CANDLES,

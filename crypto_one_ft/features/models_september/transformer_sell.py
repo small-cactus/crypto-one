@@ -930,6 +930,7 @@ class HierarchicalBuySignalTransformer(nn.Module):
     def forward(
         self,
         x: torch.Tensor,                               # [B, M, S, F_total]
+        x_future: Optional[torch.Tensor] = None,       # [B, horizon, S, F_total] (optional)
         attention_weights: Optional[torch.Tensor] = None,  # [B, M] or [B, M, 1]
         token_ids: Optional[torch.Tensor] = None,
         cross_token_bank: Optional[torch.Tensor] = None,
@@ -961,6 +962,8 @@ class HierarchicalBuySignalTransformer(nn.Module):
             attention_weights = attention_weights.to(self.model_dtype)
 
         x = torch.nan_to_num(x, nan=0.0, posinf=1e12, neginf=-1e12)
+        if x_future is not None:
+            x_future = torch.nan_to_num(x_future.to(self.model_dtype), nan=0.0, posinf=1e12, neginf=-1e12)
 
         # ---- Factor static setup out of token stream ----
         setup_vec: Optional[torch.Tensor] = None

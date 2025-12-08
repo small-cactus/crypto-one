@@ -853,6 +853,7 @@ class HierarchicalBuySignalTransformer(nn.Module):
     def forward(
         self,
         x,
+        x_future=None,
         attention_weights=None,
         token_ids=None,
         cross_token_bank=None,
@@ -864,9 +865,11 @@ class HierarchicalBuySignalTransformer(nn.Module):
     ):
         """
         Forward pass for hierarchical transformer
-        Input: x [B, M, S, F] where B=batch, M=minutes, S=seconds_per_minute, F=features
+        Input: x [B, M_ctx, S, F] where B=batch, M_ctx=context minutes, S=seconds_per_minute, F=features
+        Optional: x_future [B, horizon, S, F] appended to the token stream during training for bidirectional pretraining.
         """
-        B, M, S, n_features = x.shape  # [batch, periods, sub_steps, features]
+        # Keep track of context length before adding any future tokens
+        B, M_context, S, n_features = x.shape  # [batch, periods, sub_steps, features]
 
         # Sync stored precision metadata with actual parameter dtype (covers external casts like .half()).
         current_dtype = next(self.parameters()).dtype
@@ -876,45 +879,83 @@ class HierarchicalBuySignalTransformer(nn.Module):
                 self.precision_tag = _resolve_precision(current_dtype)[0]
             except Exception:  # noqa: BLE001
                 self.precision_tag = str(current_dtype)
-        
-        # Validate input shape
-        if M > self.max_minutes:
-            print(f"[WARNING] Input minute length {M} exceeds max {self.max_minutes}, truncating")
-            x = x[:, :self.max_minutes, :, :]
-            if attention_weights is not None and attention_weights.dim() == 3:
-                attention_weights = attention_weights[:, :self.max_minutes, :self.seconds_per_minute]
-            M = self.max_minutes
-        
-        if S > self.seconds_per_minute:
-            print(f"[WARNING] Input second length {S} exceeds max {self.seconds_per_minute}, truncating")
-            x = x[:, :, :self.seconds_per_minute, :]
-            if attention_weights is not None and attention_weights.dim() == 3:
-                attention_weights = attention_weights[:, :, :self.seconds_per_minute]
-            S = self.seconds_per_minute
-        
+
         # Ensure input precision matches model precision
         if x.dtype != self.model_dtype:
             x = x.to(self.model_dtype)
         if attention_weights is not None and attention_weights.dtype != self.model_dtype:
             attention_weights = attention_weights.to(self.model_dtype)
-        
+
         # Use higher precision limits for financial data
         x = torch.nan_to_num(x, nan=0.0, posinf=1e12, neginf=-1e12)
 
+        future_minutes = 0
+        if x_future is not None and x_future.numel() > 0:
+            x_future = torch.nan_to_num(x_future.to(self.model_dtype), nan=0.0, posinf=1e12, neginf=-1e12)
+
+            # Align seconds dimension; if future has a single step, broadcast to match S
+            if x_future.shape[2] != S:
+                x_future = x_future.mean(dim=2, keepdim=True).expand(-1, -1, S, -1)
+
+            # Align feature dimension (pad zeros or truncate to match context features)
+            fut_f = x_future.shape[-1]
+            if fut_f < n_features:
+                pad = torch.zeros(
+                    (*x_future.shape[:3], n_features - fut_f),
+                    device=x_future.device,
+                    dtype=x_future.dtype,
+                )
+                x_future = torch.cat([x_future, pad], dim=-1)
+            elif fut_f > n_features:
+                x_future = x_future[..., :n_features]
+
+            future_minutes = int(x_future.shape[1])
+            x = torch.cat([x, x_future], dim=1)  # Append future tokens for bidirectional pretraining
+
+            if attention_weights is not None:
+                att = attention_weights
+                if att.dim() == 2:
+                    att = att.unsqueeze(-1)
+                if att.shape[2] != S:
+                    att = att.mean(dim=-1, keepdim=True).expand(-1, -1, S)
+                pad = att[:, -1:, :].expand(-1, future_minutes, -1)
+                attention_weights = torch.cat([att, pad], dim=1)
+        else:
+            # Harmonise attention weight shape for downstream logic
+            if attention_weights is not None and attention_weights.dim() == 2:
+                attention_weights = attention_weights.unsqueeze(-1).expand(-1, -1, S)
+
+        # Recompute shapes after optional concatenation
+        B, M_total, S, n_features = x.shape
+
+        # Validate input shape (truncate if still beyond configured capacity)
+        if M_total > self.max_minutes:
+            print(f"[WARNING] Input minute length {M_total} exceeds max {self.max_minutes}, truncating")
+            x = x[:, :self.max_minutes, :, :]
+            M_total = self.max_minutes
+            if attention_weights is not None:
+                attention_weights = attention_weights[:, :self.max_minutes, : self.seconds_per_minute]
+        if S > self.seconds_per_minute:
+            print(f"[WARNING] Input second length {S} exceeds max {self.seconds_per_minute}, truncating")
+            x = x[:, :, :self.seconds_per_minute, :]
+            S = self.seconds_per_minute
+            if attention_weights is not None:
+                attention_weights = attention_weights[:, :, :self.seconds_per_minute]
+
         # Project input features to hidden dimension for each second
         # Reshape to [B*M*S, F] for batch processing
-        x_flat = x.reshape(B * M * S, n_features)
-        x_proj_flat = self.input_proj(x_flat)  # [B*M*S, hidden_dim]
-        x_proj = x_proj_flat.reshape(B, M, S, self.hidden_dim)  # [B, M, S, hidden_dim]
+        x_flat = x.reshape(B * M_total * S, n_features)
+        x_proj_flat = self.input_proj(x_flat)  # [B*M_total*S, hidden_dim]
+        x_proj = x_proj_flat.reshape(B, M_total, S, self.hidden_dim)  # [B, M_total, S, hidden_dim]
         
         # Add hierarchical positional encoding
-        x_pos = self.pos_encoding(x_proj)  # [B, M, S, hidden_dim]
+        x_pos = self.pos_encoding(x_proj)  # [B, M_total, S, hidden_dim]
 
         # Token grouping encoding (handles hierarchical structure)
-        enc, group_probs, contrastive_features = self.encoder(x, token_ids)  # [B, M, S, hidden_dim]
+        enc, group_probs, contrastive_features = self.encoder(x, token_ids)  # [B, M_total, S, hidden_dim]
         
         # Combine encoding with positional info
-        h = enc + x_pos  # [B, M, S, hidden_dim]
+        h = enc + x_pos  # [B, M_total, S, hidden_dim]
         
         # Apply hierarchical transformer layers (switchable causal/bidirectional)
         for lyr in self.layers:
@@ -924,19 +965,19 @@ class HierarchicalBuySignalTransformer(nn.Module):
                 bidir_minutes=bidir_minutes,
                 bidir_seconds=bidir_seconds,
                 attn_mask_flat=attn_mask_flat,
-            )  # [B, M, S, hidden_dim]
+            )  # [B, M_total, S, hidden_dim]
 
         # Aggregate hierarchical representation for prediction heads
         # Determine context slice (minutes that remain at inference)
-        ctx_minutes = context_minutes if context_minutes is not None else M
-        ctx_minutes = max(1, min(ctx_minutes, M))
+        ctx_minutes = context_minutes if context_minutes is not None else M_context
+        ctx_minutes = max(1, min(ctx_minutes, M_context, M_total))
         ctx_tokens = ctx_minutes * S
 
         # Use last second of last context minute as final representation
         final_repr = h[:, ctx_minutes - 1, -1, :]  # [B, hidden_dim]
         
         # Sequence representations
-        h_seq_full = h.reshape(B, M * S, self.hidden_dim)      # [B, M*S, hidden_dim]
+        h_seq_full = h.reshape(B, M_total * S, self.hidden_dim)      # [B, M_total*S, hidden_dim]
         h_seq_ctx = h_seq_full[:, :ctx_tokens, :]              # [B, ctx_tokens, hidden_dim]
 
         # Multi-horizon predictions (backward compatibility)

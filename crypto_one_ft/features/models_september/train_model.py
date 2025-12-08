@@ -16,7 +16,7 @@ import argparse
 import torch, torch.nn as nn, torch.nn.functional as F, torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 import numpy as np, pandas as pd, math, json
-from typing import Tuple
+from typing import Tuple, Optional
 from pathlib import Path
 import warnings; warnings.filterwarnings('ignore')
 from concurrent.futures import ThreadPoolExecutor
@@ -139,9 +139,13 @@ def create_ranking_for_horizon(metadata, horizon):
 class CryptoSequenceDataset(Dataset):
     def __init__(self, X, A, M, split='train', create_ranking=True, hazard_horizon=30,
                  horizon_minutes=None, setup_info=None, entry_target: str | None = None,
-                 context_minutes: int | None = None):
+                 context_minutes: int | None = None, F: np.ndarray | None = None):
         self.X = np.asarray(X, dtype=np.float32)
         self.A = np.asarray(A, dtype=np.float32)
+        self.F = np.asarray(F, dtype=np.float32) if F is not None else None
+        if self.F is not None and len(self.F) != len(self.X):
+            print(f"⚠️  Future tensor length {len(self.F)} != X length {len(self.X)}; dropping future features for this split.")
+            self.F = None
         self.M = M.copy()
         self.split = split
         self.H = int(hazard_horizon)
@@ -151,7 +155,10 @@ class CryptoSequenceDataset(Dataset):
         total_minutes = self.X.shape[1] if self.X.ndim >= 3 else 0
         self.context_minutes = int(context_minutes) if context_minutes is not None else total_minutes
         self.context_minutes = max(1, min(self.context_minutes, total_minutes))
-        self.future_minutes = max(0, total_minutes - self.context_minutes)
+        if self.F is not None and self.F.ndim >= 3:
+            self.future_minutes = int(self.F.shape[1])
+        else:
+            self.future_minutes = max(0, total_minutes - self.context_minutes)
 
         self.return_cols = sorted([c for c in self.M.columns if c.startswith('return_')])
         if not self.horizon_minutes:
@@ -412,6 +419,8 @@ class CryptoSequenceDataset(Dataset):
 
         self.X = self.X[new_idx].copy()
         self.A = self.A[new_idx].copy()
+        if self.F is not None:
+            self.F = self.F[new_idx].copy()
         self.M = self.M.iloc[new_idx].reset_index(drop=True)
 
         rebalanced_roi = actual_roi[new_idx]
@@ -459,8 +468,11 @@ class CryptoSequenceDataset(Dataset):
     def __getitem__(self, idx):
         x = torch.tensor(self.X[idx], dtype=torch.float32)           # [M, S, F] - single-precision hierarchical
         a = torch.tensor(self.A[idx], dtype=torch.float32)           # [M, S] - single-precision hierarchical
+        x_future = torch.tensor(self.F[idx], dtype=torch.float32) if self.F is not None else None
         x = torch.nan_to_num(x, nan=0.0, posinf=1e10, neginf=-1e10)
         a = torch.nan_to_num(a, nan=0.1, posinf=10.0, neginf=0.1)
+        if x_future is not None:
+            x_future = torch.nan_to_num(x_future, nan=0.0, posinf=1e10, neginf=-1e10)
 
         rank_t = {c: torch.tensor([self.rank_arrs[c][idx]], dtype=torch.float32)  # single precision
                   for c in self.target_cols['ranking_scores']}
@@ -500,6 +512,7 @@ class CryptoSequenceDataset(Dataset):
 
         return {
             'sequence': x,
+            'future_sequence': x_future,
             'attention_weights': a,
             'mint_id': int(self.mint_ids_arr[idx]),
             'targets': targets,
@@ -1023,31 +1036,34 @@ class ROIOptimizedLoss(nn.Module):
         # Mild collapse prevention: monitor variance/entropy without forcing saturation
         if 'roi_entry_confidence' in predictions:
             z = predictions['roi_entry_confidence']
-            
-            # Compute variance and entropy for collapse detection
             var = torch.var(z)
             probs = torch.sigmoid(z)
-            entropy = -torch.mean(probs * torch.log(probs + 1e-8) + 
-                                 (1-probs) * torch.log(1-probs + 1e-8))
+            entropy = -torch.mean(
+                probs * torch.log(probs + 1e-8) + (1 - probs) * torch.log(1 - probs + 1e-8)
+            )
 
-            # When logits collapse entirely, add light noise regularisation once in a while.
-            if var.item() < 0.0025:
-                noise = torch.randn_like(z) * 0.1
-                noise_target = (z + noise).detach()
-                collapse_loss = F.mse_loss(z, noise_target) * 0.01
-                total = total + collapse_loss
-                parts['collapse_noise'] = float(collapse_loss.item())
+            # Stronger anti-collapse regularizers (mirrors sell-side)
+            var_floor = torch.tensor(0.15, dtype=z.dtype, device=z.device)
+            entropy_floor = torch.tensor(0.30, dtype=z.dtype, device=z.device)
+            var_pen = F.relu(var_floor - var)
+            entropy_pen = F.relu(entropy_floor - entropy)
+            epoch_factor = max(1.0, 6.0 - (self.current_epoch * 5.0 / 40.0)) if hasattr(self, 'current_epoch') else 3.0
+            var_weight = 2.0 * epoch_factor
+            entropy_weight = 1.0 * epoch_factor
+            total = total + var_weight * var_pen + entropy_weight * entropy_pen
 
             parts['logit_var'] = float(var.item())
             parts['entropy'] = float(entropy.item())
-            
+            parts['var_penalty'] = float((var_weight * var_pen).item())
+            parts['entropy_penalty'] = float((entropy_weight * entropy_pen).item())
+
             # Batch-prior regularizer to prevent constant predictions
             batch_probs = torch.sigmoid(z)
             batch_mean_prior = torch.mean(batch_probs)
             target_prior_tensor = torch.tensor(self.target_prior, dtype=z.dtype, device=z.device)
             prior_penalty = F.mse_loss(batch_mean_prior, target_prior_tensor)
-            total = total + 0.01 * prior_penalty
-            
+            total = total + 0.02 * prior_penalty
+
             parts['batch_prior_penalty'] = float(prior_penalty.item())
             parts['batch_mean_prior'] = float(batch_mean_prior.item())
             parts['target_prior'] = float(self.target_prior)
@@ -1352,6 +1368,8 @@ class TrainingManager:
         for b, batch in enumerate(self.train_loader):
             seq = batch['sequence'].to(self.device, dtype=model_dtype)          # [B, T, F] - match model dtype
             att = batch['attention_weights'].to(self.device, dtype=model_dtype) # [B, T] - match model dtype
+            fut = batch.get('future_sequence')
+            fut = fut.to(self.device, dtype=model_dtype) if fut is not None else None
             ids = torch.tensor(batch['mint_id'], device=self.device, dtype=torch.long)
             
             # OPTIONAL: Add tiny train-time jitter to break duplicate ties
@@ -1398,20 +1416,16 @@ class TrainingManager:
                 targets['roi_quantiles'] = batch_targets['roi_quantiles'].to(self.device, dtype=model_dtype)
 
             self.optimizer.zero_grad()
-            attn_mask_flat = None
             ctx_minutes = self.context_minutes or seq.shape[1]
-            if self.use_flat_bidir and self.future_minutes > 0:
-                L = seq.shape[1] * seq.shape[2]
-                attn_mask_flat = torch.ones(1, L, L, device=self.device, dtype=torch.bool)
-
             out = self.model(
                 seq,
+                x_future=fut,
                 attention_weights=att,
                 token_ids=ids,
                 context_minutes=ctx_minutes,
-                bidir_minutes=self.bidir_train_minutes or self.use_flat_bidir,
-                bidir_seconds=self.bidir_train_seconds or self.use_flat_bidir,
-                attn_mask_flat=attn_mask_flat,
+                bidir_minutes=self.bidir_train_minutes,
+                bidir_seconds=self.bidir_train_seconds,
+                attn_mask_flat=None,
             )
             loss, parts = self.loss_fn(out['predictions'], targets, batch, epoch=epoch)
             if torch.isnan(loss) or torch.isinf(loss): continue
@@ -1454,6 +1468,8 @@ class TrainingManager:
             for batch in self.val_loader:
                 seq = batch['sequence'].to(self.device, dtype=model_dtype)
                 att = batch['attention_weights'].to(self.device, dtype=model_dtype)
+                fut = batch.get('future_sequence')
+                fut = fut.to(self.device, dtype=model_dtype) if fut is not None else None
                 ids = torch.tensor(batch['mint_id'], device=self.device, dtype=torch.long)
                 targets = {}
                 
@@ -1493,6 +1509,7 @@ class TrainingManager:
                 ctx_minutes = self.context_minutes or seq.shape[1]
                 out = self.model(
                     seq,
+                    x_future=fut,
                     attention_weights=att,
                     token_ids=ids,
                     context_minutes=ctx_minutes,
@@ -1842,7 +1859,7 @@ class TrainingManager:
 
 
 # ---------- Data ----------
-def _load_bundle(feat_path: str, att_path: str, meta_path: str, tag: str):
+def _load_bundle(feat_path: str, att_path: str, meta_path: str, tag: str, future_path: str | None = None):
     X = np.load(feat_path)
     A = np.load(att_path)
     metadata = pd.read_parquet(meta_path)
@@ -1859,15 +1876,29 @@ def _load_bundle(feat_path: str, att_path: str, meta_path: str, tag: str):
     X = np.nan_to_num(X, nan=0.0, posinf=1e12, neginf=-1e12).astype(np.float32)
     A = np.nan_to_num(A, nan=0.1, posinf=10.0, neginf=0.1).astype(np.float32)
 
-    return X, A, metadata
+    F = None
+    if future_path is not None and Path(future_path).exists():
+        F = np.load(future_path)
+        if F.ndim == 3:
+            F = F[:, :, np.newaxis, :]
+        F = np.nan_to_num(F, nan=0.0, posinf=1e12, neginf=-1e12).astype(np.float32)
+
+    return X, A, F, metadata
 
 
 def load_data():
     def try_load(specs):
-        for feat_path, att_path, meta_path, tag in specs:
+        for spec in specs:
+            if len(spec) == 4:
+                feat_path, att_path, meta_path, tag = spec
+                future_path = None
+            elif len(spec) == 5:
+                feat_path, att_path, meta_path, future_path, tag = spec
+            else:
+                raise ValueError(f"Unexpected spec tuple length {len(spec)} for dataset bundle")
             try:
-                bundle = _load_bundle(feat_path, att_path, meta_path, tag)
-                return bundle, (feat_path, att_path, meta_path, tag)
+                bundle = _load_bundle(feat_path, att_path, meta_path, tag, future_path=future_path)
+                return bundle, (feat_path, att_path, meta_path, future_path, tag)
             except FileNotFoundError:
                 continue
         return None, None
@@ -1877,6 +1908,7 @@ def load_data():
             ROOT_DIR / "sequence_features_15m_buy_base.npy",
             ROOT_DIR / "attention_weights_15m_buy_base.npy",
             ROOT_DIR / "sequence_metadata_15m_buy_base.parquet",
+            ROOT_DIR / "sequence_future_15m_buy_base.npy",
             "15m-base",
         ),
         (
@@ -1903,6 +1935,7 @@ def load_data():
             ROOT_DIR / "sequence_features_15m_buy.npy",
             ROOT_DIR / "attention_weights_15m_buy.npy",
             ROOT_DIR / "sequence_metadata_15m_buy.parquet",
+            ROOT_DIR / "sequence_future_15m_buy.npy",
             "15m-aug",
         ),
         (
@@ -1924,12 +1957,12 @@ def load_data():
         print("⚠️ Could not load augmented bundle; training will use base dataset only.")
         aug_bundle, aug_spec = base_bundle, base_spec
 
-    X_base, A_base, meta_base = base_bundle
-    X_aug, A_aug, meta_aug = aug_bundle
+    X_base, A_base, F_base, meta_base = base_bundle
+    X_aug, A_aug, F_aug, meta_aug = aug_bundle
 
     N, n_periods, n_steps, n_features = X_base.shape
-    print(f"Base hierarchical structure: X{X_base.shape}, A{A_base.shape}")
-    print(f"Augmented structure: X{X_aug.shape}, A{A_aug.shape}")
+    print(f"Base hierarchical structure: X{X_base.shape}, A{A_base.shape}, F{None if F_base is None else F_base.shape}")
+    print(f"Augmented structure: X{X_aug.shape}, A{A_aug.shape}, F{None if F_aug is None else F_aug.shape}")
     print(f"Feature value range (base): [{np.min(X_base):.4f}, {np.max(X_base):.4f}], std={np.std(X_base):.4f}")
 
     return_cols = sorted([c for c in meta_base.columns if c.startswith('return_')])
@@ -1952,7 +1985,7 @@ def load_data():
         else:
             print(f"⚠️ Setup vector info not found at {setup_json}; proceeding without auxiliary metadata.")
 
-    return (X_base, A_base, meta_base), (X_aug, A_aug, meta_aug), horizon_minutes, setup_info
+    return (X_base, A_base, F_base, meta_base), (X_aug, A_aug, F_aug, meta_aug), horizon_minutes, setup_info
 
 
 def main(argv=None):
@@ -2005,8 +2038,8 @@ def main(argv=None):
         "--flat-bidir-mask",
         dest="flat_bidir_mask",
         action="store_true",
-        default=True,
-        help="Provide a fully-open flattened attention mask during training (default: enabled, overrides hierarchical masks).",
+        default=False,
+        help="(Deprecated) Use flattened fully-open attention during training. Disabled by default to keep training/inference attention paths aligned.",
     )
     parser.add_argument(
         "--no-flat-bidir-mask",
@@ -2042,7 +2075,7 @@ def main(argv=None):
         dataset_path = _rebuild_buy_feature_bundles()
         print(f"✓ BUY features refreshed from {dataset_path}")
 
-    (X_base, A_base, metadata_base), (X_aug, A_aug, metadata_aug), horizon_minutes, setup_info = load_data()
+    (X_base, A_base, F_base, metadata_base), (X_aug, A_aug, F_aug, metadata_aug), horizon_minutes, setup_info = load_data()
     if not horizon_minutes:
         print("WARNING: No return horizons detected; defaulting to 60-candle window (15m increments)")
         horizon_minutes = [STEP_MINUTES * k for k in range(1, WINDOW_FUTURE_CANDLES + 1)]
@@ -2077,20 +2110,20 @@ def main(argv=None):
     train_mask_aug = np.asarray(train_mask_series, dtype=bool)
     X_train_full = X_aug[train_mask_aug]
     A_train_full = A_aug[train_mask_aug]
+    F_train_full = F_aug[train_mask_aug] if F_aug is not None else None
     M_train_full = metadata_aug.loc[train_mask_aug].reset_index(drop=True)
 
     # Determine context/future lengths
     total_minutes = X_train_full.shape[1]
-    ctx_minutes = args.context_minutes if args.context_minutes is not None else max(1, total_minutes - args.future_minutes)
-    fut_minutes = args.future_minutes
-    if ctx_minutes + fut_minutes > total_minutes:
-        fut_minutes = max(0, total_minutes - ctx_minutes)
-        print(f"⚠️ Adjusted future_minutes to {fut_minutes} to fit available sequence length ({total_minutes}).")
+    default_future = F_train_full.shape[1] if F_train_full is not None else args.future_minutes
+    ctx_minutes = args.context_minutes if args.context_minutes is not None else total_minutes
+    ctx_minutes = max(1, min(ctx_minutes, total_minutes))
+    fut_minutes = max(0, int(default_future))
 
     train_ds = CryptoSequenceDataset(
         X_train_full, A_train_full, M_train_full,
         'train', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info, entry_target=entry_target, context_minutes=ctx_minutes
+        setup_info=setup_info, entry_target=entry_target, context_minutes=ctx_minutes, F=F_train_full
     )
 
     stats = getattr(train_ds, 'setup_cont_stats', None)
@@ -2106,10 +2139,11 @@ def main(argv=None):
         except Exception as exc:  # noqa: BLE001
             print(f"⚠️ Failed to update {info_path}: {exc}")
 
+    F_val = F_base[val_idx] if F_base is not None else None
     val_ds   = CryptoSequenceDataset(
         X_base[val_idx], A_base[val_idx], metadata_base.iloc[val_idx].reset_index(drop=True),
         'val', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info, entry_target=entry_target, context_minutes=ctx_minutes
+        setup_info=setup_info, entry_target=entry_target, context_minutes=ctx_minutes, F=F_val
     )
     
     # SANITY CHECK: Print training positive rate after augmentation
@@ -2135,7 +2169,7 @@ def main(argv=None):
         num_heads=BUY_MODEL_NUM_HEADS,
         num_groups=BUY_MODEL_NUM_GROUPS,
         hazard_horizon=WINDOW_FUTURE_CANDLES,
-        max_minutes=n_minutes,
+        max_minutes=n_minutes + fut_minutes,
         seconds_per_minute=n_seconds,  # Use actual seconds dimension from data
         target_horizons=horizon_minutes,
         setup_bin_dim=setup_bin_dim,

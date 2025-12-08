@@ -14,7 +14,7 @@ import argparse
 import torch, torch.nn as nn, torch.nn.functional as F, torch.optim as optim
 from torch.utils.data import Dataset, DataLoader
 import numpy as np, pandas as pd, math, json
-from typing import Dict, Tuple
+from typing import Dict, Tuple, Optional
 from pathlib import Path
 import warnings; warnings.filterwarnings('ignore')
 from concurrent.futures import ThreadPoolExecutor
@@ -186,9 +186,14 @@ def build_take_profit_distribution(
 # ---------- Dataset ----------
 class CryptoSequenceDataset(Dataset):
     def __init__(self, X, A, M, split='train', create_ranking=True, hazard_horizon=30,
-                 horizon_minutes=None, setup_info=None, context_bars: int | None = None):
+                 horizon_minutes=None, setup_info=None, context_bars: int | None = None,
+                 F: np.ndarray | None = None):
         self.X = np.asarray(X, dtype=np.float32)
         self.A = np.asarray(A, dtype=np.float32)
+        self.F = np.asarray(F, dtype=np.float32) if F is not None else None
+        if self.F is not None and len(self.F) != len(self.X):
+            print(f"⚠️  Future tensor length {len(self.F)} != X length {len(self.X)}; dropping future features for this split.")
+            self.F = None
         self.M = M.copy()
         self.split = split
         self.H = int(hazard_horizon)
@@ -197,7 +202,10 @@ class CryptoSequenceDataset(Dataset):
         total_bars = self.X.shape[1] if self.X.ndim >= 3 else 0
         self.context_bars = int(context_bars) if context_bars is not None else total_bars
         self.context_bars = max(1, min(self.context_bars, total_bars))
-        self.future_bars = max(0, total_bars - self.context_bars)
+        if self.F is not None and self.F.ndim >= 3:
+            self.future_bars = int(self.F.shape[1])
+        else:
+            self.future_bars = max(0, total_bars - self.context_bars)
 
         all_return_cols = [c for c in self.M.columns if c.startswith('return_')]
         if not self.horizon_minutes:
@@ -544,6 +552,8 @@ class CryptoSequenceDataset(Dataset):
 
         self.X = self.X[new_idx].copy()
         self.A = self.A[new_idx].copy()
+        if self.F is not None:
+            self.F = self.F[new_idx].copy()
         self.M = self.M.iloc[new_idx].reset_index(drop=True)
         if self.setup_bin_targets is not None:
             self.setup_bin_targets = self.setup_bin_targets[new_idx]
@@ -576,8 +586,11 @@ class CryptoSequenceDataset(Dataset):
     def __getitem__(self, idx):
         x = torch.tensor(self.X[idx], dtype=torch.float32)           # [T, S, F] with S=1 here
         a = torch.tensor(self.A[idx], dtype=torch.float32)
+        x_future = torch.tensor(self.F[idx], dtype=torch.float32) if self.F is not None else None
         x = torch.nan_to_num(x, nan=0.0, posinf=1e10, neginf=-1e10)
         a = torch.nan_to_num(a, nan=0.1, posinf=10.0, neginf=0.1)
+        if x_future is not None:
+            x_future = torch.nan_to_num(x_future, nan=0.0, posinf=1e10, neginf=-1e10)
 
         rank_t = {c: torch.tensor([self.rank_arrs[c][idx]], dtype=torch.float32)
                   for c in self.target_cols['ranking_scores']}
@@ -617,6 +630,7 @@ class CryptoSequenceDataset(Dataset):
 
         return {
             'sequence': x,
+            'future_sequence': x_future,
             'attention_weights': a,
             'mint_id': int(self.mint_ids_arr[idx]),
             'targets': targets,
@@ -1412,6 +1426,8 @@ class TrainingManager:
         for b, batch in enumerate(self.train_loader):
             seq = batch['sequence'].to(self.device, dtype=model_dtype)
             att = batch['attention_weights'].to(self.device, dtype=model_dtype)
+            fut = batch.get('future_sequence')
+            fut = fut.to(self.device, dtype=model_dtype) if fut is not None else None
             ids = torch.tensor(batch['mint_id'], device=self.device, dtype=torch.long)
 
             # light feature jitter
@@ -1456,6 +1472,7 @@ class TrainingManager:
             ctx_bars_eff = self.context_bars or seq.shape[1]
             out = self.model(
                 seq,
+                x_future=fut,
                 attention_weights=att,
                 token_ids=ids,
                 context_bars=ctx_bars_eff,
@@ -1500,6 +1517,8 @@ class TrainingManager:
             for batch in self.val_loader:
                 seq = batch['sequence'].to(self.device, dtype=model_dtype)
                 att = batch['attention_weights'].to(self.device, dtype=model_dtype)
+                fut = batch.get('future_sequence')
+                fut = fut.to(self.device, dtype=model_dtype) if fut is not None else None
                 ids = torch.tensor(batch['mint_id'], device=self.device, dtype=torch.long)
                 batch_targets = batch['targets']
                 targets = {}
@@ -1537,6 +1556,7 @@ class TrainingManager:
                 ctx_bars_eff = self.context_bars or seq.shape[1]
                 out = self.model(
                     seq,
+                    x_future=fut,
                     attention_weights=att,
                     token_ids=ids,
                     context_bars=ctx_bars_eff,
@@ -1747,7 +1767,7 @@ class TrainingManager:
 
 
 # ---------- Data ----------
-def _load_bundle(feat_path: str, att_path: str, meta_path: str, tag: str):
+def _load_bundle(feat_path: str, att_path: str, meta_path: str, tag: str, future_path: str | None = None):
     X = np.load(feat_path)
     A = np.load(att_path)
     metadata = pd.read_parquet(meta_path)
@@ -1764,27 +1784,53 @@ def _load_bundle(feat_path: str, att_path: str, meta_path: str, tag: str):
     X = np.nan_to_num(X, nan=0.0, posinf=1e12, neginf=-1e12).astype(np.float32)
     A = np.nan_to_num(A, nan=0.1, posinf=10.0, neginf=0.1).astype(np.float32)
 
-    return X, A, metadata
+    F = None
+    if future_path is not None and Path(future_path).exists():
+        F = np.load(future_path)
+        if F.ndim == 3:
+            F = F[:, :, np.newaxis, :]
+        F = np.nan_to_num(F, nan=0.0, posinf=1e12, neginf=-1e12).astype(np.float32)
+
+    return X, A, F, metadata
 
 
 def load_data():
     def try_load(specs):
-        for feat_path, att_path, meta_path, tag in specs:
+        for spec in specs:
+            if len(spec) == 4:
+                feat_path, att_path, meta_path, tag = spec
+                future_path = None
+            elif len(spec) == 5:
+                feat_path, att_path, meta_path, future_path, tag = spec
+            else:
+                raise ValueError(f"Unexpected spec tuple length {len(spec)} for dataset bundle")
             try:
-                bundle = _load_bundle(feat_path, att_path, meta_path, tag)
-                return bundle, (feat_path, att_path, meta_path, tag)
+                bundle = _load_bundle(feat_path, att_path, meta_path, tag, future_path=future_path)
+                return bundle, (feat_path, att_path, meta_path, future_path, tag)
             except FileNotFoundError:
                 continue
         return None, None
 
     base_specs = [
-        (ROOT_DIR / "sequence_features_15m_sell_base.npy", ROOT_DIR / "attention_weights_15m_sell_base.npy", ROOT_DIR / "sequence_metadata_15m_sell_base.parquet", "15m-base"),
+        (
+            ROOT_DIR / "sequence_features_15m_sell_base.npy",
+            ROOT_DIR / "attention_weights_15m_sell_base.npy",
+            ROOT_DIR / "sequence_metadata_15m_sell_base.parquet",
+            ROOT_DIR / "sequence_future_15m_sell_base.npy",
+            "15m-base",
+        ),
         (ROOT_DIR / "new_sequence_features_1s_sell_base.npy", ROOT_DIR / "new_attention_weights_1s_sell_base.npy", ROOT_DIR / "new_sequence_metadata_1s_sell_base.parquet", "new-base"),
         (ROOT_DIR / "new_sequence_features_1s_sell.npy", ROOT_DIR / "new_attention_weights_1s_sell.npy", ROOT_DIR / "new_sequence_metadata_1s_sell.parquet", "new-base-fallback"),
         (ROOT_DIR / "sequence_features_1s_sell.npy", ROOT_DIR / "attention_weights_1s_sell.npy", ROOT_DIR / "sequence_metadata_1s_sell.parquet", "legacy-base"),
     ]
     aug_specs = [
-        (ROOT_DIR / "sequence_features_15m_sell.npy", ROOT_DIR / "attention_weights_15m_sell.npy", ROOT_DIR / "sequence_metadata_15m_sell.parquet", "15m-aug"),
+        (
+            ROOT_DIR / "sequence_features_15m_sell.npy",
+            ROOT_DIR / "attention_weights_15m_sell.npy",
+            ROOT_DIR / "sequence_metadata_15m_sell.parquet",
+            ROOT_DIR / "sequence_future_15m_sell.npy",
+            "15m-aug",
+        ),
         (ROOT_DIR / "new_sequence_features_1s_sell.npy", ROOT_DIR / "new_attention_weights_1s_sell.npy", ROOT_DIR / "new_sequence_metadata_1s_sell.parquet", "new-aug"),
     ]
 
@@ -1797,11 +1843,11 @@ def load_data():
         print("⚠️ Could not load augmented EXIT bundle; training will use base dataset only.")
         aug_bundle, aug_spec = base_bundle, base_spec
 
-    X_base, A_base, meta_base = base_bundle
-    X_aug, A_aug, meta_aug = aug_bundle
+    X_base, A_base, F_base, meta_base = base_bundle
+    X_aug, A_aug, F_aug, meta_aug = aug_bundle
 
-    print(f"Base EXIT structure: X{X_base.shape}, A{A_base.shape}")
-    print(f"Augmented EXIT structure: X{X_aug.shape}, A{A_aug.shape}")
+    print(f"Base EXIT structure: X{X_base.shape}, A{A_base.shape}, F{None if F_base is None else F_base.shape}")
+    print(f"Augmented EXIT structure: X{X_aug.shape}, A{A_aug.shape}, F{None if F_aug is None else F_aug.shape}")
 
     return_cols = sorted([c for c in meta_base.columns if c.startswith('return_')])
 
@@ -1823,7 +1869,7 @@ def load_data():
         else:
             print(f"⚠️ Setup vector info not found at {setup_json}; proceeding without auxiliary metadata.")
 
-    return (X_base, A_base, meta_base), (X_aug, A_aug, meta_aug), horizon_minutes, setup_info
+    return (X_base, A_base, F_base, meta_base), (X_aug, A_aug, F_aug, meta_aug), horizon_minutes, setup_info
 
 
 def main(argv=None):
@@ -1880,7 +1926,7 @@ def main(argv=None):
         dataset_path = _rebuild_sell_feature_bundles()
         print(f"✓ SELL features refreshed from {dataset_path}")
 
-    (X_base, A_base, metadata_base), (X_aug, A_aug, metadata_aug), horizon_minutes, setup_info = load_data()
+    (X_base, A_base, F_base, metadata_base), (X_aug, A_aug, F_aug, metadata_aug), horizon_minutes, setup_info = load_data()
     if not horizon_minutes:
         print("WARNING: No return horizons detected for EXIT model; defaulting to 60-candle window (15m increments)")
         horizon_minutes = [STEP_MINUTES * k for k in range(1, WINDOW_FUTURE_CANDLES + 1)]
@@ -1902,19 +1948,18 @@ def main(argv=None):
 
     X_train_full = X_aug[train_mask_aug]
     A_train_full = A_aug[train_mask_aug]
+    F_train_full = F_aug[train_mask_aug] if F_aug is not None else None
     M_train_full = metadata_aug.loc[train_mask_aug].reset_index(drop=True)
 
     total_bars = X_train_full.shape[1]
-    ctx_bars = args.context_bars if args.context_bars is not None else max(1, total_bars - args.future_bars)
-    fut_bars = args.future_bars
-    if ctx_bars + fut_bars > total_bars:
-        fut_bars = max(0, total_bars - ctx_bars)
-        print(f"⚠️ Adjusted future-bars to {fut_bars} to fit available length ({total_bars}).")
+    ctx_bars = args.context_bars if args.context_bars is not None else total_bars
+    ctx_bars = max(1, min(ctx_bars, total_bars))
+    fut_bars = F_train_full.shape[1] if F_train_full is not None else max(0, args.future_bars)
 
     train_ds = CryptoSequenceDataset(
         X_train_full, A_train_full, M_train_full,
         'train', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info, context_bars=ctx_bars
+        setup_info=setup_info, context_bars=ctx_bars, F=F_train_full
     )
 
     stats = getattr(train_ds, 'setup_cont_stats', None)
@@ -1930,10 +1975,11 @@ def main(argv=None):
         except Exception as exc:  # noqa: BLE001
             print(f"⚠️ Failed to update {info_path}: {exc}")
 
+    F_val = F_base[va_idx] if F_base is not None else None
     val_ds   = CryptoSequenceDataset(
         X_base[va_idx], A_base[va_idx], metadata_base.iloc[va_idx].reset_index(drop=True),
         'val', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info, context_bars=ctx_bars
+        setup_info=setup_info, context_bars=ctx_bars, F=F_val
     )
     
     # SANITY CHECK: Training positive rate
