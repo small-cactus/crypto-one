@@ -17,7 +17,7 @@ import sys
 import time
 from bisect import bisect_left, bisect_right
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple, Sequence
 
 import numpy as np
 import pandas as pd
@@ -98,6 +98,16 @@ STRUCT_SUPPORT_MAX_LEVELS = 20
 STRUCT_SUPPORT_MAX_PCT = 0.10
 LINFIT_WINDOW = 60
 BUY_META_PATH = Path("sequence_metadata_15m_buy_base.parquet")
+
+# Multi-timeframe aggregation specs (expressed in 15m bars)
+TIMEFRAME_SPECS = [
+    ("15m", 1),
+    ("1h", 4),
+    ("2h", 8),
+    ("3h", 12),
+    ("4h", 16),
+]
+BAR_SECONDS = 900
 
 # Resistance-aware bonus shaping
 RESIST_NEAR_TOL_PCT = 1.0    # within 1% of nearest resistance counts as "near" (spec requirement)
@@ -537,9 +547,7 @@ def prepare_new_kline_dataframe(
         if "mint" not in d.columns:
             d["mint"] = d.get("symbol", "GLOBAL_SOL")
         for col in BASE_KLINE_NUMERIC_COLUMNS:
-            if f"{col}_raw" not in d.columns and col in d.columns:
                 numeric = _ensure_numeric(d[col]).astype(np.float32)
-                d[f"{col}_raw"] = numeric.to_numpy(copy=True)
         return _ensure_predictive_columns(d)
 
     if "open_time" not in d.columns:
@@ -630,6 +638,90 @@ def normalize_new_kline_features(candles: pd.DataFrame) -> pd.DataFrame:
         norm = (series - med) / scale
         candles[col] = np.clip(np.nan_to_num(norm, nan=0.0, posinf=0.0, neginf=0.0), -10.0, 10.0)
     return candles
+
+
+def _aggregate_timeframe(raw_df: pd.DataFrame, bars_per_bucket: int) -> pd.DataFrame:
+    """
+    Downsample 15m raw OHLCV to a larger timeframe by simple OHLCV aggregation.
+    Maintains start-aligned buckets so that each aggregated candle spans an
+    integer number of 15m bars and shares the same temporal grid as the 15m data.
+    """
+    df = raw_df.copy()
+    if "open_time" not in df.columns:
+        raise KeyError("raw_df must include open_time for aggregation")
+
+    ts = pd.to_datetime(df["open_time"], utc=True)
+    bucket_seconds = BAR_SECONDS * bars_per_bucket
+    bucket_id = (ts.view("int64") // 1_000_000_000) // bucket_seconds
+    df["bucket_id"] = bucket_id
+
+    agg_dict = {
+        "open_time": ("open_time", "min"),
+        "open": ("open", "first"),
+        "high": ("high", "max"),
+        "low": ("low", "min"),
+        "close": ("close", "last"),
+        "volume": ("volume", "sum"),
+        "quote_asset_volume": ("quote_asset_volume", "sum"),
+        "number_of_trades": ("number_of_trades", "sum"),
+        "taker_buy_base_asset_volume": ("taker_buy_base_asset_volume", "sum"),
+        "taker_buy_quote_asset_volume": ("taker_buy_quote_asset_volume", "sum"),
+    }
+    if "symbol" in df.columns:
+        agg_dict["symbol"] = ("symbol", "first")
+
+    agg = df.groupby("bucket_id").agg(**agg_dict).reset_index(drop=True)
+
+    agg["open_time"] = pd.to_datetime(agg["open_time"], utc=True)
+    return agg
+
+
+def _align_scale_features(
+    base_ts: pd.Series,
+    scale_df: pd.DataFrame,
+    feature_cols: Sequence[str],
+    bars_per_bucket: int,
+) -> np.ndarray:
+    """Map aggregated timeframe rows back to each 15m bar by shared bucket_id."""
+    bucket_seconds = BAR_SECONDS * bars_per_bucket
+    base_bucket = (base_ts.view("int64") // 1_000_000_000) // bucket_seconds
+
+    scale_df = scale_df.copy()
+    scale_df["bucket_id"] = (scale_df["timestamp"].view("int64") // 1_000_000_000) // bucket_seconds
+    scale_map = scale_df.set_index("bucket_id")[list(feature_cols)]
+
+    aligned = scale_map.reindex(base_bucket).to_numpy(np.float32)
+    aligned = np.nan_to_num(aligned, nan=0.0, posinf=0.0, neginf=0.0)
+    return aligned
+
+
+def build_multiscale_feature_tensor(
+    base_candles: pd.DataFrame,
+    raw_df: pd.DataFrame,
+    predictive_generator: Optional[PredictiveFeatureGenerator],
+) -> Tuple[np.ndarray, List[str]]:
+    """
+    Build per-timeframe normalized features aligned to every 15m row.
+    Returns:
+        feature_tensor: [T, S, F] where S=len(TIMEFRAME_SPECS), F=len(NEW_KLINE_NUMERIC_COLUMNS)
+        scale_order: list of timeframe labels matching S dimension order
+    """
+    feature_cols = list(NEW_KLINE_NUMERIC_COLUMNS)
+    scale_order = [name for name, _ in TIMEFRAME_SPECS]
+
+    aligned_features: Dict[str, np.ndarray] = {}
+    # Base 15m already prepared/normalized
+    aligned_features["15m"] = base_candles[feature_cols].to_numpy(np.float32)
+    base_ts = base_candles["timestamp"]
+
+    for name, bars in TIMEFRAME_SPECS[1:]:
+        agg_raw = _aggregate_timeframe(raw_df, bars)
+        agg_prepared = prepare_new_kline_dataframe(agg_raw, predictive_generator=predictive_generator)
+        agg_normalized = normalize_new_kline_features(agg_prepared)
+        aligned_features[name] = _align_scale_features(base_ts, agg_normalized, feature_cols, bars)
+
+    feature_tensor = np.stack([aligned_features[name] for name in scale_order], axis=1)
+    return feature_tensor.astype(np.float32), scale_order
 
 
 def event_time_labels_drawdown(close: np.ndarray, hist: int, horizon: int, hold: int, bps: int) -> np.ndarray:
@@ -804,19 +896,26 @@ def extract_sequences_from_new_kline(
     min_window_range_bps: float,
     hold_minutes: int,
     bps: int,
+    *,
+    feature_tensor: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, np.ndarray, pd.DataFrame]:
     hist = max(hist_candles, NEW_HISTORY_CANDLES)
     horizon = max(horizon_candles, NEW_FUTURE_CANDLES)
     min_total = hist + horizon
+    n_scales = len(TIMEFRAME_SPECS)
 
     if len(candles) < min_total:
         return (
-            np.zeros((0, hist, 1, len(NEW_KLINE_NUMERIC_COLUMNS) + 1), dtype=np.float32),
+            np.zeros((0, hist, n_scales, len(NEW_KLINE_NUMERIC_COLUMNS) + 1), dtype=np.float32),
             np.zeros((0, hist, 1), dtype=np.float32),
             pd.DataFrame(),
         )
 
-    base_features = candles[NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
+    if feature_tensor is None:
+        base_features = candles[NEW_KLINE_NUMERIC_COLUMNS].to_numpy(np.float32)
+        feature_tensor = base_features[:, None, :]
+    n_scales = feature_tensor.shape[1]
+
     close_raw = candles["close_raw"].astype(np.float32).values
     volume_raw = candles.get("quote_asset_volume_raw", candles["quote_asset_volume"]).astype(np.float32).values
     high_raw = candles.get("high_raw", candles["high"]).astype(np.float32).values
@@ -849,7 +948,7 @@ def extract_sequences_from_new_kline(
         if seq_end < STRUCT_SUPPORT_WINDOW:
             continue
 
-        seq_features = base_features[seq_start:seq_end]
+        seq_features = feature_tensor[seq_start:seq_end]  # [hist, S, F]
         seq_prices = close_raw[seq_start:seq_end]
         future_prices = close_raw[seq_end:future_end]
         future_highs = high_raw[seq_end:future_end]
@@ -873,10 +972,11 @@ def extract_sequences_from_new_kline(
         linked_buy_price = np.nan
         buy_to_sell_return = 0.0
         buy_to_sell_minutes = 0
+        # Entry indicator only on the 15m token (index 0) at current bar
+        entry_indicator = np.zeros((hist, n_scales, 1), dtype=np.float32)
+        entry_indicator[-1, 0, 0] = 1.0
 
-        entry_indicator[-1, 0] = 1.0
-
-        seq_tensor = np.concatenate([seq_features, entry_indicator], axis=1)
+        seq_tensor = np.concatenate([seq_features, entry_indicator], axis=2)  # [hist, S, F+1]
 
         # Simple recency attention prior
         attn = np.full(hist, ATTN_BASE_WEIGHT, dtype=np.float32)
@@ -1157,12 +1257,12 @@ def extract_sequences_from_new_kline(
 
     if not X_list:
         return (
-            np.zeros((0, hist, 1, len(NEW_KLINE_NUMERIC_COLUMNS) + 1), dtype=np.float32),
+            np.zeros((0, hist, n_scales, len(NEW_KLINE_NUMERIC_COLUMNS) + 1), dtype=np.float32),
             np.zeros((0, hist, 1), dtype=np.float32),
             pd.DataFrame(),
         )
 
-    X = np.stack(X_list).astype(np.float32)[:, :, None, :]
+    X = np.stack(X_list).astype(np.float32)
     A = np.stack(A_list).astype(np.float32)[:, :, None]
     M = pd.DataFrame(meta_records)
     return X, A, M
@@ -1211,6 +1311,10 @@ def main() -> None:
     candles = normalize_new_kline_features(candles)
     candles.to_parquet(out_dir / "new_candles_15m_sell.parquet", index=False)
 
+    # Build multiscale feature tensor and attach for extraction
+    feature_tensor, scale_order = build_multiscale_feature_tensor(candles, raw_df, predictive_gen)
+    log(f"Multiscale features built with scales={scale_order}; tensor shape={feature_tensor.shape}")
+
     X, A, M = extract_sequences_from_new_kline(
         candles=candles,
         hist_candles=args.hist,
@@ -1218,6 +1322,7 @@ def main() -> None:
         min_window_range_bps=args.min_window_range_bps,
         hold_minutes=args.hold,
         bps=args.bps,
+        feature_tensor=feature_tensor,
     )
 
     if len(M) == 0:

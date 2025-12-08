@@ -186,7 +186,7 @@ def build_take_profit_distribution(
 # ---------- Dataset ----------
 class CryptoSequenceDataset(Dataset):
     def __init__(self, X, A, M, split='train', create_ranking=True, hazard_horizon=30,
-                 horizon_minutes=None, setup_info=None):
+                 horizon_minutes=None, setup_info=None, context_bars: int | None = None):
         self.X = np.asarray(X, dtype=np.float32)
         self.A = np.asarray(A, dtype=np.float32)
         self.M = M.copy()
@@ -194,6 +194,10 @@ class CryptoSequenceDataset(Dataset):
         self.H = int(hazard_horizon)
         self.horizon_minutes = sorted(horizon_minutes or [])
         self.setup_info = setup_info or {}
+        total_bars = self.X.shape[1] if self.X.ndim >= 3 else 0
+        self.context_bars = int(context_bars) if context_bars is not None else total_bars
+        self.context_bars = max(1, min(self.context_bars, total_bars))
+        self.future_bars = max(0, total_bars - self.context_bars)
 
         all_return_cols = [c for c in self.M.columns if c.startswith('return_')]
         if not self.horizon_minutes:
@@ -301,7 +305,7 @@ class CryptoSequenceDataset(Dataset):
         if combined_setup is not None:
             self._append_setup_features(combined_setup)
 
-        print(f"{split.upper()} dataset: {len(self.X)} sequences")
+        print(f"{split.upper()} dataset: {len(self.X)} sequences (context={self.context_bars}, future={self.future_bars})")
 
     def _create_ranking_targets(self):
         print("Creating continuous percentile + graded relevance targets (aux)...")
@@ -1139,9 +1143,19 @@ class ROIOptimizedLoss(nn.Module):
 class TrainingManager:
     def __init__(self, model, train_loader, val_loader, device='cuda', lr=3e-4,
                  hazard_horizon=30, use_roi_training=True, horizon_minutes=None,
-                 target_prior_override=None):
+                 target_prior_override=None,
+                 context_bars: int | None = None,
+                 future_bars: int = 0,
+                 bidir_train_minutes: bool = False):
         self.model = model.to(device)
         self.horizon_minutes = horizon_minutes or []
+        self.context_bars = context_bars
+        self.future_bars = max(0, int(future_bars))
+        self.bidir_train_minutes = bidir_train_minutes
+        if self.context_bars is None and hasattr(train_loader.dataset, "context_bars"):
+            self.context_bars = int(train_loader.dataset.context_bars)
+        if self.future_bars == 0 and hasattr(train_loader.dataset, "future_bars"):
+            self.future_bars = int(train_loader.dataset.future_bars)
         self.collapse_detection_window = 10
         self.variance_history = []
         self.collapse_threshold = 0.01
@@ -1439,7 +1453,14 @@ class TrainingManager:
                 targets['tp_best_step'] = batch_targets['tp_best_step'].to(self.device)
 
             self.optimizer.zero_grad()
-            out = self.model(seq, attention_weights=att, token_ids=ids)
+            ctx_bars_eff = self.context_bars or seq.shape[1]
+            out = self.model(
+                seq,
+                attention_weights=att,
+                token_ids=ids,
+                context_bars=ctx_bars_eff,
+                bidir_minutes=self.bidir_train_minutes,
+            )
             loss, parts = self.loss_fn(out['predictions'], targets, batch, epoch=epoch)
             if torch.isnan(loss) or torch.isinf(loss):
                 continue
@@ -1513,7 +1534,14 @@ class TrainingManager:
                 if 'tp_best_step' in batch_targets:
                     targets['tp_best_step'] = batch_targets['tp_best_step'].to(self.device)
 
-                out = self.model(seq, attention_weights=att, token_ids=ids)
+                ctx_bars_eff = self.context_bars or seq.shape[1]
+                out = self.model(
+                    seq,
+                    attention_weights=att,
+                    token_ids=ids,
+                    context_bars=ctx_bars_eff,
+                    bidir_minutes=False,
+                )
                 loss, _ = self.loss_fn(out['predictions'], targets, batch, epoch=0)
                 if torch.isnan(loss) or torch.isinf(loss): continue
                 losses.append(float(loss.item()))
@@ -1806,6 +1834,36 @@ def main(argv=None):
         default=_env_precision_default("TRAIN_SELL_PRECISION"),
         help="Numeric precision for model weights/activations (default: fp32).",
     )
+    parser.add_argument(
+        "--context-bars",
+        type=int,
+        default=None,
+        help="Context bars (15m each) kept for inference/validation (default: auto = total - future).",
+    )
+    parser.add_argument(
+        "--future-bars",
+        type=int,
+        default=60,
+        help="Extra future bars appended during training only (default: 60 bars ≈ 15h).",
+    )
+    parser.add_argument(
+        "--bidir-train-minutes",
+        dest="bidir_train_minutes",
+        action="store_true",
+        default=True,
+        help="Use bidirectional attention across bars during training (default: enabled; inference stays causal).",
+    )
+    parser.add_argument(
+        "--no-bidir-train-minutes",
+        dest="bidir_train_minutes",
+        action="store_false",
+        help="Disable bidirectional attention across bars during training.",
+    )
+    parser.add_argument(
+        "--no-rebuild",
+        action="store_true",
+        help="Skip rebuilding feature bundles; use previously saved datasets.",
+    )
     args = parser.parse_args(argv)
     precision = args.precision
 
@@ -1816,8 +1874,11 @@ def main(argv=None):
     print(f"🧮 Training precision set to {precision} on {device}.")
     np.random.seed(42); torch.manual_seed(42)
 
-    dataset_path = _rebuild_sell_feature_bundles()
-    print(f"✓ SELL features refreshed from {dataset_path}")
+    if args.no_rebuild:
+        print("⏩ Skipping feature rebuild (using existing bundles).")
+    else:
+        dataset_path = _rebuild_sell_feature_bundles()
+        print(f"✓ SELL features refreshed from {dataset_path}")
 
     (X_base, A_base, metadata_base), (X_aug, A_aug, metadata_aug), horizon_minutes, setup_info = load_data()
     if not horizon_minutes:
@@ -1843,10 +1904,17 @@ def main(argv=None):
     A_train_full = A_aug[train_mask_aug]
     M_train_full = metadata_aug.loc[train_mask_aug].reset_index(drop=True)
 
+    total_bars = X_train_full.shape[1]
+    ctx_bars = args.context_bars if args.context_bars is not None else max(1, total_bars - args.future_bars)
+    fut_bars = args.future_bars
+    if ctx_bars + fut_bars > total_bars:
+        fut_bars = max(0, total_bars - ctx_bars)
+        print(f"⚠️ Adjusted future-bars to {fut_bars} to fit available length ({total_bars}).")
+
     train_ds = CryptoSequenceDataset(
         X_train_full, A_train_full, M_train_full,
         'train', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info
+        setup_info=setup_info, context_bars=ctx_bars
     )
 
     stats = getattr(train_ds, 'setup_cont_stats', None)
@@ -1865,7 +1933,7 @@ def main(argv=None):
     val_ds   = CryptoSequenceDataset(
         X_base[va_idx], A_base[va_idx], metadata_base.iloc[va_idx].reset_index(drop=True),
         'val', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info
+        setup_info=setup_info, context_bars=ctx_bars
     )
     
     # SANITY CHECK: Training positive rate
@@ -1918,7 +1986,9 @@ def main(argv=None):
 
     trainer = TrainingManager(model, train_loader, val_loader, device=device, lr=3e-4,
                               hazard_horizon=WINDOW_FUTURE_CANDLES, use_roi_training=True,
-                              horizon_minutes=horizon_minutes, target_prior_override=prior_override)
+                              horizon_minutes=horizon_minutes, target_prior_override=prior_override,
+                              context_bars=ctx_bars, future_bars=fut_bars,
+                              bidir_train_minutes=args.bidir_train_minutes)
     trainer.train(num_epochs=100, save_every=3)
 
 

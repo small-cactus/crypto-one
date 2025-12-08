@@ -710,6 +710,7 @@ def infer(
     sell_hazard_weight: Optional[float] = None,
     checkpoint_override: Optional[Path] = None,
     experiment2_zero_missing: bool = False,
+    buy_checkpoint_override: Optional[Path] = None,
 ) -> Tuple[Predictions, Dict[str, Any], torch.nn.Module]:
     captured_logs: List[str] = []
 
@@ -722,7 +723,11 @@ def infer(
             print(message)
 
     bundle = bundle_override or load_bundle(mode, variant="base")
-    checkpoint = Path(checkpoint_override) if checkpoint_override is not None else _resolve_best_checkpoint(mode)
+    # Allow explicit buy override if provided (for ranking flow)
+    if mode == "buy" and buy_checkpoint_override is not None:
+        checkpoint = Path(buy_checkpoint_override)
+    else:
+        checkpoint = Path(checkpoint_override) if checkpoint_override is not None else _resolve_best_checkpoint(mode)
     _log(f"Checkpoint: {checkpoint}")
     callback = _log if (quiet or log is not None) else None
     model = build_model(
@@ -915,6 +920,113 @@ def _force_zero_features_by_name(
     return updated, applied, missing
 
 
+# ---------- Ranking recent BUY/SELL checkpoints ----------
+def rank_buy_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
+    device = ensure_device(args.device)
+    precision_tag = args.precision
+    if precision_tag == "auto":
+        precision_tag = "fp16" if torch.cuda.is_available() else "fp32"
+    dtype = _precision_to_dtype(precision_tag)
+
+    pattern = "checkpoint_epoch_*.pt"
+    all_ckpts = sorted(Path(".").glob(pattern), key=lambda p: p.stat().st_mtime, reverse=True)
+    if not all_ckpts:
+        print(c("⚠️ No checkpoint_epoch_*.pt files found to rank.", YELLOW))
+        return None, None
+    horizon = float(args.rank_window_hours)
+    newest_mtime = all_ckpts[0].stat().st_mtime
+    newest_dt = datetime.fromtimestamp(newest_mtime, tz=timezone.utc)
+    newest_age_min = (datetime.now(timezone.utc) - newest_dt).total_seconds() / 60.0
+
+    checkpoints_window = [p for p in all_ckpts if newest_mtime - p.stat().st_mtime <= horizon * 3600]
+    if not checkpoints_window:
+        checkpoints_window = all_ckpts[:1]
+
+    TEN_MINUTES = 10 * 60
+    checkpoints_seq: List[Path] = []
+    gap_stop: Optional[Tuple[Path, Path, float]] = None
+    for ckpt in checkpoints_window:
+        if not checkpoints_seq:
+            checkpoints_seq.append(ckpt)
+            continue
+        gap = abs(checkpoints_seq[-1].stat().st_mtime - ckpt.stat().st_mtime)
+        if gap <= TEN_MINUTES:
+            checkpoints_seq.append(ckpt)
+        else:
+            gap_stop = (checkpoints_seq[-1], ckpt, gap)
+            break
+    if not checkpoints_seq:
+        checkpoints_seq = [checkpoints_window[0]]
+
+    checkpoints = checkpoints_seq
+
+    print(header(f"Ranking {len(checkpoints)} BUY checkpoints (window {horizon}h, contiguous≤10m)"))
+    print(f"  • Newest checkpoint {all_ckpts[0].name} at {newest_dt.isoformat()} (age {newest_age_min:.1f}m)")
+    if gap_stop is not None:
+        prev_ckpt, skipped_ckpt, gap_seconds = gap_stop
+        print(
+            f"  • Stopped after gap of {gap_seconds/60:.1f}m between {prev_ckpt.name} and {skipped_ckpt.name}; older checkpoints treated as prior run"
+        )
+        if len(checkpoints) < len(checkpoints_window):
+            print(f"  • Skipped {len(checkpoints_window) - len(checkpoints)} older checkpoint(s) beyond the gap")
+    elif len(checkpoints) < len(checkpoints_window):
+        skipped = len(checkpoints_window) - len(checkpoints)
+        print(f"  • Skipped {skipped} checkpoint(s) more than 10 minutes from newest")
+
+    import feature_builder_15m_buy as fb_buy  # noqa: WPF001
+
+    raw_df, dataset_meta = load_full_dataset(args.data)
+    rows_total = dataset_meta["rows"]
+    pct = float(args.dataset_percent)
+    rows_used = max(1, int(math.ceil(rows_total * pct / 100.0))) if pct < 100.0 else rows_total
+    raw_df = raw_df.tail(rows_used).reset_index(drop=True)
+    print(f"  • Using {rows_used:,}/{rows_total:,} rows ({pct:.1f}% slice)")
+
+    total_steps = 2 + len(checkpoints)
+    stage = ProgressStage(1, total_steps, "Rank BUY checkpoints")
+    stage.start("building BUY features")
+    buy_bundle, _, _ = build_mode_bundle(raw_df, fb_buy, "buy", match_trading=bool(getattr(args, "experiment4", False)))
+
+    best_ckpt = None
+    best_roi = -1e9
+    best_record = None
+
+    for idx, ckpt in enumerate(checkpoints, start=1):
+        stage.update(completed=1 + idx, total=stage.total, detail=f"[{idx}/{len(checkpoints)}] buy inference {ckpt.name}")
+        buy_preds, _, _ = infer(
+            "buy",
+            device,
+            args.batch_size,
+            bundle_override=buy_bundle,
+            dtype=dtype,
+            checkpoint_override=ckpt,
+            quiet=True,
+            experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
+            buy_checkpoint_override=getattr(args, "buy_checkpoint_override", None),
+        )
+
+        if buy_preds.metadata.empty:
+            continue
+        pred_df = buy_preds.as_pandas()
+        roi_key = "roi_expected_return" if "roi_expected_return" in pred_df else None
+        score = float(pred_df[roi_key].mean()) if roi_key else float(pred_df["logits"].mean())
+        if score > best_roi:
+            best_roi = score
+            best_ckpt = ckpt
+            best_record = {"score": score}
+
+    stage.end("ranking complete")
+
+    if best_ckpt is None:
+        print(c("⚠️ No valid BUY checkpoints produced ROI results.", YELLOW))
+        return None, None
+
+    shutil.copy2(best_ckpt, Path("best_model.pt"))
+    print(c(f"\n🏁 Best BUY checkpoint: {best_ckpt.name} score={best_roi:.4f}", GREEN))
+
+    return best_ckpt, best_record
+
+
 # ---------- Ranking recent SELL checkpoints ----------
 def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Optional[Dict[str, Any]]]:
     device = ensure_device(args.device)
@@ -945,9 +1057,12 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
     for ckpt in checkpoints_window:
         if not checkpoints_seq:
             checkpoints_seq.append(ckpt)
+            # If we already hit epoch 1, it's definitely the prior run—stop immediately.
+            if ckpt.name.startswith("checkpoint_epoch_001"):
+                break
             continue
         gap = abs(checkpoints_seq[-1].stat().st_mtime - ckpt.stat().st_mtime)
-        if gap <= TEN_MINUTES:
+        if gap <= TEN_MINUTES and not ckpt.name.startswith("checkpoint_epoch_001"):
             checkpoints_seq.append(ckpt)
         else:
             gap_stop = (checkpoints_seq[-1], ckpt, gap)
@@ -997,6 +1112,7 @@ def rank_sell_checkpoints(args: argparse.Namespace) -> Tuple[Optional[Path], Opt
         dtype=dtype,
         quiet=True,
         experiment2_zero_missing=bool(getattr(args, "experiment2", False)),
+        buy_checkpoint_override=getattr(args, "buy_checkpoint_override", None),
     )
 
     # Phase 1: sell inference for all checkpoints (no grid yet)
@@ -6997,6 +7113,11 @@ def parse_args() -> argparse.Namespace:
         help="Evaluate recent sell checkpoints, pick best by total ROI, copy to best_model_sell.pt, and continue with that model.",
     )
     parser.add_argument(
+        "--rank-buy-checkpoints",
+        action="store_true",
+        help="Evaluate recent buy checkpoints, pick best by avg ROI expectation, copy to best_model.pt, and continue with that model.",
+    )
+    parser.add_argument(
         "--rank-window-hours",
         type=float,
         default=24.0,
@@ -7170,6 +7291,11 @@ def parse_args() -> argparse.Namespace:
         help="Write machine-readable results (JSON/JSON.gz) with trades, candles, thresholds, and metrics.",
     )
     args = parser.parse_args()
+    # Ensure optional overrides exist to prevent AttributeError when not set
+    if not hasattr(args, "buy_checkpoint_override"):
+        args.buy_checkpoint_override = None
+    if not hasattr(args, "sell_checkpoint_override"):
+        args.sell_checkpoint_override = None
     # Parse optional TP/Hazard weight sweeps
     def _parse_weights(raw: str) -> Optional[List[float]]:
         if not raw:
@@ -7254,7 +7380,14 @@ def main() -> None:
         if best_ckpt is None:
             return
         args.sell_checkpoint_override = best_ckpt
-        print(c(f"Continuing full evaluation using ranked best checkpoint {best_ckpt}", GREEN))
+        print(c(f"Continuing full evaluation using ranked best SELL checkpoint {best_ckpt}", GREEN))
+
+    if args.rank_buy_checkpoints:
+        best_ckpt, _ = rank_buy_checkpoints(args)
+        if best_ckpt is None:
+            return
+        args.buy_checkpoint_override = best_ckpt
+        print(c(f"Continuing full evaluation using ranked best BUY checkpoint {best_ckpt}", GREEN))
 
     if args.unseen_inference:
         run_unseen_inference(args, device, precision_dtype)

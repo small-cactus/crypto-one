@@ -413,13 +413,41 @@ def build_model(
         model = factory(**kwargs).to(device)
 
     if state is not None:
+        if isinstance(state, dict):
+            model_sd = model.state_dict()
+
+            def _resize_embed(weight: torch.Tensor, target_shape: torch.Size) -> torch.Tensor:
+                # target_shape: [new_vocab, dim], weight: [old_vocab, dim]
+                old_vocab, dim = weight.shape
+                new_vocab = target_shape[0]
+                if dim != target_shape[1]:
+                    return weight  # fallback; let drop logic handle
+                if new_vocab == old_vocab:
+                    return weight
+                if new_vocab < old_vocab:
+                    return weight[:new_vocab, :]
+                # pad by repeating last row
+                pad_rows = new_vocab - old_vocab
+                pad = weight[-1:, :].expand(pad_rows, -1)
+                return torch.cat([weight, pad], dim=0)
+
+            dropped = []
+            for k, v in list(state.items()):
+                if k in model_sd and model_sd[k].shape != v.shape:
+                    if "pos_encoding.second_embeddings.weight" in k or "pos_encoding.minute_embeddings.weight" in k:
+                        resized = _resize_embed(v, model_sd[k].shape)
+                        if resized.shape == model_sd[k].shape:
+                            state[k] = resized
+                            continue
+                    dropped.append(k)
+                    del state[k]
+            if dropped:
+                _emit(f"⚠️  Dropped {len(dropped)} incompatible keys (e.g., {dropped[:5]}) before loading {ckpt_path.name}.")
         try:
             missing = model.load_state_dict(state, strict=False)
-            if missing.missing_keys:
+            if hasattr(missing, "missing_keys") and missing.missing_keys:
                 _emit(f"⚠️  Missing {len(missing.missing_keys)} keys when loading {ckpt_path.name}; kept initialised values.")
         except RuntimeError as exc:
-            # Size mismatch (e.g., legacy checkpoints with new grouped-token arch). Fall back to randomly
-            # initialised weights so inference can proceed; user should retrain with the new architecture.
             _emit(f"⚠️  Failed to load checkpoint {ckpt_path.name} due to shape mismatch: {exc}. Using fresh weights for {mode} model.")
 
     model.eval()

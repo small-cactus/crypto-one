@@ -298,6 +298,8 @@ class HierarchicalPatternAwareAttention(nn.Module):
         self,
         x: torch.Tensor,
         prior_weights: Optional[torch.Tensor] = None,
+        *,
+        bidir_minutes: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         """
         Args:
@@ -356,12 +358,13 @@ class HierarchicalPatternAwareAttention(nn.Module):
 
             scores = (q @ k.transpose(-2, -1)) / self.scale  # [B, heads, M, M]
 
-            # Causal mask over minutes
-            causal_mask = torch.triu(
-                torch.ones(M, M, device=x.device, dtype=torch.bool),
-                diagonal=1,
-            )
-            scores = scores.masked_fill(causal_mask, float("-inf"))
+            if not bidir_minutes:
+                # Causal mask over minutes
+                causal_mask = torch.triu(
+                    torch.ones(M, M, device=x.device, dtype=torch.bool),
+                    diagonal=1,
+                )
+                scores = scores.masked_fill(causal_mask, float("-inf"))
 
             # Apply recency prior only over minutes (keys)
             if prior_weights is not None:
@@ -422,8 +425,13 @@ class HierarchicalTransformerLayer(nn.Module):
         prior_weights: Optional[torch.Tensor],
         gamma: Optional[torch.Tensor],
         beta: Optional[torch.Tensor],
+        bidir_minutes: bool,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        y, attn_weights = self.attn(self.norm1(self._apply_film(x, gamma, beta)), prior_weights)
+        y, attn_weights = self.attn(
+            self.norm1(self._apply_film(x, gamma, beta)),
+            prior_weights,
+            bidir_minutes=bidir_minutes,
+        )
         return x + self.dropout(y), attn_weights
 
     def _feedforward_block(
@@ -441,6 +449,8 @@ class HierarchicalTransformerLayer(nn.Module):
         prior_weights: Optional[torch.Tensor] = None,
         gamma: Optional[torch.Tensor] = None,
         beta: Optional[torch.Tensor] = None,
+        *,
+        bidir_minutes: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if self.use_checkpointing and x.requires_grad:
             x_attn, attn_weights = checkpoint.checkpoint(
@@ -449,6 +459,7 @@ class HierarchicalTransformerLayer(nn.Module):
                 prior_weights,
                 gamma,
                 beta,
+                bidir_minutes,
                 use_reentrant=False,
             )
             x_out = checkpoint.checkpoint(
@@ -459,7 +470,9 @@ class HierarchicalTransformerLayer(nn.Module):
                 use_reentrant=False,
             )
         else:
-            x_attn, attn_weights = self._attention_block(x, prior_weights, gamma, beta)
+            x_attn, attn_weights = self._attention_block(
+                x, prior_weights, gamma, beta, bidir_minutes
+            )
             x_out = self._feedforward_block(x_attn, gamma, beta)
 
         return x_out, attn_weights
@@ -920,6 +933,9 @@ class HierarchicalBuySignalTransformer(nn.Module):
         attention_weights: Optional[torch.Tensor] = None,  # [B, M] or [B, M, 1]
         token_ids: Optional[torch.Tensor] = None,
         cross_token_bank: Optional[torch.Tensor] = None,
+        *,
+        context_bars: Optional[int] = None,
+        bidir_minutes: bool = False,
     ) -> Dict[str, torch.Tensor]:
         B, M, S, n_features = x.shape
 
@@ -1032,11 +1048,22 @@ class HierarchicalBuySignalTransformer(nn.Module):
             if setup_latent is not None:
                 film_out = self.film_mlps[idx](setup_latent)  # [B, 2H]
                 gamma, beta = torch.chunk(film_out, chunks=2, dim=-1)
-            h, _ = layer(h, prior_weights=prior_minutes, gamma=gamma, beta=beta)  # [B, M, S, H]
+            h, _ = layer(
+                h,
+                prior_weights=prior_minutes,
+                gamma=gamma,
+                beta=beta,
+                bidir_minutes=bidir_minutes,
+            )  # [B, M, S, H]
 
         # ---- Aggregate over feature-group tokens -> per-minute sequence ----
         h_bar = h.mean(dim=2)  # [B, M, H]
-        h_seq = h_bar          # [B, T=M, H]
+        h_seq_full = h_bar     # [B, T=M, H]
+
+        # Context slicing (training may include extra future bars)
+        ctx_bars = context_bars if context_bars is not None else M
+        ctx_bars = max(1, min(ctx_bars, M))
+        h_seq = h_seq_full[:, :ctx_bars, :]
 
         # ---- Setup prediction head (optional) ----
         preds: Dict[str, torch.Tensor] = {}
@@ -1078,7 +1105,8 @@ class HierarchicalBuySignalTransformer(nn.Module):
             "predictions": preds,
             "group_probs": group_probs,
             "contrastive_features": contrastive_features,
-            "hidden_states": h_seq,  # [B, M, H] sequence representation
+            "hidden_states": h_seq,          # Context-only sequence representation
+            "hidden_states_full": h_seq_full,  # Includes future bars (if provided)
         }
 
 

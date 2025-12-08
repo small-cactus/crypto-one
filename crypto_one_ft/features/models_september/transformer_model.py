@@ -221,13 +221,55 @@ class HierarchicalPatternAwareAttention(nn.Module):
         self.within_weight = nn.Parameter(torch.tensor(0.6))  # 60% within-minute
         self.across_weight = nn.Parameter(torch.tensor(0.4))  # 40% across-minute
 
-    def forward(self, x, prior_weights=None):
+    def forward(
+        self,
+        x,
+        prior_weights=None,
+        *,
+        bidir_minutes: bool = False,
+        bidir_seconds: bool = False,
+        attn_mask_flat: Optional[torch.Tensor] = None,
+    ):
         """
         Input: x [B, M, S, hidden_dim] where M=periods, S=sub-steps
         Output: [B, M, S, hidden_dim] maintaining hierarchical structure
         """
         B, M, S, hidden_dim = x.shape  # [batch, periods, sub_steps, hidden_dim]
         x = torch.nan_to_num(x, nan=0.0, posinf=1e6, neginf=-1e6)
+
+        # Optional flattened global attention path for training with future tokens
+        if attn_mask_flat is not None:
+            L = M * S
+            x_flat = x.reshape(B, L, hidden_dim)
+
+            q = self.within_minute_q(x_flat).reshape(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+            k = self.within_minute_k(x_flat).reshape(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+            v = self.within_minute_v(x_flat).reshape(B, L, self.num_heads, self.head_dim).transpose(1, 2)
+
+            mask = attn_mask_flat
+            if mask.dim() == 3:  # [B, L, L]
+                mask = mask.unsqueeze(1)  # [B, 1, L, L]
+            if mask.shape[1] == 1:
+                mask = mask.expand(-1, self.num_heads, -1, -1)  # [B, H, L, L]
+
+            scores = (q @ k.transpose(-2, -1)) / self.scale  # [B, H, L, L]
+            if mask.dtype == torch.bool:
+                scores = scores.masked_fill(~mask, float("-inf"))
+            else:
+                scores = scores + mask
+
+            attn = F.softmax(scores, dim=-1)
+            attn = torch.nan_to_num(attn, nan=1.0 / max(L, 1))
+            out = (attn @ v).transpose(1, 2).reshape(B, L, hidden_dim)
+            output = out.reshape(B, M, S, hidden_dim)
+
+            # Compact attention: keep last context minute's seconds block if possible
+            if L >= S:
+                compact_attn = attn[:, :, -S:, -S:].detach()
+            else:
+                compact_attn = attn.detach()
+
+            return output, compact_attn
         
         # === WITHIN-MINUTE ATTENTION ===
         # Process each period independently, attending across its sub-steps
@@ -244,13 +286,16 @@ class HierarchicalPatternAwareAttention(nn.Module):
             # Attention scores
             scores = (q @ k.transpose(-2, -1)) / self.scale  # [B, num_heads, S, S]
             
-            # Causal mask (current and previous seconds only)
-            causal_mask = torch.triu(torch.ones(S, S, device=x.device, dtype=torch.bool), diagonal=1)
-            scores = scores.masked_fill(causal_mask, float('-inf'))
+            if not bidir_seconds:
+                # Causal mask (current and previous seconds only)
+                causal_mask = torch.triu(torch.ones(S, S, device=x.device, dtype=torch.bool), diagonal=1)
+                scores = scores.masked_fill(causal_mask, float('-inf'))
             
             # Apply prior weights if available
             if prior_weights is not None and prior_weights.dim() == 3:  # [B, M, S]
-                pw = torch.nan_to_num(prior_weights[:, m, :], nan=0.1).clamp_(1e-6, 1.0)
+                pw = torch.nan_to_num(prior_weights[:, m, :], nan=0.1).clamp_(1e-6, 1.0)  # [B, S'] maybe
+                if pw.shape[-1] != S:
+                    pw = pw.mean(dim=-1, keepdim=True).expand(-1, S)
                 logp = torch.log(pw)  # [B, S]
                 bias = self.alpha.view(1, -1, 1, 1) * logp.view(B, 1, 1, S)
                 scores = scores + bias
@@ -285,9 +330,10 @@ class HierarchicalPatternAwareAttention(nn.Module):
             # Attention scores
             scores = (q @ k.transpose(-2, -1)) / self.scale  # [B, num_heads, M, M]
             
-            # Causal mask (current and previous minutes only)
-            causal_mask = torch.triu(torch.ones(M, M, device=x.device, dtype=torch.bool), diagonal=1)
-            scores = scores.masked_fill(causal_mask, float('-inf'))
+            if not bidir_minutes:
+                # Causal mask (current and previous minutes only)
+                causal_mask = torch.triu(torch.ones(M, M, device=x.device, dtype=torch.bool), diagonal=1)
+                scores = scores.masked_fill(causal_mask, float('-inf'))
             
             # Softmax and apply attention
             attn = F.softmax(scores, dim=-1)
@@ -334,21 +380,45 @@ class HierarchicalTransformerLayer(nn.Module):
         self.norm2 = nn.LayerNorm(hidden_dim, eps=1e-8)
         self.dropout = nn.Dropout(0.05)
 
-    def _attention_block(self, x, prior_weights):
-        y, attn_weights = self.attn(self.norm1(x), prior_weights)
+    def _attention_block(self, x, prior_weights, bidir_minutes, bidir_seconds, attn_mask_flat):
+        y, attn_weights = self.attn(
+            self.norm1(x),
+            prior_weights,
+            bidir_minutes=bidir_minutes,
+            bidir_seconds=bidir_seconds,
+            attn_mask_flat=attn_mask_flat,
+        )
         return x + self.dropout(y), attn_weights
     
     def _feedforward_block(self, x):
         f = self.ff(self.norm2(x))
         return x + self.dropout(f)
 
-    def forward(self, x, prior_weights=None):
+    def forward(
+        self,
+        x,
+        prior_weights=None,
+        *,
+        bidir_minutes: bool = False,
+        bidir_seconds: bool = False,
+        attn_mask_flat: Optional[torch.Tensor] = None,
+    ):
         if self.use_checkpointing and x.requires_grad:
             # Use gradient checkpointing to save memory
-            x_attn, attn_weights = checkpoint.checkpoint(self._attention_block, x, prior_weights, use_reentrant=False)
+            x_attn, attn_weights = checkpoint.checkpoint(
+                self._attention_block,
+                x,
+                prior_weights,
+                bidir_minutes,
+                bidir_seconds,
+                attn_mask_flat,
+                use_reentrant=False,
+            )
             x_out = checkpoint.checkpoint(self._feedforward_block, x_attn, use_reentrant=False)
         else:
-            x_attn, attn_weights = self._attention_block(x, prior_weights)
+            x_attn, attn_weights = self._attention_block(
+                x, prior_weights, bidir_minutes, bidir_seconds, attn_mask_flat
+            )
             x_out = self._feedforward_block(x_attn)
         
         return x_out, attn_weights
@@ -780,7 +850,18 @@ class HierarchicalBuySignalTransformer(nn.Module):
         # Ensure module parameters/buffers honor requested precision (defaults to fp32).
         self.to(dtype=self.model_dtype)
 
-    def forward(self, x, attention_weights=None, token_ids=None, cross_token_bank=None):
+    def forward(
+        self,
+        x,
+        attention_weights=None,
+        token_ids=None,
+        cross_token_bank=None,
+        *,
+        context_minutes: Optional[int] = None,
+        bidir_minutes: bool = False,
+        bidir_seconds: bool = False,
+        attn_mask_flat: Optional[torch.Tensor] = None,
+    ):
         """
         Forward pass for hierarchical transformer
         Input: x [B, M, S, F] where B=batch, M=minutes, S=seconds_per_minute, F=features
@@ -835,23 +916,34 @@ class HierarchicalBuySignalTransformer(nn.Module):
         # Combine encoding with positional info
         h = enc + x_pos  # [B, M, S, hidden_dim]
         
-        # Apply hierarchical transformer layers
+        # Apply hierarchical transformer layers (switchable causal/bidirectional)
         for lyr in self.layers:
-            h, _ = lyr(h, attention_weights)  # [B, M, S, hidden_dim]
+            h, _ = lyr(
+                h,
+                attention_weights,
+                bidir_minutes=bidir_minutes,
+                bidir_seconds=bidir_seconds,
+                attn_mask_flat=attn_mask_flat,
+            )  # [B, M, S, hidden_dim]
 
         # Aggregate hierarchical representation for prediction heads
-        # Use last second of last minute as final representation (most recent)
-        final_repr = h[:, -1, -1, :]  # [B, hidden_dim]
+        # Determine context slice (minutes that remain at inference)
+        ctx_minutes = context_minutes if context_minutes is not None else M
+        ctx_minutes = max(1, min(ctx_minutes, M))
+        ctx_tokens = ctx_minutes * S
+
+        # Use last second of last context minute as final representation
+        final_repr = h[:, ctx_minutes - 1, -1, :]  # [B, hidden_dim]
         
-        # Also create a sequence representation for backward compatibility
-        # Reshape to [B, M*S, hidden_dim] for existing prediction heads
-        h_seq = h.reshape(B, M*S, self.hidden_dim)  # [B, 1800, hidden_dim]
+        # Sequence representations
+        h_seq_full = h.reshape(B, M * S, self.hidden_dim)      # [B, M*S, hidden_dim]
+        h_seq_ctx = h_seq_full[:, :ctx_tokens, :]              # [B, ctx_tokens, hidden_dim]
 
         # Multi-horizon predictions (backward compatibility)
         preds = {}
         setup_latent = None
         if self.setup_head is not None:
-            setup_out = self.setup_head(h_seq)
+            setup_out = self.setup_head(h_seq_ctx)
             setup_components = []
             if 'logits' in setup_out:
                 preds['setup_bin_logits'] = setup_out['logits']
@@ -866,13 +958,13 @@ class HierarchicalBuySignalTransformer(nn.Module):
         for hzn in self.target_horizons:
             head = self.prediction_heads[f'horizon_{hzn}']
             # Use reshaped sequence representation
-            rank_s, ret = head(h_seq)
+            rank_s, ret = head(h_seq_ctx)
             preds[f'ranking_score_{hzn}m'] = rank_s
             preds[f'return_{hzn}m'] = ret
             preds[f'graded_relevance_{hzn}m'] = torch.clamp(rank_s, 0.0, 1.0)
 
         # Hazard predictions - use reshaped sequence representation
-        haz_logits, haz_probs, p1m, p5m, censor = self.event_head(h_seq)
+        haz_logits, haz_probs, p1m, p5m, censor = self.event_head(h_seq_ctx)
         preds['hazard_logits_30m'] = haz_logits
         preds['hazard_probs_30m'] = haz_probs
         preds['hazard_1m'] = p1m
@@ -880,20 +972,21 @@ class HierarchicalBuySignalTransformer(nn.Module):
         preds['hazard_censor'] = censor
 
         # ROI-optimized predictions - use reshaped sequence representation
-        roi_preds = self.roi_head(h_seq, setup_latent=setup_latent)
+        roi_preds = self.roi_head(h_seq_ctx, setup_latent=setup_latent)
         preds['roi_entry_confidence'] = roi_preds['entry_confidence']
         preds['roi_expected_return'] = roi_preds['expected_roi']
         preds['roi_risk_probability'] = roi_preds['risk_probability']
         preds['roi_prediction_confidence'] = roi_preds['prediction_confidence']
 
         if self.quantile_head is not None:
-            preds['roi_quantiles'] = self.quantile_head(h_seq)
+            preds['roi_quantiles'] = self.quantile_head(h_seq_ctx)
 
         return {
             'predictions': preds, 
             'group_probs': group_probs,
             'contrastive_features': contrastive_features, 
-            'hidden_states': h_seq  # Return sequence representation for compatibility
+            'hidden_states': h_seq_ctx,          # Context-only states for heads
+            'hidden_states_full': h_seq_full,    # Full (context + future) for debugging
         }
 
 

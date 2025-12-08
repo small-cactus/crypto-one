@@ -138,7 +138,8 @@ def create_ranking_for_horizon(metadata, horizon):
 # ---------- Dataset ----------
 class CryptoSequenceDataset(Dataset):
     def __init__(self, X, A, M, split='train', create_ranking=True, hazard_horizon=30,
-                 horizon_minutes=None, setup_info=None, entry_target: str | None = None):
+                 horizon_minutes=None, setup_info=None, entry_target: str | None = None,
+                 context_minutes: int | None = None):
         self.X = np.asarray(X, dtype=np.float32)
         self.A = np.asarray(A, dtype=np.float32)
         self.M = M.copy()
@@ -147,6 +148,10 @@ class CryptoSequenceDataset(Dataset):
         self.horizon_minutes = sorted(horizon_minutes or [])
         self.setup_info = setup_info or {}
         self.entry_target = entry_target
+        total_minutes = self.X.shape[1] if self.X.ndim >= 3 else 0
+        self.context_minutes = int(context_minutes) if context_minutes is not None else total_minutes
+        self.context_minutes = max(1, min(self.context_minutes, total_minutes))
+        self.future_minutes = max(0, total_minutes - self.context_minutes)
 
         self.return_cols = sorted([c for c in self.M.columns if c.startswith('return_')])
         if not self.horizon_minutes:
@@ -242,7 +247,7 @@ class CryptoSequenceDataset(Dataset):
         # ROI target arrays - don't initialize as empty dict, will be set by _create_roi_targets
         # self.roi_targets = {}  # Don't override here - it's set in _create_roi_targets
 
-        print(f"{split.upper()} dataset: {len(self.X)} sequences")
+        print(f"{split.upper()} dataset: {len(self.X)} sequences (context={self.context_minutes}m, future={self.future_minutes}m)")
 
     def _create_ranking_targets(self):
         print("Creating continuous percentile + graded relevance targets (aux)...")
@@ -1054,9 +1059,23 @@ class ROIOptimizedLoss(nn.Module):
 class TrainingManager:
     def __init__(self, model, train_loader, val_loader, device='cuda', lr=3e-4,
                  hazard_horizon=30, use_roi_training=True, horizon_minutes=None,
-                 target_prior_override=None):
+                 target_prior_override=None,
+                 context_minutes: int | None = None,
+                 future_minutes: int = 0,
+                 bidir_train_minutes: bool = False,
+                 bidir_train_seconds: bool = False,
+                 use_flat_bidir: bool = False):
         self.model = model.to(device)
         self.horizon_minutes = horizon_minutes or []
+        self.context_minutes = context_minutes
+        self.future_minutes = max(0, int(future_minutes))
+        self.bidir_train_minutes = bidir_train_minutes
+        self.bidir_train_seconds = bidir_train_seconds
+        self.use_flat_bidir = use_flat_bidir
+        if self.context_minutes is None and hasattr(train_loader.dataset, "context_minutes"):
+            self.context_minutes = int(train_loader.dataset.context_minutes)
+        if self.future_minutes == 0 and hasattr(train_loader.dataset, "future_minutes"):
+            self.future_minutes = int(train_loader.dataset.future_minutes)
         
         # Collapse detection and recovery system
         self.collapse_detection_window = 10  # Check over last 10 batches
@@ -1379,7 +1398,21 @@ class TrainingManager:
                 targets['roi_quantiles'] = batch_targets['roi_quantiles'].to(self.device, dtype=model_dtype)
 
             self.optimizer.zero_grad()
-            out = self.model(seq, attention_weights=att, token_ids=ids)
+            attn_mask_flat = None
+            ctx_minutes = self.context_minutes or seq.shape[1]
+            if self.use_flat_bidir and self.future_minutes > 0:
+                L = seq.shape[1] * seq.shape[2]
+                attn_mask_flat = torch.ones(1, L, L, device=self.device, dtype=torch.bool)
+
+            out = self.model(
+                seq,
+                attention_weights=att,
+                token_ids=ids,
+                context_minutes=ctx_minutes,
+                bidir_minutes=self.bidir_train_minutes or self.use_flat_bidir,
+                bidir_seconds=self.bidir_train_seconds or self.use_flat_bidir,
+                attn_mask_flat=attn_mask_flat,
+            )
             loss, parts = self.loss_fn(out['predictions'], targets, batch, epoch=epoch)
             if torch.isnan(loss) or torch.isinf(loss): continue
             
@@ -1457,7 +1490,16 @@ class TrainingManager:
                 if 'roi_quantiles' in batch_targets:
                     targets['roi_quantiles'] = batch_targets['roi_quantiles'].to(self.device, dtype=model_dtype)
 
-                out = self.model(seq, attention_weights=att, token_ids=ids)
+                ctx_minutes = self.context_minutes or seq.shape[1]
+                out = self.model(
+                    seq,
+                    attention_weights=att,
+                    token_ids=ids,
+                    context_minutes=ctx_minutes,
+                    bidir_minutes=False,
+                    bidir_seconds=False,
+                    attn_mask_flat=None,
+                )
                 loss, _ = self.loss_fn(out['predictions'], targets, batch, epoch=0)  # No annealing during validation
                 if torch.isnan(loss) or torch.isinf(loss): continue
                 losses.append(float(loss.item()))
@@ -1683,6 +1725,8 @@ class TrainingManager:
                 print(f"[Epoch {e+1}] train_loss={tl:.4f} val_loss={vl:.4f} brier1={m.get('brier1',0):.4f} brier5={m.get('brier5',0):.4f} score={sc:.4f} lr={lr:.2e}")
             # ALWAYS save latest model
             torch.save(self.model.state_dict(), 'last_model.pt')
+            ckpt_path = Path(f"checkpoint_epoch_{e+1:03d}.pt")
+            torch.save(self.model.state_dict(), ckpt_path)
             
             # Extract collapse detection metrics
             elog_std = m.get('entry_logit_std', 0.0)
@@ -1920,10 +1964,66 @@ def main(argv=None):
         help="Numeric precision for model weights/activations (default: fp32).",
     )
     parser.add_argument(
+        "--context-minutes",
+        type=int,
+        default=None,
+        help="Context bars (15m each) kept for inference; heads run on this prefix (default: auto = total - future).",
+    )
+    parser.add_argument(
+        "--future-minutes",
+        type=int,
+        default=60,
+        help="Extra future bars (15m each) appended during training only (default: 60 bars ≈ 15h).",
+    )
+    parser.add_argument(
+        "--bidir-train-minutes",
+        dest="bidir_train_minutes",
+        action="store_true",
+        default=True,
+        help="Use bidirectional attention across minutes during training (default: enabled; inference stays causal).",
+    )
+    parser.add_argument(
+        "--no-bidir-train-minutes",
+        dest="bidir_train_minutes",
+        action="store_false",
+        help="Disable bidirectional attention across minutes during training.",
+    )
+    parser.add_argument(
+        "--bidir-train-seconds",
+        dest="bidir_train_seconds",
+        action="store_true",
+        default=True,
+        help="Use bidirectional attention within minutes during training (default: enabled).",
+    )
+    parser.add_argument(
+        "--no-bidir-train-seconds",
+        dest="bidir_train_seconds",
+        action="store_false",
+        help="Disable bidirectional attention within minutes during training.",
+    )
+    parser.add_argument(
+        "--flat-bidir-mask",
+        dest="flat_bidir_mask",
+        action="store_true",
+        default=True,
+        help="Provide a fully-open flattened attention mask during training (default: enabled, overrides hierarchical masks).",
+    )
+    parser.add_argument(
+        "--no-flat-bidir-mask",
+        dest="flat_bidir_mask",
+        action="store_false",
+        help="Disable flattened fully-open attention mask during training.",
+    )
+    parser.add_argument(
         "--entry-target",
         choices=("auto", "trough_safe", "legacy", "should_enter"),
         default="trough_safe",
         help="Which entry label to train on. Default now uses the path-aware trough_safe label.",
+    )
+    parser.add_argument(
+        "--no-rebuild",
+        action="store_true",
+        help="Skip rebuilding feature bundles; use previously saved datasets.",
     )
     args = parser.parse_args(argv)
     precision = args.precision
@@ -1936,8 +2036,11 @@ def main(argv=None):
     print(f"🧮 Training precision set to {precision} on {device}.")
     np.random.seed(42); torch.manual_seed(42)
 
-    dataset_path = _rebuild_buy_feature_bundles()
-    print(f"✓ BUY features refreshed from {dataset_path}")
+    if args.no_rebuild:
+        print("⏩ Skipping feature rebuild (using existing bundles).")
+    else:
+        dataset_path = _rebuild_buy_feature_bundles()
+        print(f"✓ BUY features refreshed from {dataset_path}")
 
     (X_base, A_base, metadata_base), (X_aug, A_aug, metadata_aug), horizon_minutes, setup_info = load_data()
     if not horizon_minutes:
@@ -1976,10 +2079,18 @@ def main(argv=None):
     A_train_full = A_aug[train_mask_aug]
     M_train_full = metadata_aug.loc[train_mask_aug].reset_index(drop=True)
 
+    # Determine context/future lengths
+    total_minutes = X_train_full.shape[1]
+    ctx_minutes = args.context_minutes if args.context_minutes is not None else max(1, total_minutes - args.future_minutes)
+    fut_minutes = args.future_minutes
+    if ctx_minutes + fut_minutes > total_minutes:
+        fut_minutes = max(0, total_minutes - ctx_minutes)
+        print(f"⚠️ Adjusted future_minutes to {fut_minutes} to fit available sequence length ({total_minutes}).")
+
     train_ds = CryptoSequenceDataset(
         X_train_full, A_train_full, M_train_full,
         'train', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info, entry_target=entry_target
+        setup_info=setup_info, entry_target=entry_target, context_minutes=ctx_minutes
     )
 
     stats = getattr(train_ds, 'setup_cont_stats', None)
@@ -1998,7 +2109,7 @@ def main(argv=None):
     val_ds   = CryptoSequenceDataset(
         X_base[val_idx], A_base[val_idx], metadata_base.iloc[val_idx].reset_index(drop=True),
         'val', True, hazard_horizon=WINDOW_FUTURE_CANDLES, horizon_minutes=horizon_minutes,
-        setup_info=setup_info, entry_target=entry_target
+        setup_info=setup_info, entry_target=entry_target, context_minutes=ctx_minutes
     )
     
     # SANITY CHECK: Print training positive rate after augmentation
@@ -2053,6 +2164,11 @@ def main(argv=None):
         use_roi_training=True,
         horizon_minutes=horizon_minutes,
         target_prior_override=train_prior_base,
+        context_minutes=ctx_minutes,
+        future_minutes=fut_minutes,
+        bidir_train_minutes=args.bidir_train_minutes,
+        bidir_train_seconds=args.bidir_train_seconds,
+        use_flat_bidir=args.flat_bidir_mask,
     )
 
     # Allow quick experimentation by overriding epochs via environment variables.
