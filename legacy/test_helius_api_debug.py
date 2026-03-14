@@ -8,10 +8,14 @@ import aiohttp
 import json
 import os
 
+HELIUS_API_KEY = os.getenv("HELIUS_API_KEY", "YOUR_HELIUS_API_KEY")
+HELIUS_RPC_BASE = os.getenv("HELIUS_RPC_URL", "https://rpc.helius.xyz/").rstrip("/")
+
+
 async def test_helius_getAsset():
     """Test the getAsset method with a known token"""
     
-    url = "https://rpc.helius.xyz/?api-key=YOUR_HELIUS_API_KEY"
+    url = f"{HELIUS_RPC_BASE}/?api-key={HELIUS_API_KEY}"
     
     # Test with SOL (native token) first
     sol_payload = {
@@ -75,7 +79,7 @@ async def test_random_swap_token():
         }
     }
     
-    url = "https://rpc.helius.xyz/?api-key=YOUR_HELIUS_API_KEY"
+    url = f"{HELIUS_RPC_BASE}/?api-key={HELIUS_API_KEY}"
     
     async with aiohttp.ClientSession() as session:
         try:

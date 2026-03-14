@@ -140,7 +140,7 @@ LAMPORTS_PER_SOL = 1_000_000_000
 USDC_DECIMALS = 1_000_000
 SOL_MINT = "So11111111111111111111111111111111111111112"
 USDC_MINT = "TOKEN_MINT_HERE"
-JUP_API_KEY = "YOUR_JUPITER_API_KEY"  # provided by user; required for Ultra order/execute
+JUP_API_KEY = os.getenv("JUP_API_KEY")
 USDC_PUBKEY = SoldersPubkey.from_string(USDC_MINT) if SoldersPubkey is not None else None
 SPL_TOKEN_ACCOUNT_SIZE = 165  # bytes, rent-exempt size for token accounts
 

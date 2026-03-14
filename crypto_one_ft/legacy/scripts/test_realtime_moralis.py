@@ -12,8 +12,8 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-# Hardcoded Moralis API key for testing
-MORALIS_API_KEY = "YOUR_MORALIS_API_KEY"
+MORALIS_API_KEY = os.getenv("MORALIS_API_KEY", "YOUR_MORALIS_API_KEY")
+EXAMPLE_TOKEN_MINT = os.getenv("TEST_TOKEN_MINT", "TOKEN_MINT_HERE")
 
 async def test_realtime():
     pool = await get_pool()
@@ -21,11 +21,14 @@ async def test_realtime():
     # Get a popular token that should have frequent price updates
     async with pool.acquire() as con:
         # Try to find WETH or another major token
-        token = await con.fetchval("""
-            SELECT token_mint FROM raw_swaps 
-            WHERE token_mint = 'TOKEN_MINT_HERE'  -- WETH
+        token = await con.fetchval(
+            """
+            SELECT token_mint FROM raw_swaps
+            WHERE token_mint = $1
             LIMIT 1
-        """)
+            """,
+            EXAMPLE_TOKEN_MINT,
+        )
         
         if not token:
             # Fallback to any high-volume token

@@ -68,15 +68,22 @@ dmypy.json
 # IDE and editor files
 .idea/
 .vscode/
+.cursor/
 *.swp
 *.swo
 *~
 .DS_Store
+._*
+.___*
 
 # Environment files
 .env
 .env.local
 .env.*.local
+.env.backup
+.env.broken
+*.backup
+*.broken
 
 # Docker
 docker/postgres_data/
@@ -157,6 +164,7 @@ mingw-w64.7z
 *.temp
 *.old
 *.orig
+*.claude
 
 # OS files
 Thumbs.db

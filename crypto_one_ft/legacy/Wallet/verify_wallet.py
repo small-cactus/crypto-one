@@ -34,14 +34,14 @@ def verify_wallet_from_b58():
         print(f"🎯 Derived Wallet Address: {wallet_address}")
         print()
         
-        # Check if this matches what we expect
-        expected = "EXPECTED_WALLET_ADDRESS"
-        if wallet_address == expected:
-            print("✅ Address matches expected wallet")
-        else:
-            print("⚠️  Address DOES NOT match expected wallet")
-            print(f"   Expected: {expected}")
-            print(f"   Derived:  {wallet_address}")
+        expected = os.getenv("EXPECTED_WALLET_ADDRESS")
+        if expected:
+            if wallet_address == expected:
+                print("✅ Address matches expected wallet")
+            else:
+                print("⚠️  Address DOES NOT match expected wallet")
+                print(f"   Expected: {expected}")
+                print(f"   Derived:  {wallet_address}")
         
         print()
         print("🌐 Let's check the balance of the derived address...")

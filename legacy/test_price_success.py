@@ -7,10 +7,11 @@ import asyncio
 import aiohttp
 import json
 import asyncpg
+import os
 
-DB_URL = "postgresql://postgres:postgres@localhost:5432/solana"
-API_KEY = "YOUR_HELIUS_API_KEY"
-DAS_URL = "https://rpc.helius.xyz/"
+DB_URL = os.getenv("DB_URL", "postgresql://postgres:postgres@localhost:5432/solana")
+API_KEY = os.getenv("HELIUS_API_KEY", "YOUR_HELIUS_API_KEY")
+DAS_URL = os.getenv("HELIUS_RPC_URL", "https://rpc.helius.xyz/").rstrip("/")
 
 async def test_tokens_with_prices():
     """Test a sample of tokens to see which ones have price data"""

@@ -25,7 +25,7 @@ def debug_token_balance():
     # Load wallet
     keypair = load_phantom_keypair()
     wallet_address = str(keypair.pubkey())
-    token_mint = "TOKEN_MINT_HERE"
+    token_mint = os.getenv("TEST_TOKEN_MINT", "TOKEN_MINT_HERE")
     
     print(f"🔍 Debugging token balance for:")
     print(f"   Wallet: {wallet_address}")

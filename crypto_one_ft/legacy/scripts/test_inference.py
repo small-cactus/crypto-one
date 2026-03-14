@@ -10,13 +10,16 @@ import argparse
 import time
 import sys
 
+EXAMPLE_TOKEN_MINT = "TOKEN_MINT_HERE"
+
+
 def test_inference(host="localhost", port=8000):
     """Test the inference server with a sample request."""
     url = f"http://{host}:{port}/predict"
     
     # Sample data representing a trade
     sample_data = {
-        "token_mint": "TOKEN_MINT_HERE",  # USDC token
+        "token_mint": EXAMPLE_TOKEN_MINT,
         "price": 0.00123,
         "liquidity": 50000,
         "volume_m5": 10000,

@@ -23,7 +23,7 @@ async def test_integration():
     pool = await get_pool()
     
     # Test token (WETH on Solana)
-    test_token = "TOKEN_MINT_HERE"
+    test_token = os.getenv("TEST_TOKEN_MINT", "TOKEN_MINT_HERE")
     test_time = datetime.utcnow()
     
     print(f"\n1️⃣ Queueing test swap:")
