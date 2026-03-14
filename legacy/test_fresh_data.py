@@ -73,11 +73,11 @@ class FreshDataTester:
             
             # For now, use a mix of known tokens and some from our data
             known_tokens = [
-                "So11111111111111111111111111111111111111112",  # WSOL
+                "SOL_MINT_PLACEHOLDER",  # WSOL
                 "TOKEN_MINT_HERE",  # USDC
-                "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
+                "USDT_MINT_PLACEHOLDER",  # USDT
                 "TOKEN_MINT_HERE",  # ETH
-                "mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So",   # mSOL
+                "MSOL_MINT_PLACEHOLDER",   # mSOL
             ]
             
             # TODO: Query database for more tokens

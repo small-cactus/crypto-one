@@ -77,7 +77,7 @@ else:
     WS_URL = f"wss://{RPC_BASE}/?api-key={HELIUS_API_KEY}"
 
 # DEX Program IDs for swap detection
-DEX_PROGRAM_IDS = os.getenv('DEX_PROGRAM_IDS', '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8,JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4').split(',')
+DEX_PROGRAM_IDS = os.getenv('DEX_PROGRAM_IDS', 'RAYDIUM_PROGRAM_PLACEHOLDER,JUPITER_PROGRAM_PLACEHOLDER').split(',')
 
 # Configuration
 CONFIDENCE_THRESHOLD = 0.9  # 90% confidence threshold for trading

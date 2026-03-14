@@ -6,11 +6,11 @@ import sys
 
 # Seed wallets (from crawl_worker.py)
 SEED_WALLETS = [
-    '7uGJYhLqd5Y5SdcsoLGQzkHmdLmr9tBq3wt9Q1PjzGzE',
-    '9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv',
-    'FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde',
-    'CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E',
-    '78yHJ7PKhf97Rk9t6qNgBKmZ8k5bcxpf6EQzYFWksf1d'
+    'SAMPLE_WALLET_ADDRESS_4',
+    'SAMPLE_WALLET_ADDRESS_5',
+    'SAMPLE_WALLET_ADDRESS_7',
+    'SAMPLE_WALLET_ADDRESS_6',
+    'SAMPLE_WALLET_ADDRESS_3'
 ]
 
 # Helius API config
@@ -22,7 +22,7 @@ if not API_KEY:
     exit(1)
 
 # Wrapped SOL mint address (used to identify SOL swaps)
-WSOL = "So11111111111111111111111111111111111111112"
+WSOL = "SOL_MINT_PLACEHOLDER"
 
 async def fetch_all(session, wallet):
     """

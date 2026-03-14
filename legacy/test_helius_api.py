@@ -18,7 +18,7 @@ async def test_helius_api():
     url = f"{base}/rpc?api-key={os.getenv('HELIUS_API_KEY')}"
     
     # Test asset (SOL)
-    sol_mint = "So11111111111111111111111111111111111111112"
+    sol_mint = "SOL_MINT_PLACEHOLDER"
     
     # Test getAsset (single)
     payload_single = {

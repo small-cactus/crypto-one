@@ -111,7 +111,7 @@ def main():
             'message': {
                 'accountKeys': [
                     'WALLET_ADDRESS_HERE',  # Wallet
-                    '11111111111111111111111111111111'  # System program
+                    'SYSTEM_PROGRAM_PLACEHOLDER'  # System program
                 ]
             }
         }

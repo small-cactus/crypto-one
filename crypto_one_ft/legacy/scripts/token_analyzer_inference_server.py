@@ -147,7 +147,7 @@ TRADES_LOG_FILE = Path("crypto_one_ft_trades.json")
 MAX_TRADES_IN_LOG = 100  # Keep last 100 trades in persistent log
 
 # --- Real Trading Configuration ---
-DEFAULT_SOL_MINT = "So11111111111111111111111111111111111111112"
+DEFAULT_SOL_MINT = "SOL_MINT_PLACEHOLDER"
 JUPITER_QUOTE_URL = "https://quote-api.jup.ag/v6/quote"
 JUPITER_SWAP_URL = "https://quote-api.jup.ag/v6/swap"
 

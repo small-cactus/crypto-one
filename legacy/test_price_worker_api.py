@@ -305,8 +305,8 @@ async def main():
         print("\n⚠️  No swap data to test with. Adding a test transaction signature...")
         swap_data = {
             "id": 0,
-            "tx_sig": "5JQ7Ycmw4FD1PLndMWJhmD8dNQnUWVGmgvgKKPWRNaQzHvZUJQXvVZyEHXHN5oYJh47EKgswt4tacc8p5SX7JTTL",
-            "wallet_pk": "7uGJYhLqd5Y5SdcsoLGQzkHmdLmr9tBq3wt9Q1PjzGzE",
+            "tx_sig": "SAMPLE_TX_SIGNATURE_PLACEHOLDER",
+            "wallet_pk": "SAMPLE_WALLET_ADDRESS_4",
             "mint_out": "TOKEN_MINT_HERE",
             "block_time": datetime.now()
         }

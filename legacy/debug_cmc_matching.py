@@ -14,7 +14,7 @@ async def debug_matching():
     all_usdc = await conn.fetchval("""
         SELECT COUNT(*) 
         FROM raw_swaps 
-        WHERE mint_out = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1'
+        WHERE mint_out = 'USDC_MINT_PLACEHOLDER'
     """)
     print(f"📊 Total USDC swaps: {all_usdc}")
     
@@ -22,7 +22,7 @@ async def debug_matching():
     usdc_with_prices = await conn.fetchval("""
         SELECT COUNT(*) 
         FROM raw_swaps 
-        WHERE mint_out = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1'
+        WHERE mint_out = 'USDC_MINT_PLACEHOLDER'
         AND price_out_usd_at_trade IS NOT NULL
     """)
     print(f"💰 USDC swaps with prices: {usdc_with_prices}")
@@ -31,7 +31,7 @@ async def debug_matching():
     usdc_old = await conn.fetchval("""
         SELECT COUNT(*) 
         FROM raw_swaps 
-        WHERE mint_out = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1'
+        WHERE mint_out = 'USDC_MINT_PLACEHOLDER'
         AND price_out_usd_at_trade IS NOT NULL
         AND block_time < NOW() - INTERVAL '24 hours'
     """)
@@ -45,7 +45,7 @@ async def debug_matching():
             COUNT(CASE WHEN roi_24h > 0 THEN 1 END) as positive_roi,
             COUNT(CASE WHEN roi_24h < 0 THEN 1 END) as negative_roi
         FROM raw_swaps 
-        WHERE mint_out = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1'
+        WHERE mint_out = 'USDC_MINT_PLACEHOLDER'
         AND price_out_usd_at_trade IS NOT NULL
     """)
     print(f"📈 USDC ROI status: Zero={usdc_roi_stats['zero_roi']}, NULL={usdc_roi_stats['null_roi']}, "
@@ -55,7 +55,7 @@ async def debug_matching():
     usdc_any_time = await conn.fetch("""
         SELECT id, mint_out, block_time, price_out_usd_at_trade, roi_24h
         FROM raw_swaps 
-        WHERE mint_out = 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1'
+        WHERE mint_out = 'USDC_MINT_PLACEHOLDER'
         AND price_out_usd_at_trade IS NOT NULL
         AND (roi_24h = 0.0 OR roi_24h IS NULL)
         ORDER BY block_time DESC

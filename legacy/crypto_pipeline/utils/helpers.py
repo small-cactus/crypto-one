@@ -417,7 +417,7 @@ def _find_swap(ix_list):
             else:
                 instruction_types["<unknown>"] = instruction_types.get("<unknown>", 0) + 1
         logger.debug(f"Checking instruction type: {t}, programId: {program_id}")
-        if "swap" in t or program_id == "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4":
+        if "swap" in t or program_id == "JUPITER_PROGRAM_PLACEHOLDER":
             # Make absolutely sure what we return is a dict
             if isinstance(ix, dict):
                 logger.debug(f"Found swap instruction with type '{t}' or Jupiter router: {ix}")
@@ -1204,7 +1204,7 @@ async def _run_examples():
     # Example for helius_get_txs and extract_swaps
     # Requires a valid Helius API key and a known wallet with recent swap activity.
     # HELIUS_API_KEY_EXAMPLE = os.getenv("HELIUS_API_KEY") # Get from env for testing
-    # WALLET_EXAMPLE = '6kbwsSY4hL6WVadLRLnWV2irkMN2AvFZVAS8McKJmAtJ' # Example wallet
+    # WALLET_EXAMPLE = 'SAMPLE_WALLET_ADDRESS_2' # Example wallet
     # if HELIUS_API_KEY_EXAMPLE:
     #     async with aiohttp.ClientSession() as session:
     #         logger.info(f"Example: Testing helius_get_txs with wallet {WALLET_EXAMPLE}")
@@ -1227,7 +1227,7 @@ async def _run_examples():
         # Mock trade_row as it would come from asyncpg.Record
         mock_trade_row = {
             "id": 123,
-            "mint_out": "So11111111111111111111111111111111111111112", # SOL mint
+            "mint_out": "SOL_MINT_PLACEHOLDER", # SOL mint
             "block_time": datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=1) # 1 day ago
         }
         try:

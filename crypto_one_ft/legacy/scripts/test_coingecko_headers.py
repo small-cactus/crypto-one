@@ -17,7 +17,7 @@ async def test_api():
     print(f"🔑 Testing with API key: {COINGECKO_API_KEY[:10]}...")
     
     # Test with a known token (Wrapped SOL)
-    test_mint = "So11111111111111111111111111111111111111112"
+    test_mint = "SOL_MINT_PLACEHOLDER"
     base_url = f"https://api.coingecko.com/api/v3/simple/token_price/solana?contract_addresses={test_mint}&vs_currencies=usd"
     
     async with httpx.AsyncClient() as client:

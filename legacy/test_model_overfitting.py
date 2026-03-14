@@ -392,9 +392,9 @@ class OverfittingDiagnostics:
             
             # For now, let's test with some known tokens
             test_tokens = [
-                "So11111111111111111111111111111111111111112",  # WSOL
+                "SOL_MINT_PLACEHOLDER",  # WSOL
                 "TOKEN_MINT_HERE",  # USDC
-                "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
+                "USDT_MINT_PLACEHOLDER",  # USDT
             ]
             
             for i, token_mint in enumerate(test_tokens[:num_tokens]):

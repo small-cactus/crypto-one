@@ -1,145 +1,197 @@
-```
-                 ___ __ _   __  ____ _____ ___         ___  _  _ ___ 
-                / __| _ \ \ / / || _ \_   _/ _ \______/ _ \| \| | __|
-               | (__|   /\ V /| ||  _/ | || (_) |____| (_) | .` | _| 
-                \___|_|_\ |_| |_||_|   |_| \___/      \___/|_|\_|___|
-```
-# CRYPTO‑ONE — Active 15m SOL Stack
-Last updated: Nov 22 2025 12:53 AM
+# CRYPTO-ONE
 
-Only `crypto_one_ft/features/models_september` is live; everything else is legacy. This stack is a paired BUY/SELL hierarchical transformer system trained on ~2.5 years of 15m SOL candles.
+CRYPTO-ONE is a research-oriented crypto trading repository centered on a paired buy/sell transformer stack for 15-minute SOL market structure. The current active model work lives in [`crypto_one_ft/features/models_september`](./crypto_one_ft/features/models_september), while the rest of the repository preserves earlier collector, database, wallet, and analytics experiments that fed into the current system design.
 
----
-
-## TL;DR (fast lane)
-```bash
-cd crypto_one_ft/features/models_september
-python3 feature_builder_15m_buy.py  --src SOLUSDT_15m_Aug-Sep_2025.csv --out .
-python3 feature_builder_15m_sell.py --src SOLUSDT_15m_Aug-Sep_2025.csv --out .
-python3 train_model.py      --precision fp32        # BUY
-python3 train_model_sell.py --precision fp32        # SELL
-python3 test_model_performance_both.py --precision fp32 --dataset-percent 25
-python3 trading.py --device auto --batch-size 1 --poll-seconds 905 --oneshot
-```
-Use `--dataset-percent 25` on the evaluator to get a quick, time-bounded proof of performance; this is our “SOTA sanity check” that backs the claim without waiting hours.
-
----
-
-## Navigation
-- **Live loop:** `trading.py`
-- **Training:** `train_model.py` (BUY), `train_model_sell.py` (SELL)
-- **Eval & sweeps:** `test_model_performance_both.py`
-- **Feature builders:** `feature_builder_15m_buy.py`, `feature_builder_15m_sell.py`
-- **Models:** `transformer_model.py`, `transformer_sell.py`
-- **Data:** `SOLUSDT_15m_Aug-Sep_2025.csv` (primary 2.5‑year SOL set)
-
----
-
-<details>
-<summary><b>How features are generated (exact parity with live)</b></summary>
-
-1) **Source candles:** 15m SOL OHLCV spanning ~2.5 years (`SOLUSDT_15m_Aug-Sep_2025.csv` or parquet equivalents).  
-2) **Engineering pipeline:** `feature_builder_15m_buy/sell.py` calls `analyze.engineer_features`, producing:
-   - Price/volume core: OHLC, log returns at multiple horizons, volume/quote volume, trade counts, taker aggression.
-   - Volatility + trend: ATR, Garman–Klass, realized vol, Keltner/BB position, EMAs/Devs, DI/ADX.
-   - Momentum + patterns: RSI, Stoch K/D, Williams %R, MACD triad, candlestick patterns, breakout/SFP flags.
-   - Predictive extras: `predictive_features.py` augments each candle with pattern-matched historical priors (min_days≥3, min_samples≥5, cache) to inject context-aware priors without leaking future data.
-3) **Context window:** 60 past candles (15 hours) → tensor `[N, 60, 1, F]`, attention mask `[N, 60, 1]`.
-4) **Normalisation:** `prepare_new_kline_dataframe` + `normalize_new_kline_features` mirror training stats; live inference reuses the same functions to avoid drift.
-5) **Targets:** hazard/event-time labels for entry/exit timing, multi-horizon returns, ranking scores, setup vectors (binary patterns + continuous descriptors).
-6) **Outputs:**  
-   - Base (natural distro): `X_base.npy`, `attention_weights_base.npy`, `metadata_base.parquet`  
-   - Augmented/balanced: `X.npy`, `attention_weights.npy`, `metadata.parquet`
-</details>
-
-<details>
-<summary><b>Model architecture (hierarchical transformer)</b></summary>
-
-- Files: `transformer_model.py` (entry) and `transformer_sell.py` (exit).  
-- Input: `[B, minutes, sub_steps, features]` (sub_steps=1 for 15m; architecture also supports denser 1s data).  
-- Components:  
-  - Second-level encoder + attentive minute aggregation with spotlight bias (recent bars weighted).  
-  - Cross-minute causal attention with additive priors.  
-  - Heads: hazard event-time logits `[censor, t=1..H]`, multi-horizon returns, graded relevance, ranking scores.  
-- Precision: fp32 default; fp16 gated on CUDA; fp64 optional for audits.
-</details>
-
-<details>
-<summary><b>Training flow</b></summary>
-
-1) Rebuild features if missing (env overrides `TRAIN_BUY_DATASET` / `TRAIN_SELL_DATASET`).  
-2) Chronological split with 5% purge: ~60% train / 20% val / 20% test.  
-3) Augmentation + class balancing from `augmentation_config.ACTIVE_CONFIG`; optional feature noise injection.  
-4) Batch sizes: 256 train / 128 val (hierarchical tensors).  
-5) Loss cocktail: hazard loss + ranking/return aux heads, price-aware wait loss, cheap-vs-rich positive margin, walk-consistency smoothness.  
-6) Checkpoints every `TRAIN_SAVE_EVERY` epochs; best weights also saved.  
-CLI highlights: `--precision {fp16,fp32,fp64}`, `--entry-target {trough_safe,auto,legacy,should_enter}` (BUY).
-</details>
-
-<details>
-<summary><b>Evaluation & SOTA claim</b></summary>
-
-- Script: `test_model_performance_both.py` (shared normalisation + inference stack).  
-- Run the time-bounded proof:  
-  ```bash
-  python3 test_model_performance_both.py --precision fp32 --dataset-percent 25 --output buy_sell_eval.json
-  ```  
-  This processes the newest 25% of the dataset to quickly confirm edge metrics and backs the “current SOTA trading system” claim without waiting for full-dataset sweeps.  
-- Capabilities: grid-search thresholds, adaptive summaries, feature zero-out sensitivity, overlay chart generation, optional image open.  
-- Outputs: JSON metrics + optional marker files for visualization.
-
-**Latest 25% eval (recorded)**  
-- Slice: 22,680 latest 15m SOL rows (22,479 sequences), CUDA, fees 0.10%/side (0.20% RT), zero slippage not modeled (live depth on SOL-USD typically better).  
-- Static grid best thresholds: buy 0.6100, sell 0.5483.  
-- Trades 1,267 | win rate 60.5% | mean ROI 0.411% (winsor 0.406%, trimmed 0.231%, median 0.145%) | profit factor 4.03 | stress PF 1.92 | max DD -10.34% | exposure 44.4% | ROI 95% CI 0.341–0.477% | compounded ROI 16,344%.  
-- Buy clf: precision 79.1%, recall 25.4%, F1 38.4%; Sell clf: precision 88.8%, recall 25.8%, F1 40.0%.  
-- Adaptive variant: 846 trades, mean ROI 0.328%, PF 3.85, max DD -9.77%, exposure 17.0% (drawdown-efficient).  
-- Files: `eval_25.log`, `eval_25.json`, markers `trade_markers.parquet`, overlays `trade_overlays/*.png`.
-</details>
-
-<details>
-<summary><b>Live trading loop</b></summary>
-
-- Entry point: `trading.py` (Coinbase SOL-USD 15m).  
-- Flow: poll → fetch latest closed candle slice → rebuild features with builder helpers → run BUY+SELL transformers → threshold logic → Rich dashboard (+ optional pygame overlay).  
-- Context & feature dims are inferred from the loaded bundle (no hard-coded 60×F).  
-- Thresholds: fixed flags, adaptive quantiles, or multi-pass experiments with an HTTP status server.  
-- Flags of interest: `--device`, `--batch-size`, `--poll-seconds` (default 905s), `--pygame`, `--oneshot`, `--multi-pass`, `--buy-threshold`, `--sell-threshold`.
-</details>
-
-<details>
-<summary><b>Environment & deps</b></summary>
+## Quick Start
 
 ```bash
 python3 -m venv .venv
 . .venv/bin/activate
-pip install torch numpy pandas scipy requests rich psutil solders solana pygame
+python3 -m pip install -r requirements.txt
+python3 start.py
 ```
-- Python 3.11+ recommended.  
-- GPU optional; fp16 only when CUDA present.  
-- On-chain helpers (solders/solana) are used inside `trading.py` for key handling and token ops; they are optional for pure inference/backtests.
-</details>
 
----
+That command path is the fastest clean run from a fresh clone. It executes the built-in configuration check plus the buy-side and sell-side transformer sanity tests that ship with the active model stack.
 
-## File quick-reference (active set only)
-- `trading.py` — realtime loop, thresholds, dashboard, optional pygame.
-- `train_model.py` / `train_model_sell.py` — BUY/SELL training orchestration.
-- `feature_builder_15m_buy.py` / `feature_builder_15m_sell.py` — feature/tensor generation with exact live parity.
-- `test_model_performance_both.py` — combined eval + grid search + markers.
-- `transformer_model.py` / `transformer_sell.py` — hierarchical transformer definitions.
-- `evaluation_core.py` — shared loading, model build, inference helpers.
-- `predictive_features/*` — historical-pattern prior generator injected into features.
+## What This Repository Contains
 
----
+| Area | Purpose |
+| --- | --- |
+| `crypto_one_ft/features/models_september` | Active transformer models, feature builders, evaluation scripts, and live scoring loop |
+| `crypto_one_ft/legacy` | Earlier trading integrations, wallet automation, deployment helpers, and realtime collectors |
+| `legacy` | Database-backed crawl pipeline, swap analytics, price enrichment, and historical ML experiments |
+| `start.py` | Root-level verified entry point for the built-in architecture demo |
+| `.env.example` | Public-safe environment template for the live and collector paths |
 
-## Troubleshooting
-- **Push blocked by large files:** ensure new artifacts stay ignored; remove tracked blobs with `git rm --cached <file>`.  
-- **Feature builder import error:** make sure `analyze.py` is discoverable (the scripts already search common `Documents` paths).  
-- **Live timing drift:** keep system clock synced; leave `--poll-seconds` a few seconds past each 15m boundary.  
-- **Memory pressure:** lower batch sizes in training/eval; stick to fp32 if fp16 isn’t stable on your GPU.
+## How The Active Stack Works
 
----
+The active system is organized around a buy model and a sell model that share the same general workflow:
 
-## Mental model (one-liner)
-Two transformers (entry/exit) see the last 60 engineered 15m SOL candles, score hazard/ROI, and drive live trading; training, evaluation, and live inference share the exact same feature and normalisation path to avoid drift. Everything outside `models_september` is legacy. 
+1. Raw 15-minute candles are normalized and enriched with engineered market-structure features.
+2. The buy-side builder and sell-side builder convert those candles into hierarchical sequences with auxiliary targets and attention weights.
+3. Transformer models score those sequences for timing, expected return, ranking, hazard behavior, and confidence.
+4. The realtime loop combines market data, model outputs, and threshold logic to drive live decision support.
+
+The design focus in the active stack is consistency between offline preparation and online inference. The same feature-engineering concepts appear across the builders, evaluators, and live scoring path so the model sees a stable representation of the market in every mode.
+
+## Architecture
+
+### Buy-side transformer
+
+`crypto_one_ft/features/models_september/transformer_model.py` defines the buy-side hierarchical model. Its built-in sanity test shows the intended structure clearly:
+
+- input shape: `[batch, minutes, sub_steps, features]`
+- test configuration: `10` periods x `60` sub-steps x `5` features
+- prediction surface: ranking, returns, hazard timing, entry confidence, expected ROI, risk probability, and ROI quantiles
+
+This model is designed for denser intraperiod sequences where the network first learns within-period structure and then reasons across longer history.
+
+### Sell-side transformer
+
+`crypto_one_ft/features/models_september/transformer_sell.py` defines the paired sell model:
+
+- input shape: `[batch, periods, feature_groups, features]`
+- test configuration: `60` bars x `1` feature-group step x `76` features
+- prediction surface: setup bins, setup continuous values, ranking, returns, hazard timing, exit confidence, expected ROI, risk probability, and ROI quantiles
+
+This side of the stack places more weight on bar-level context and explicit setup descriptors used to manage exits and post-entry trade behavior.
+
+### Shared orchestration
+
+`test_model_performance_both.py` is the main junction point between the two models. It loads the paired outputs into one evaluator so thresholding, ranking behavior, and timing signals can be inspected together instead of in isolation.
+
+`trading.py` is the realtime orchestration layer. It pulls in market data, applies the same general feature-preparation concepts, runs the buy and sell bundles, and then applies decision logic, thresholds, and execution-oriented helpers around those predictions.
+
+## Active Code Paths
+
+| File | Role |
+| --- | --- |
+| `crypto_one_ft/features/models_september/feature_builder_15m_buy.py` | Builds buy-side training sequences from 15-minute candle data |
+| `crypto_one_ft/features/models_september/feature_builder_15m_sell.py` | Builds sell-side training sequences from the same source format |
+| `crypto_one_ft/features/models_september/train_model.py` | Buy-side training entry point |
+| `crypto_one_ft/features/models_september/train_model_sell.py` | Sell-side training entry point |
+| `crypto_one_ft/features/models_september/test_model_performance_both.py` | Combined evaluation and threshold analysis |
+| `crypto_one_ft/features/models_september/trading.py` | Realtime market scoring and execution-oriented orchestration |
+| `crypto_one_ft/features/models_september/transformer_model.py` | Buy-side hierarchical transformer definition |
+| `crypto_one_ft/features/models_september/transformer_sell.py` | Sell-side hierarchical transformer definition |
+| `crypto_one_ft/features/models_september/augmentation_config.py` | Centralized data-augmentation presets |
+| `crypto_one_ft/features/models_september/predictive_features` | Pattern-prior and forecasting helpers used by the feature pipeline |
+
+## Feature And Data Flow
+
+The active builders expect a 15-minute aggregated candle dataset with exchange-style OHLCV columns. From there, the stack moves through four layers:
+
+1. Candle normalization
+   `prepare_new_kline_dataframe(...)` standardizes timestamps, numeric columns, and market-structure fields.
+2. Engineered features
+   The builders attach recent-low distance, support/resistance context, linear-fit trend features, directional-volume ratios, and predictive prior columns.
+3. Sequence extraction
+   The dataset is converted into attention-weighted temporal windows with auxiliary metadata for training and evaluation.
+4. Model scoring
+   The transformer heads produce ranking, return, hazard, confidence, and ROI-oriented outputs that are consumed by evaluation and live logic.
+
+This flow is why the repository is script-heavy: each stage is exposed directly so the data path can be inspected, rerun, or replaced without having to unpack a large framework layer first.
+
+## Running The Main Modes
+
+### 1. Architecture Demo
+
+This is the root quick-start path:
+
+```bash
+python3 start.py
+```
+
+It runs:
+
+- `quick_config_test.py`
+- `transformer_model.py`
+- `transformer_sell.py`
+
+### 2. Feature Building
+
+Use a 15-minute aggregated candle file with the schema expected by the active builders:
+
+```bash
+python3 crypto_one_ft/features/models_september/feature_builder_15m_buy.py \
+  --src /path/to/your_15m_candles.csv \
+  --out /path/to/output/buy
+
+python3 crypto_one_ft/features/models_september/feature_builder_15m_sell.py \
+  --src /path/to/your_15m_candles.csv \
+  --out /path/to/output/sell
+```
+
+The builders expect columns such as:
+
+- `open_time`
+- `open`
+- `high`
+- `low`
+- `close`
+- `volume`
+- `quote_asset_volume`
+- `number_of_trades`
+- `taker_buy_base_asset_volume`
+- `taker_buy_quote_asset_volume`
+
+### 3. Training
+
+```bash
+python3 crypto_one_ft/features/models_september/train_model.py
+python3 crypto_one_ft/features/models_september/train_model_sell.py
+```
+
+These scripts orchestrate the buy and sell training flows for the hierarchical transformer architecture.
+
+### 4. Evaluation
+
+```bash
+python3 crypto_one_ft/features/models_september/test_model_performance_both.py
+```
+
+This evaluator combines the two model paths and is the main entry point for measuring ranking, return, and timing behavior together.
+
+### 5. Live Scoring
+
+```bash
+python3 crypto_one_ft/features/models_september/trading.py
+```
+
+The live path is designed around external market data, runtime configuration, and environment-provided credentials. Use `.env.example` as the starting point for local configuration.
+
+## Environment Configuration
+
+The repository uses environment variables for RPC access, data services, collector infrastructure, and wallet-aware integrations. Start with:
+
+```bash
+cp .env.example .env
+```
+
+Key groups:
+
+| Group | Variables |
+| --- | --- |
+| Live model stack | `JUP_API_KEY`, `SPL_TOKEN_PROGRAM_ID` |
+| Solana execution | `RPC_URL`, `SECRET_KEY`, `PHANTOM_KEY_B58`, `EXPECTED_WALLET_ADDRESS` |
+| Collector pipeline | `HELIUS_API_KEY`, `DB_URL`, `DB_HOST`, `DB_PORT`, `DB_NAME`, `DB_USER`, `DB_PASSWORD` |
+| External analytics | `COINMARKETCAP_API_KEY` |
+
+## Repository Layout
+
+```text
+.
+├── crypto_one_ft/
+│   ├── features/models_september/   # active transformer stack
+│   └── legacy/                      # earlier runtime and deployment work
+├── legacy/                          # collectors, SQL, analytics, crawler pipeline
+├── .env.example
+├── requirements.txt
+└── start.py
+```
+
+## Development Notes
+
+- The active stack is Python-first and organized around explicit scripts rather than a packaged library.
+- The repository contains both current model work and preserved historical experiments, so reading by subsystem is more effective than reading by date.
+- The quickest way to understand the current architecture is to start with `start.py`, then open the files in the Active Code Paths table above.

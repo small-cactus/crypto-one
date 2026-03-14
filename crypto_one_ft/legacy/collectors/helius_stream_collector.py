@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 HELIUS_KEY = os.getenv("HELIUS_API_KEY")
 URL = f"wss://rpc.helius.xyz/?api-key={HELIUS_KEY}"
-JUPITER_PROGRAM = "JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"
+JUPITER_PROGRAM = "JUPITER_PROGRAM_PLACEHOLDER"
 
 # Token processing - NO RATE LIMITS FOR DEXSCREENER!
 TOKEN_COOLDOWN_SECONDS = 2  # Reduced cooldown for faster processing
@@ -49,9 +49,9 @@ ON CONFLICT DO NOTHING;
 """
 
 # Known token mints
-SOL_MINT = "So11111111111111111111111111111111111111112"
+SOL_MINT = "SOL_MINT_PLACEHOLDER"
 USDC_MINT = "TOKEN_MINT_HERE"
-USDT_MINT = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB"
+USDT_MINT = "USDT_MINT_PLACEHOLDER"
 
 # Track new mints for bootstrap
 new_mints: Set[str] = set()

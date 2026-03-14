@@ -192,13 +192,13 @@ async def get_trackable_tokens() -> List[TokenInfo]:
     
     # Major Solana tokens that are definitely on CoinMarketCap
     known_tokens = [
-        TokenInfo("So11111111111111111111111111111111111111112", "SOL", 16116, "Solana", 0),
+        TokenInfo("SOL_MINT_PLACEHOLDER", "SOL", 16116, "Solana", 0),
         TokenInfo("TOKEN_MINT_HERE", "USDC", 3408, "USD Coin", 0),
-        TokenInfo("Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", "USDT", 825, "Tether", 0),
-        TokenInfo("DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263", "BONK", 23095, "Bonk", 0),
-        TokenInfo("mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So", "MSOL", 16132, "Marinade staked SOL", 0),
+        TokenInfo("USDT_MINT_PLACEHOLDER", "USDT", 825, "Tether", 0),
+        TokenInfo("BONK_MINT_PLACEHOLDER", "BONK", 23095, "Bonk", 0),
+        TokenInfo("MSOL_MINT_PLACEHOLDER", "MSOL", 16132, "Marinade staked SOL", 0),
         TokenInfo("TOKEN_MINT_HERE", "ETH", 1027, "Ethereum", 0),
-        TokenInfo("9n4nbM75f5Ui33ZbPYXn59EwSgE8CGsHtAeTH5YFeJ9E", "BTC", 1, "Bitcoin", 0),
+        TokenInfo("BTC_MINT_PLACEHOLDER", "BTC", 1, "Bitcoin", 0),
     ]
     
     # Get swap counts from database

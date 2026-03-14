@@ -14,7 +14,7 @@ async def check_exact_mints():
     usdc_like = await conn.fetch("""
         SELECT mint_out, COUNT(*) as count
         FROM raw_swaps 
-        WHERE mint_out LIKE 'EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1%'
+        WHERE mint_out LIKE 'USDC_MINT_PLACEHOLDER%'
         GROUP BY mint_out
         ORDER BY count DESC
     """)

@@ -44,7 +44,7 @@ async def fetch_swap_info():
         mint = swaps[0]['mint_out']
         
         # Also test with a known working token (based on logs)
-        working_mint = "11UWkTuhDK4wkzJzpYu7WnztNcwocNVZFPxVyhEpump"
+        working_mint = "SAMPLE_TOKEN_MINT_PLACEHOLDER"
         
         # Close the database connection
         await conn.close()

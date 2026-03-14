@@ -1176,7 +1176,7 @@ if __name__ == "__main__":
     
     # Test with hierarchical data: [batch_size, minutes, seconds_per_minute, features]
     print(f"Testing with sample hierarchical sequences...")
-    B, M, S, n_features = 2, 10, 60, 32  # Example batch with 60 sub-steps per period
+    B, M, S, n_features = 2, 10, 60, 5  # Match the 5-feature test model created above
     x = torch.randn(B, M, S, n_features, dtype=torch.float64)  # Use float64 like real data
     
     # Create realistic hierarchical attention weights with recency bias

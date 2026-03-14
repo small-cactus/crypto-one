@@ -159,12 +159,12 @@ class TokenTradeAnalyzer:
         
         # Fallback to popular Solana tokens
         popular_tokens = [
-            "So11111111111111111111111111111111111111112",  # SOL
+            "SOL_MINT_PLACEHOLDER",  # SOL
             "TOKEN_MINT_HERE",  # USDC
-            "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",  # USDT
+            "USDT_MINT_PLACEHOLDER",  # USDT
             "TOKEN_MINT_HERE",  # ETH (Wormhole)
-            "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263",  # BONK
-            "5oVNBeEEQvYi1cX3ir8Dx5n1P7pdxydbGF2X4TxVusJm",  # INF
+            "BONK_MINT_PLACEHOLDER",  # BONK
+            "INF_MINT_PLACEHOLDER",  # INF
         ]
         
         selected_token = random.choice(popular_tokens)
@@ -228,10 +228,10 @@ class TokenTradeAnalyzer:
                 if tx.get('type') == 'SWAP' or (
                     'instructions' in tx and 
                     any(inst.get('programId') in [
-                        '675kPX9MHTjS2zt1qfr1NYHuzeLXfQM9H24wFSUt1Mp8',  # Raydium V4
-                        'whirLbMiicVdio4qvUfM5KAg6Ct8VwpYzGff3uctyCc',  # Orca Whirlpool
-                        'JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4',  # Jupiter V6
-                        '9W959DqEETiGZocYWCQPaJ6sBmUzgfxXfqGeTEdp3aQP',  # Orca V2
+                        'RAYDIUM_PROGRAM_PLACEHOLDER',  # Raydium V4
+                        'ORCA_WHIRLPOOL_PROGRAM_PLACEHOLDER',  # Orca Whirlpool
+                        'JUPITER_PROGRAM_PLACEHOLDER',  # Jupiter V6
+                        'ORCA_V2_PROGRAM_PLACEHOLDER',  # Orca V2
                     ] for inst in tx.get('instructions', []))
                 ):
                     swap_transactions.append(tx)

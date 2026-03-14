@@ -34,7 +34,7 @@ async def test_rich_logger():
         console.print("Fetching transactions for a wallet...")
         
         # Use one of the holders we found above, or a specific wallet
-        test_wallet = holders[0] if holders else "6kbwsSY4hL6WVadLRLnWV2irkMN2AvFZVAS8McKJmAtJ"
+        test_wallet = holders[0] if holders else "SAMPLE_WALLET_ADDRESS_2"
         txs = await helius_get_txs(session, test_wallet)
         
         if txs:

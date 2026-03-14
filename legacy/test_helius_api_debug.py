@@ -23,7 +23,7 @@ async def test_helius_getAsset():
         "id": "test-sol",
         "method": "getAsset",
         "params": {
-            "id": "So11111111111111111111111111111111111111112",  # SOL mint
+            "id": "SOL_MINT_PLACEHOLDER",  # SOL mint
             "displayOptions": {"showFungible": True}
         }
     }
@@ -74,7 +74,7 @@ async def test_random_swap_token():
         "id": "test-swap-token",
         "method": "getAsset",
         "params": {
-            "id": "8HGyAAB1yoM1ttS7pXjHMa3dukTFGQggnFFH3hJZgzQh",  # Token from the output
+            "id": "ALT_SAMPLE_TOKEN_MINT_PLACEHOLDER",  # Token from the output
             "displayOptions": {"showFungible": True}
         }
     }

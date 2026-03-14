@@ -29,7 +29,7 @@ async def test_connection():
                 "jsonrpc": "2.0",
                 "method": "logsSubscribe",
                 "params": [
-                    {"mentions": ["JUP6LkbZbjS1jKKwapdHNy74zcZ3tLUZoi5QNyVTaV4"]},
+                    {"mentions": ["JUPITER_PROGRAM_PLACEHOLDER"]},
                     {"commitment": "finalized"}
                 ]
             }

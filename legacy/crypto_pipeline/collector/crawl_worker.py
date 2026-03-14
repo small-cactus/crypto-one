@@ -342,17 +342,17 @@ if not HELIUS_RPC_URL:
 
 # Initial wallets to seed if queue is empty
 FALLBACK_WALLETS = [
-    '7uGJYhLqd5Y5SdcsoLGQzkHmdLmr9tBq3wt9Q1PjzGzE',
-    '9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv',
-    'FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde',
-    'CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E',
-    '78yHJ7PKhf97Rk9t6qNgBKmZ8k5bcxpf6EQzYFWksf1d'
+    'SAMPLE_WALLET_ADDRESS_4',
+    'SAMPLE_WALLET_ADDRESS_5',
+    'SAMPLE_WALLET_ADDRESS_7',
+    'SAMPLE_WALLET_ADDRESS_6',
+    'SAMPLE_WALLET_ADDRESS_3'
 ]
 
 # Initial tokens to seed if queue is empty (USDC and SOL)
 FALLBACK_TOKENS = [
     'TOKEN_MINT_HERE',  # USDC
-    'So11111111111111111111111111111111111111112'    # SOL
+    'SOL_MINT_PLACEHOLDER'    # SOL
 ]
 
 # For Solana JSON-RPC calls (e.g., getLogs, getBalance, submitting transactions)

@@ -66,7 +66,7 @@ SECRET_KEY_B64 = os.getenv("SECRET_KEY")                # required
 SLIPPAGE_BPS = int(os.getenv("SLIPPAGE_BPS", "50"))     # 0.50 % default
 AMOUNT_LAMPORTS = int(os.getenv("AMOUNT_LAMPORTS", "1000000000"))  # 1 SOL
 
-DEFAULT_SOL_MINT = "So11111111111111111111111111111111111111112"
+DEFAULT_SOL_MINT = "SOL_MINT_PLACEHOLDER"
 
 JUPITER_QUOTE_URL = "https://quote-api.jup.ag/v6/quote"
 JUPITER_SWAP_URL  = "https://quote-api.jup.ag/v6/swap"
@@ -156,7 +156,7 @@ def get_swap_tx(quote: str, user_pubkey: str, priority_fee: str = "auto") -> str
     return r.json()["swapTransaction"]        # base-64 v0 tx
 
 
-def sign_and_send(raw_tx_b64: str, kp: Keypair, client: Client, debug: bool = False, max_retries: int = 10, retry_delay: float = 10.0) -> Signature:
+def sign_and_send(raw_tx_b64: str, kp: Keypair, client: Client, debug: bool = False, max_retries: int = 10, retry_delay: float = 10.0):
     """Signs and sends a transaction.
 
     Returns the signature if sent successfully, otherwise raises an exception.
@@ -165,7 +165,7 @@ def sign_and_send(raw_tx_b64: str, kp: Keypair, client: Client, debug: bool = Fa
 
     if debug:
         print("[DEBUG] Dry-run; not broadcasting.")
-        return Signature.from_string("1111111111111111111111111111111111111111111111111111111111111111")
+        return "DEBUG_SIGNATURE_PLACEHOLDER"
 
     tx = VersionedTransaction.from_bytes(base64.b64decode(raw_tx_b64))
 
@@ -353,7 +353,10 @@ async def main() -> None: # Changed to async
     raw_tx_b64 = get_swap_tx(quote, str(keypair.pubkey()))
 
     signature = sign_and_send(raw_tx_b64, keypair, client, debug)
-    await wait_finalized(signature, RPC_URL) # Use the new websocket confirmation
+    if not debug:
+        await wait_finalized(signature, RPC_URL) # Use the new websocket confirmation
+    else:
+        log.info("Skipping websocket confirmation in debug mode")
     log.info("✅  Sent: https://explorer.solana.com/tx/%s", signature)
 
     # For output, parse quote as dict

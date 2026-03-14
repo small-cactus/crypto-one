@@ -138,11 +138,24 @@ GRAY = "\033[90m"
 
 LAMPORTS_PER_SOL = 1_000_000_000
 USDC_DECIMALS = 1_000_000
-SOL_MINT = "So11111111111111111111111111111111111111112"
+SOL_MINT = "SOL_MINT_PLACEHOLDER"
 USDC_MINT = "TOKEN_MINT_HERE"
 JUP_API_KEY = os.getenv("JUP_API_KEY")
-USDC_PUBKEY = SoldersPubkey.from_string(USDC_MINT) if SoldersPubkey is not None else None
 SPL_TOKEN_ACCOUNT_SIZE = 165  # bytes, rent-exempt size for token accounts
+
+
+def _safe_solders_pubkey(value: Optional[str]) -> Optional["SoldersPubkey"]:
+    if SoldersPubkey is None or not value:
+        return None
+    if "PLACEHOLDER" in value or value == "TOKEN_MINT_HERE":
+        return None
+    try:
+        return SoldersPubkey.from_string(value)
+    except Exception:
+        return None
+
+
+USDC_PUBKEY = _safe_solders_pubkey(USDC_MINT)
 
 TOKEN_PROGRAM_IDS: List[SoldersPubkey] = []
 TOKEN_PROGRAM_STRINGS: List[str] = []
@@ -1902,8 +1915,8 @@ class JupiterClient:
         if TOKEN_PROGRAM_IDS:
             self.token_program_ids = TOKEN_PROGRAM_IDS
         else:
-            fallback_program = SoldersPubkey.from_string("TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA")
-            self.token_program_ids = [fallback_program]
+            fallback_program = _safe_solders_pubkey(os.getenv("SPL_TOKEN_PROGRAM_ID"))
+            self.token_program_ids = [fallback_program] if fallback_program is not None else []
 
     def min_token_rent_lamports(self) -> int:
         """

@@ -52,7 +52,7 @@ async def test_get_transaction():
     print("\n2. Testing getTransaction endpoint...")
     
     # Use a known transaction signature
-    test_signature = "5JQ7Ycmw4FD1PLndMWJhmD8dNQnUWVGmgvgKKPWRNaQzHvZUJQXvVZyEHXHN5oYJh47EKgswt4tacc8p5SX7JTTL"
+    test_signature = "SAMPLE_TX_SIGNATURE_PLACEHOLDER"
     
     url = f"{DAS_URL}?api-key={API_KEY}"
     payload = {

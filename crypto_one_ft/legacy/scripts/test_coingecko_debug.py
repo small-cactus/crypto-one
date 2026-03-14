@@ -21,7 +21,7 @@ async def test_api():
         print(f"🔑 API Key preview: {COINGECKO_API_KEY[:10]}...")
     
     # Test token
-    test_mint = "So11111111111111111111111111111111111111112"  # Wrapped SOL
+    test_mint = "SOL_MINT_PLACEHOLDER"  # Wrapped SOL
     
     async with httpx.AsyncClient() as client:
         url = COINGECKO_URL.format(test_mint)

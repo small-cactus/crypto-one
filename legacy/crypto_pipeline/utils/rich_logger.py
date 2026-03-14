@@ -74,9 +74,9 @@ class RichLogger:
         # Token metadata cache (mint -> name)
         self.token_names: Dict[str, str] = {
             'TOKEN_MINT_HERE': 'USDC',
-            'So11111111111111111111111111111111111111112': 'SOL (Wrapped)',
-            'mSoLzYCxHdYgdzU16g5QSh3i5K3z3KZK7ytfqcJm7So': 'mSOL',
-            'Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB': 'USDT'
+            'SOL_MINT_PLACEHOLDER': 'SOL (Wrapped)',
+            'MSOL_MINT_PLACEHOLDER': 'mSOL',
+            'USDT_MINT_PLACEHOLDER': 'USDT'
         }
         # Lock for thread safety
         self.lock = threading.Lock()

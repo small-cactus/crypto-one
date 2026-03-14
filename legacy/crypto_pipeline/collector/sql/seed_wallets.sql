@@ -1,0 +1,13 @@
+-- Seed this table with your own watchlist before running the legacy collector.
+-- Example:
+-- insert into wallet_queue(wallet_pk) values
+-- ('WALLET_ADDRESS_HERE_1'),
+-- ('WALLET_ADDRESS_HERE_2');
+
+-- Note: The table 'wallet_queue' is assumed to exist based on this seed file and crawl_worker.py.
+-- If it's not part of the main schema.sql, it needs to be created. e.g.:
+-- CREATE TABLE IF NOT EXISTS wallet_queue (
+--   wallet_pk TEXT PRIMARY KEY,
+--   -- Optional: priority INTEGER DEFAULT 0,
+--   -- Optional: added_at TIMESTAMPTZ DEFAULT NOW()
+-- );

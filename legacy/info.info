@@ -57,11 +57,11 @@ Seed more active wallets (step 3).
 Run once:
 
 insert into wallet_queue(wallet_pk) values
-('4XgfE3W7g4qH1i2ZdqiJ6uJ78qsMXJ9D9MxkAvVHtB1Z'),
-('9s3pXP8oY2ksa4hgxC1F6uQm5QdK3kqjUTU4qP5z5rrv'),
-('FMsYRTZsEr9qYPKRvPDuTNxcdv6thjSD5pnmRDPNkWde'),
-('CNEc5oRKr1yQuwF6z1MaFyAF3DZ3zKnP5cyd63SySU8E'),
-('78yHJ7PKhf97Rk9t6qNgBKmZ8k5bcxpf6EQzYFWksf1d');
+('SAMPLE_WALLET_ADDRESS_1'),
+('SAMPLE_WALLET_ADDRESS_5'),
+('SAMPLE_WALLET_ADDRESS_7'),
+('SAMPLE_WALLET_ADDRESS_6'),
+('SAMPLE_WALLET_ADDRESS_3');
 
 These wallets have posted swaps in the past 24 h and should yield live data quickly.
 

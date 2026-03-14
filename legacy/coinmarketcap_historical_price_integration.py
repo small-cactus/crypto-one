@@ -269,12 +269,12 @@ async def map_solana_tokens_to_symbols() -> Dict[str, str]:
     # Based on actual tokens found in our database
     token_mapping = {
         # Major Solana tokens that are listed on CMC (full addresses)
-        "So11111111111111111111111111111111111111112": "SOL",  # Wrapped SOL
+        "SOL_MINT_PLACEHOLDER": "SOL",  # Wrapped SOL
         "TOKEN_MINT_HERE": "USDC",  # USD Coin
-        "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB": "USDT",  # Tether
-        "DezXAZ8z7PnrnRJjz3wXBoRgixCa6xjnB7YaB1pPB263": "BONK",  # Bonk
-        "7GCihgDB8fe6KNjn2MYtkzZcRjQy3t9GHdC8uHYmW2hr": "POPCAT",  # Popcat
-        "CKaKtYvz6dKPyMvYq9Rh3UBrnNqYAtNYBu1L8BpFn4h4": "NOS",  # Nosana
+        "USDT_MINT_PLACEHOLDER": "USDT",  # Tether
+        "BONK_MINT_PLACEHOLDER": "BONK",  # Bonk
+        "POPCAT_MINT_PLACEHOLDER": "POPCAT",  # Popcat
+        "NOS_MINT_PLACEHOLDER": "NOS",  # Nosana
         
         # Addresses as they actually appear in our database  
         "TOKEN_MINT_HERE": "USDC",  # USD Coin (actual address)
