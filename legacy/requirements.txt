@@ -47,4 +47,4 @@ pydantic>=2.0.0  # For data validation
 
 pickle-mixin>=1.0.2  # For saving objects
 psutil 
-aiolimiter>=1.0.0  # Rate limiting for Helius API calls 
+aiolimiter>=1.2.1  # Rate limiting for Helius API calls 
