@@ -38,7 +38,7 @@ matplotlib>=3.7.0
 seaborn>=0.12.0
 
 # Logging enhancements
-colorlog>=6.7.0  # Colored console output
+colorlog>=6.10.1  # Colored console output
 rich>=13.7.0  # Rich text and beautiful formatting for terminal UI
 
 # Type hints and validation
