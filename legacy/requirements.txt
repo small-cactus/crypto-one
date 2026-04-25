@@ -26,7 +26,7 @@ fastapi>=0.110
 uvicorn>=0.29
 
 # Blockchain
-solana>=0.30.0 # For Solana RPC and public key utilities
+solana>=0.36.11 # For Solana RPC and public key utilities
 
 # Utilities
 tqdm>=4.65.0  # Progress bars
