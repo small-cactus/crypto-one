@@ -18,7 +18,7 @@ duckdb[postgres]>=0.10
 
 # Configuration and environment
 python-dotenv>=1.0.0
-pyyaml>=6.0
+pyyaml>=6.0.3
 
 # Web frameworks and async
 aiohttp>=3.9
